@@ -67,7 +67,7 @@ def build_draft_prompt(lead, profile: dict) -> str:
             "Hi <first>,\n"
             "Saw <Company>'s <round amount, e.g. Rs 22 crore> round led by <lead investor> to <specific mission/problem from facts>.\n"
             "I'm a 3rd-year EE student at PEC Chandigarh (previously a remote backend intern at Kagnus). For similar <relevant problem quality>, "
-            "I built <Project>—<verified one-liner with real metrics>.\n"
+            "I built <ProjectName>—<verified one-liner with real metrics> (ALWAYS put the real project name right before the em-dash, e.g. VendorBridge—a ..., AuditLens—an ...).\n"
             "If you're opening a paid remote intern slot as engineering scales, I'd love to help ship <2–3 concrete things relevant to them>. "
             "Live build: <full https:// link of matched project>\n"
             "Open to a quick chat—or want me to send my resume PDF over?\n"
