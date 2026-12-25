@@ -469,9 +469,9 @@ def cmd_doctor(args):
         dm_state = f"configured & enabled (fallback_on_miss={int(settings.datagma_fallback_on_miss)})" if dm.available else "configured but DISABLED (auth/cap)"
         print(f"  [{'✓' if dm.available else '!'}] Datagma finder: DATAGMA_API_KEY set — {dm_state}")
         if bal is not None:
-            print(f"       Datagma remote balance (/v1/getCredit): {bal} credits")
+            print(f"       Datagma remote balance (/v1/mine): {bal} credits")
         else:
-            print("       Datagma remote balance (/v1/getCredit): unavailable" + (" (invalid/unauthorized key — disabled)" if dm.disabled else " (network/API error — non-fatal)"))
+            print("       Datagma remote balance (/v1/mine): unavailable" + (" (invalid/unauthorized key — disabled)" if dm.disabled else " (network/API error — non-fatal)"))
     else:
         print("  [-] Datagma finder: DATAGMA_API_KEY not set (disabled — optional; Hunter Finder + inline emails still work)")
     print(f"       Local ledger datagma_{month_key()}: {dm_local}/{settings.datagma_monthly_cap} used (cap cushion under Free 100/mo)")

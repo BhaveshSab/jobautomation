@@ -370,10 +370,15 @@ def test_doctor_reports_datagma_and_zerobounce_and_flags_invalid_key(settings, m
     settings.zerobounce_api_key = "zb-secret-key-123456"
     monkeypatch.setattr("jobautomation.cli.load_settings", lambda: settings)
 
+    get_urls = []
+
     def fake_get(url, params=None, **kw):
-        if "getCredit" in url:
-            return FakeResp(200, {"currentCredit": 87})
-        return FakeResp(404, {})
+        get_urls.append(url)
+        if url.endswith("/v1/mine"):
+            assert params == {"apiId": settings.datagma_api_key}
+            # Live /v1/mine payload shape: currentCredit is a string and apiId is echoed in body
+            return FakeResp(200, {"apiId": settings.datagma_api_key, "currentCredit": "87", "plan": "1"})
+        return FakeResp(404, {"code": 5, "message": "Not Found"})
 
     def fake_post(url, data=None, **kw):
         if url.endswith("/v2/getcredits"):
@@ -388,6 +393,8 @@ def test_doctor_reports_datagma_and_zerobounce_and_flags_invalid_key(settings, m
     assert "Datagma" in out and "87" in out and "datagma_" in out
     assert "ZeroBounce" in out and "-1" in out and "INVALID API KEY" in out
     assert settings.datagma_api_key not in out and settings.zerobounce_api_key not in out
+    assert any(u.endswith("/v1/mine") for u in get_urls)
+    assert not any("getCredit" in u for u in get_urls)
 
 
 def test_card_displays_provider_verifier_and_status(db, settings):

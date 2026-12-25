@@ -273,7 +273,10 @@ class DatagmaClient:
     """Datagma `/v6/findEmail` secondary email finder — strictly behind Hunter Email Finder."""
 
     FIND_URL = "https://gateway.datagma.net/api/ingress/v6/findEmail"
-    CREDIT_URL = "https://gateway.datagma.net/api/ingress/v1/getCredit"
+    # Live-verified 2026-12-26: legacy /v1/getCredit returns HTTP 404 {"code":5,"message":"Not Found"};
+    # account/credit balance now lives on GET /v1/mine?apiId=... -> {"currentCredit": "99", ...}.
+    # Datagma apiIds can legitimately be short (8 chars) — never validate by length.
+    CREDIT_URL = "https://gateway.datagma.net/api/ingress/v1/mine"
 
     def __init__(self, settings, db):
         self.key = getattr(settings, "datagma_api_key", "") or ""
@@ -454,20 +457,20 @@ class DatagmaClient:
         }
 
     def get_credit(self):
-        """GET /v1/getCredit?apiId=... -> numeric remaining credits (or None). Redacts apiId in logs."""
+        """GET /v1/mine?apiId=... -> numeric remaining credits (currentCredit) or None. Never logs apiId."""
         if not self.key or self.disabled:
             return None
         try:
             r = http.get(self.CREDIT_URL, params={"apiId": self.key}, timeout=15)
         except Exception as e:  # noqa: BLE001
-            log.info("Datagma getCredit failed: %s", type(e).__name__)
+            log.info("Datagma /v1/mine balance check failed: %s", type(e).__name__)
             return None
         if r.status_code in (401, 403):
             self.disabled = True
-            log.warning("Datagma getCredit HTTP %s — invalid or unauthorized DATAGMA_API_KEY (disabled).", r.status_code)
+            log.warning("Datagma /v1/mine HTTP %s — invalid or unauthorized DATAGMA_API_KEY (disabled).", r.status_code)
             return None
         if r.status_code != 200:
-            log.info("Datagma getCredit HTTP %s", r.status_code)
+            log.info("Datagma /v1/mine HTTP %s", r.status_code)
             return None
         try:
             body = r.json()
