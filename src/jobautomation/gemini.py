@@ -1,4 +1,9 @@
-"""Gemini free-tier client (REST, no SDK needed). Paced, retrying, JSON-mode."""
+"""Gemini free-tier client (REST, no SDK needed). Paced, retrying, JSON-mode.
+
+Default model is gemini-3.5-flash-lite. The retired Gemini 2.5 line is never used or
+suggested as a fallback. On HTTP 404 we try configured gemini-3 fallbacks and then
+dynamically discover a live gemini-3 flash model from /v1beta/models.
+"""
 from __future__ import annotations
 
 import json
@@ -7,9 +12,15 @@ import re
 import time
 
 from . import http
+from .config import redact_secrets
+from .textutil import (
+    find_paid_evidence, hard_reject_reason, india_geo_local, looks_hybrid, looks_onsite,
+    looks_paid, looks_remote, parse_funding_stage_local, scam_or_paid_program_reason, unpaid_reason,
+)
 
 log = logging.getLogger("jobauto.gemini")
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 BANNED_PHRASES = [
     "hope this email finds", "hope you're doing well", "i'm passionate", "passionate about",
@@ -18,6 +29,14 @@ BANNED_PHRASES = [
 ]
 
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I | re.M)
+_ALLOWED_WORK_MODES = {"remote", "hybrid", "onsite", "unclear"}
+_ALLOWED_PAY = {"paid", "unpaid", "equity_only", "unknown"}
+_ALLOWED_STAGE = {"pre_seed", "seed", "series_a", "series_b_plus", "none", "unknown"}
+
+
+def _is_retired_model(model: str) -> bool:
+    m = (model or "").strip().lower()
+    return not m or m.startswith("gemini-2.") or m.startswith("models/gemini-2.")
 
 
 def parse_json_loose(text: str) -> dict | None:
@@ -25,12 +44,14 @@ def parse_json_loose(text: str) -> dict | None:
         return None
     cleaned = _JSON_FENCE.sub("", str(text)).strip()
     try:
-        return json.loads(cleaned)
+        out = json.loads(cleaned)
+        return out if isinstance(out, dict) else None
     except json.JSONDecodeError:
         m = re.search(r"\{.*\}", cleaned, re.S)
         if m:
             try:
-                return json.loads(m.group(0))
+                out = json.loads(m.group(0))
+                return out if isinstance(out, dict) else None
             except json.JSONDecodeError:
                 return None
     return None
@@ -49,65 +70,354 @@ def has_placeholder(body: str) -> bool:
     return bool(re.search(r"\[(insert|your|company|name|link|product)", b, re.I)) or bool(re.search(r"\{[A-Za-z_ ]{2,}\}", b))
 
 
+def _norm_ws(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def _in_text(needle: str, haystack: str) -> bool:
+    n = _norm_ws(needle).strip("\"'“”‘’")
+    return bool(n) and n in _norm_ws(haystack)
+
+
+def _retry_delay_from_response(r) -> float | None:
+    try:
+        hdr = r.headers.get("Retry-After") if r.headers else None
+        if hdr:
+            return float(hdr)
+    except (ValueError, TypeError):
+        pass
+    try:
+        data = r.json()
+        for det in ((data.get("error") or {}).get("details") or []):
+            rd = det.get("retryDelay") if isinstance(det, dict) else None
+            if isinstance(rd, str) and rd.endswith("s"):
+                return float(rd[:-1])
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 class GeminiClient:
     def __init__(self, settings):
         self.api_key = settings.gemini_api_key
-        self.model = settings.gemini_model or "gemini-2.5-flash"
-        self.min_interval = 4.0  # stay under free-tier RPM; configurable via GEMINI_MIN_INTERVAL_SECONDS
+        raw_model = (settings.gemini_model or DEFAULT_MODEL).strip()
+        self.model = DEFAULT_MODEL if _is_retired_model(raw_model) else raw_model
+        self.fallbacks = [
+            m for m in getattr(settings, "gemini_fallback_list", []) if not _is_retired_model(m)
+        ]
         try:
-            import os
-            self.min_interval = float(os.environ.get("GEMINI_MIN_INTERVAL_SECONDS", "4"))
-        except ValueError:
-            pass
-        self._last_call = 0.0
+            self.min_interval = float(getattr(settings, "gemini_min_interval_seconds", 4.0))
+        except (TypeError, ValueError):
+            self.min_interval = 4.0
+        if self.min_interval < 0:
+            self.min_interval = 0.0
+        self._last_call = 0.0  # monotonic clock
+        self._discovery_done = False
 
     @property
     def available(self) -> bool:
         return bool(self.api_key)
 
     def _pace(self):
-        wait = self.min_interval - (time.time() - self._last_call)
+        now = time.monotonic()
+        wait = self.min_interval - (now - self._last_call)
         if wait > 0:
             time.sleep(wait)
+        self._last_call = time.monotonic()
+
+    def _candidate_models(self) -> list[str]:
+        out = [self.model]
+        for m in self.fallbacks:
+            if m not in out:
+                out.append(m)
+        return out
+
+    def _discover_model(self, tried: set[str]) -> str | None:
+        """Query /v1beta/models once for an available gemini-3 flash model that supports generateContent."""
+        if self._discovery_done:
+            return None
+        self._discovery_done = True
+        self._pace()
+        try:
+            r = http.get(API_ROOT, headers={"x-goog-api-key": self.api_key}, timeout=20)
+            self._last_call = time.monotonic()
+            if r.status_code != 200:
+                log.warning("gemini model discovery HTTP %s", r.status_code)
+                return None
+            models = (r.json() or {}).get("models") or []
+        except Exception as e:  # noqa: BLE001
+            log.warning("gemini model discovery failed: %s", redact_secrets(e))
+            return None
+        names = []
+        for m in models:
+            name = str(m.get("name") or "").replace("models/", "").strip()
+            methods = m.get("supportedGenerationMethods") or []
+            if not name or _is_retired_model(name) or (methods and "generateContent" not in methods):
+                continue
+            if name in tried or not name.startswith("gemini-3"):
+                continue
+            names.append(name)
+        # Prefer flash-lite (highest free-tier quota), then plain flash
+        for pref in ("flash-lite", "flash"):
+            for n in names:
+                if pref in n and "image" not in n and "audio" not in n and "tts" not in n:
+                    return n
+        return names[0] if names else None
 
     def generate_json(self, prompt: str, *, temperature: float = 0.35, max_output_tokens: int = 1200) -> dict | None:
         if not self.available:
             log.warning("GEMINI_API_KEY not set — skipping LLM call")
             return None
-        url = f"{API_ROOT}/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_output_tokens,
-                "responseMimeType": "application/json",
-            },
-        }
-        for attempt in range(3):
-            self._pace()
-            try:
-                r = http.post(url, json=payload, headers={"x-goog-api-key": self.api_key}, timeout=60)
-                self._last_call = time.time()
+        models_tried: set[str] = set()
+        candidates = self._candidate_models()
+        # Try configured model + fallbacks; on 404 also discover once.
+        for model_idx, model in enumerate(candidates + [None]):
+            if model is None:
+                disc = self._discover_model(models_tried)
+                if not disc:
+                    return None
+                model = disc
+            if model in models_tried:
+                continue
+            models_tried.add(model)
+            url = f"{API_ROOT}/{model}:generateContent"
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": temperature,
+                    "maxOutputTokens": max_output_tokens,
+                    "responseMimeType": "application/json",
+                },
+            }
+            for attempt in range(3):
+                self._pace()
+                try:
+                    r = http.post(url, json=payload, headers={"x-goog-api-key": self.api_key}, timeout=60)
+                    self._last_call = time.monotonic()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("gemini call failed (attempt %d): %s", attempt + 1, redact_secrets(e))
+                    time.sleep(max(self.min_interval, 2 ** (attempt + 1)))
+                    continue
+                if r.status_code == 404:
+                    log.warning("gemini model %s returned 404 (retired/unavailable) — trying fallback model", model)
+                    break  # next candidate model
                 if r.status_code == 429 or r.status_code >= 500:
-                    log.warning("gemini HTTP %s (attempt %d) — backing off", r.status_code, attempt + 1)
-                    time.sleep(2 ** (attempt + 1))
+                    delay = _retry_delay_from_response(r)
+                    backoff = delay if delay is not None else float(2 ** (attempt + 1))
+                    log.warning("gemini HTTP %s (attempt %d) — backing off %.1fs", r.status_code, attempt + 1, backoff)
+                    time.sleep(max(0.5, backoff))
                     continue
                 if r.status_code != 200:
-                    log.warning("gemini HTTP %s: %s", r.status_code, r.text[:300])
+                    log.warning("gemini HTTP %s: %s", r.status_code, redact_secrets(r.text[:300]))
                     return None
-                data = r.json()
-                text = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
+                try:
+                    data = r.json()
+                    text = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
+                except Exception as e:  # noqa: BLE001
+                    log.warning("gemini response parse failed: %s", type(e).__name__)
+                    return None
+                self.model = model  # remember whichever model worked
                 return parse_json_loose(text)
-            except Exception as e:  # noqa: BLE001
-                log.warning("gemini call failed (attempt %d): %s", attempt + 1, e)
-                time.sleep(2 ** attempt)
         return None
+
+    # ---------------- structured hybrid classification ----------------
+    def classify_lead(self, text: str, *, lane: str = "cold", source: str = "",
+                      company_hint: str = "") -> dict | None:
+        """One structured JSON prompt for ambiguous pay/remote/funding/work-mode classification."""
+        prompt = f"""Classify this startup/job/funding text for a remote paid software-internship cold-outreach filter.
+Source lane: {lane} | Source name: {source} | Company hint: {company_hint}
+
+Return STRICT JSON with EXACTLY these keys:
+{{
+  "is_genuine": true or false,
+  "confidence": integer 0-100,
+  "work_mode": "remote" | "hybrid" | "onsite" | "unclear",
+  "remote_india_eligible": true | false | null,
+  "pay_status": "paid" | "unpaid" | "equity_only" | "unknown",
+  "pay_evidence": "exact verbatim quote copied from the text proving pay_status, or empty string",
+  "is_scam_or_paid_program": true | false,
+  "scam_evidence": "exact verbatim quote copied from text showing scam/paid-program red flags, or empty string",
+  "funding_stage": "pre_seed" | "seed" | "series_a" | "series_b_plus" | "none" | "unknown",
+  "funding_days_ago": integer days since funding was announced, or null if no dated funding announcement is mentioned,
+  "decision_makers": [{{"name": "Full Name", "role": "role as stated or 'unknown'", "evidence": "short verbatim quote"}}],
+  "role": "specific job/role title mentioned or empty string",
+  "company": "company/startup name or empty string",
+  "reason": "one short line explaining classification"
+}}
+
+RULES — read carefully:
+1. work_mode: "remote" includes "work from home", "WFH", "fully remote", "distributed", "async-first", "anywhere", "remote-friendly". Use "unclear" ONLY when the text says nothing either way (not for explicit "in-person only" or "onsite 5 days/week").
+2. remote_india_eligible: false for "Remote (US only)", "EU only", "EMEA only", "US work authorization required", "must reside in the US", or timezone windows like "EST +/- 2 hrs" / "PST overlap required" that exclude India (UTC+05:30). true for "Remote (Worldwide)", "anywhere", "India", "IST", "UTC+05:30". null when genuinely unstated.
+3. pay_status: "paid" for competitive stipend, market comp, paid role/internship, salary ranges, Rs/INR/₹ per month, $/mo amounts. "unpaid" or "equity_only" for unpaid, equity-only, commission-only, exposure-only, certificate-only, volunteer roles. "unknown" when pay is simply not mentioned (do NOT guess unpaid for funding news or product launches that don't mention pay!). "not unpaid" is NOT unpaid.
+4. pay_evidence MUST be copied word-for-word from the text (never invent a quote). Empty string when pay_status is "unknown".
+5. funding_days_ago: only when the text itself gives a funding date/recency (e.g. "raised $2M last week" -> 7, "announced yesterday" -> 1). NEVER infer funding recency from a YC batch label (like W22/S25) or a product launch date. If no dated funding event is stated, use null. Also recognize batch-like or relative phrasing only when explicit.
+6. decision_makers: ONLY real people explicitly named in the text (founders, co-founders, CEO, CTO, Head of Eng). Copy their exact role wording if stated; if role is not stated for a named person, set role to "unknown" — NEVER guess "founder" without evidence. Never invent names. Empty list if none named.
+7. is_genuine: false for engagement bait, repost spam, crypto/web3 token giveaways, MLM/pyramid schemes, fake job offers asking candidates for money, or content with zero startup/product/job substance.
+8. is_scam_or_paid_program: BEFORE any outreach email could be written, judge whether this "startup/role" is actually a scam, MLM/pyramid/referral-chain scheme, pay-to-apply scheme, candidate-paid training/course/certificate program disguised as an internship, or gig-bait with unrealistic "earn/write up to 10k per month" / typing-from-phone / daily-task income promises. A legitimate paid internship pays the intern a stipend — it never asks the candidate to pay a registration, training, security deposit, or program fee, and does NOT advertise "earn up to ₹X/month" content-mill gigs. Set is_scam_or_paid_program=true for these and put a verbatim snippet in scam_evidence. Also set pay_status to "unknown" for such bait (an "earn up to" claim is NOT a verified salary/stipend). Normal genuine startups with clear software products and ordinary salaries/stipends must be false.
+
+TEXT:
+{text[:6500]}
+"""
+        out = self.generate_json(prompt, temperature=0.1, max_output_tokens=900)
+        if not isinstance(out, dict):
+            return self.heuristic_classify(text)
+        return self._sanitize_classification(out, text)
+
+    def _sanitize_classification(self, out: dict, text: str) -> dict:
+        wm = str(out.get("work_mode", "unclear")).strip().lower()
+        wm = wm if wm in _ALLOWED_WORK_MODES else "unclear"
+        ps = str(out.get("pay_status", "unknown")).strip().lower()
+        ps = ps if ps in _ALLOWED_PAY else "unknown"
+        stage = str(out.get("funding_stage", "unknown")).strip().lower()
+        stage = stage if stage in _ALLOWED_STAGE else "unknown"
+        rie = out.get("remote_india_eligible")
+        if isinstance(rie, str):
+            rie = True if rie.lower() == "true" else (False if rie.lower() == "false" else None)
+        elif rie is not None:
+            rie = bool(rie)
+
+        # Ground pay_evidence verbatim in source text — never trust a fabricated quote
+        ev = str(out.get("pay_evidence") or "").strip()
+        if ps == "paid":
+            if not ev or not _in_text(ev, text):
+                ev_local = find_paid_evidence(text)
+                if ev_local:
+                    ev = ev_local
+                else:
+                    ps, ev = "unknown", ""
+        elif ps in ("unpaid", "equity_only"):
+            # Unpaid claims must also be real; negations like "not unpaid" cancel them
+            local_u = unpaid_reason(text)
+            if not local_u and not re.search(r"\b(equity[- ]only|commission[- ]only|exposure[- ]only)\b", text, re.I):
+                # Model might have read 'certificate only'; only allow if local text has it
+                if "certificate" not in text.lower() and "volunteer" not in text.lower():
+                    ps = "unknown"
+            if not ev or not _in_text(ev, text):
+                ev = ""
+
+        # Deterministic local overrides for explicit onsite / geo restrictions
+        if looks_onsite(text):
+            wm = "onsite"
+        geo_local = india_geo_local(text)
+        if geo_local is False:
+            rie = False
+        elif rie is None and geo_local is True:
+            rie = True
+
+        fda = out.get("funding_days_ago")
+        try:
+            fda = int(fda) if fda is not None and str(fda).strip() != "" else None
+            if fda is not None and (fda < 0 or fda > 3650):
+                fda = None
+        except (TypeError, ValueError):
+            fda = None
+
+        # Ground decision_makers: name must literally appear in text; role never defaults to founder
+        dm_clean = []
+        raw_dm = out.get("decision_makers") if isinstance(out.get("decision_makers"), list) else []
+        for p in raw_dm:
+            if not isinstance(p, dict):
+                continue
+            name = str(p.get("name") or "").strip()
+            if not name or len(name) < 3 or not _in_text(name, text):
+                continue
+            role = str(p.get("role") or "").strip().lower()
+            if not role or (role in ("founder", "co-founder", "ceo", "cto") and not _in_text(role, text)):
+                role = "unknown"
+            if not _in_text(role, text) and role != "unknown":
+                role = "unknown"
+            parts = [x for x in re.split(r"\s+", name) if x]
+            first = parts[0] if parts else ""
+            last = parts[-1] if len(parts) > 1 else ""
+            dm_clean.append({
+                "name": name, "first": first, "last": last,
+                "role": role[:60], "evidence": str(p.get("evidence") or "")[:200],
+            })
+
+        hard = hard_reject_reason(text)
+        if hard:
+            ps = "equity_only" if "equity" in hard else "unpaid"
+
+        # Anti-scam / anti-paid-program guard: local deterministic red flags OR Gemini verdict
+        local_scam = scam_or_paid_program_reason(text)
+        llm_scam = bool(out.get("is_scam_or_paid_program", False))
+        scam_flag = bool(local_scam or llm_scam)
+        scam_ev = str(out.get("scam_evidence") or "").strip()
+        if scam_ev and not _in_text(scam_ev, text):
+            scam_ev = ""
+        if scam_flag:
+            ps, ev = "unknown", ""  # scam 'earn up to 10k' claims are never genuine paid stipend evidence
+            scam_ev = scam_ev or (local_scam or "model flagged scam / paid-program red flags")[:160]
+
+        return {
+            "is_genuine": False if scam_flag else bool(out.get("is_genuine", True)),
+            "confidence": int(out.get("confidence") or 50) if str(out.get("confidence") or 50).lstrip("-").isdigit() else 50,
+            "work_mode": wm,
+            "remote_india_eligible": rie,
+            "pay_status": ps,
+            "pay_evidence": ev[:160],
+            "is_scam_or_paid_program": scam_flag,
+            "scam_evidence": scam_ev[:160],
+            "funding_stage": stage,
+            "funding_days_ago": fda,
+            "decision_makers": dm_clean[:5],
+            "role": str(out.get("role") or "").strip()[:120],
+            "company": str(out.get("company") or "").strip()[:120],
+            "reason": str(out.get("reason") or "")[:240],
+            "_heuristic": False,
+        }
+
+    def heuristic_classify(self, text: str) -> dict:
+        """Deterministic fallback when Gemini key is missing or the API call fails."""
+        s = text or ""
+        if looks_onsite(s):
+            wm = "onsite"
+        elif looks_remote(s):
+            wm = "remote"
+        elif looks_hybrid(s):
+            wm = "hybrid"
+        else:
+            wm = "unclear"
+        rie = india_geo_local(s)
+        u = unpaid_reason(s)
+        eq_only = bool(re.search(r"\bequity[- ]only\b", s, re.I))
+        if eq_only:
+            ps, ev = "equity_only", "equity only"
+        elif u:
+            ps, ev = "unpaid", u
+        elif looks_paid(s):
+            ps, ev = "paid", find_paid_evidence(s)
+        else:
+            ps, ev = "unknown", ""
+        hiring_words = re.search(r"\b(hir(e|ing)|intern|apply|join|opening|position|recruit|funded|raises|seed|series)\b", s, re.I)
+        too_spammy = len(s.strip()) < 80 or len(re.findall(r"https?://", s)) > 10
+        stage = parse_funding_stage_local(s)
+        scam_reason = scam_or_paid_program_reason(s)
+        if scam_reason:
+            ps, ev = "unknown", ""
+        return {
+            "is_genuine": (not too_spammy and bool(hiring_words)) and not scam_reason,
+            "confidence": 50,
+            "work_mode": wm,
+            "remote_india_eligible": rie,
+            "pay_status": ps,
+            "pay_evidence": ev,
+            "is_scam_or_paid_program": bool(scam_reason),
+            "scam_evidence": scam_reason or "",
+            "funding_stage": stage if stage != "unknown" else "unknown",
+            "funding_days_ago": None,
+            "decision_makers": [],
+            "role": "",
+            "company": "",
+            "reason": "heuristic fallback (Gemini unavailable/unparseable)",
+            "_heuristic": True,
+        }
 
     def extract_people(self, page_text: str) -> list[dict]:
         prompt = (
-            "Extract the founder(s) / C-level / Head of Engineering of the company described in the text below.\n"
-            "Return strict JSON: {\"people\": [{\"first\": \"...\", \"last\": \"...\", \"role\": \"founder|ceo|cto|head of engineering|engineering|other\"}]}.\n"
-            "Only real people explicitly named. If none, return {\"people\": []}. Never invent names.\n\n"
+            "Extract named founders, co-founders, C-level executives, or Head of Engineering from the text below.\n"
+            "Return strict JSON: {\"people\": [{\"first\": \"...\", \"last\": \"...\", \"role\": \"exact role from text or 'unknown'\"}]}.\n"
+            "Only real people explicitly named in the text. If none, return {\"people\": []}. Never invent names or titles.\n\n"
             f"TEXT:\n{page_text[:3500]}"
         )
         out = self.generate_json(prompt, temperature=0.1, max_output_tokens=400)
@@ -116,21 +426,31 @@ class GeminiClient:
         for p in people if isinstance(people, list) else []:
             first = str(p.get("first", "")).strip()
             last = str(p.get("last", "")).strip()
-            if first and last and re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", first) and re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", last):
-                good.append({"first": first, "last": last, "role": str(p.get("role", "founder")).lower()[:40]})
+            role = str(p.get("role") or "unknown").strip().lower()[:40] or "unknown"
+            if not last:
+                continue
+            # Both first and last name must literally appear in the source text (anti-hallucination)
+            if not (re.search(rf"\b{re.escape(first)}\b", page_text, re.I) and re.search(rf"\b{re.escape(last)}\b", page_text, re.I)):
+                continue
+            if re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", first) and re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", last):
+                good.append({"first": first, "last": last, "role": role})
         return good[:3]
 
     def classify_post(self, text: str) -> dict | None:
-        prompt = (
-            "You classify social posts for cold outreach quality control. Text below is from LinkedIn/Wellfound.\n"
-            "Return strict JSON with keys:\n"
-            '{"is_genuine_job_post": true|false, "remote": true|false, "mentions_paid_or_stipend": true|false, '
-            '"unpaid_or_volunteer": true|false, "role": "...", "company": "...", "confidence": 0-100, "reason": "one line"}\n'
-            "is_genuine_job_post=false for: engagement bait, repost spam, crypto scams, MLM, vague 'we are hiring' with no detail, exaggerated inflated offers, AI-generated template spam.\n"
-            "unpaid_or_volunteer=true if pay is unstated AND the post implies free work; mentions_paid_or_stipend=true only if pay/stipend/salary is explicitly stated.\n\n"
-            f"TEXT:\n{text[:3500]}"
-        )
-        return self.generate_json(prompt, temperature=0.1, max_output_tokens=400)
+        """Compatibility wrapper around the unified classification schema."""
+        out = self.classify_lead(text, lane="paste", source="paste")
+        if out is None:
+            return None
+        return {
+            "is_genuine_job_post": bool(out["is_genuine"]),
+            "remote": out["work_mode"] == "remote",
+            "mentions_paid_or_stipend": out["pay_status"] == "paid",
+            "unpaid_or_volunteer": out["pay_status"] in ("unpaid", "equity_only"),
+            "role": out.get("role", ""),
+            "company": out.get("company", ""),
+            "confidence": out.get("confidence", 50),
+            "reason": out.get("reason", ""),
+        }
 
     def draft_email(self, prompt: str) -> dict | None:
         out = self.generate_json(prompt, temperature=0.4, max_output_tokens=1100)

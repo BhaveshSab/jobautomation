@@ -37,8 +37,12 @@ def cmd_run(args):
         print(f"{k:>18}: {v}")
     for w in summary.get("warnings", []) if isinstance(summary.get("warnings"), list) else []:
         print("⚠", w)
-    pending = db.list_leads(status="pending_approval", limit=50)
+    pending = db.list_leads(status="drafted", limit=50)
+    held = db.list_leads(status="held_accept_all", limit=50)
     print(f"\nPending your approval: {len(pending)}  →  run: jobauto review")
+    if held:
+        print(f"Held catch-all (manual review, NOT auto-sendable): {len(held)}  →  jobauto list --status held_accept_all")
+    print("Manual-apply board jobs (never cold-emailed):  jobauto manual-apply")
     return 0
 
 
@@ -67,14 +71,16 @@ def cmd_add_url(args):
         return 2
     print(f"extracted: company={lead.company!r} domain={lead.domain!r} email={lead.contact_email!r} "
           f"remote={lead.remote} paid={lead.stipend_signal}")
-    gemini, enricher, profile = GeminiClient(settings), Enricher(settings, db), load_profile()
+    gemini = GeminiClient(settings)
+    enricher, profile = Enricher(settings, db, gemini=gemini), load_profile()
     status = process_lead(lead, settings, db, gemini, enricher, profile,
                           force=args.force, skip_cap=args.force, notify_fn=_notify(settings))
-    print(f"→ status: {status}")
-    row = db.conn.execute("SELECT * FROM leads ORDER BY id DESC LIMIT 1").fetchone()
-    if row and row["status"] == "pending_approval":
-        from .review import render_card
-        print("\n" + render_card(row))
+    print(f"→ status: {status}" + (f" | last_error: {lead.last_error}" if lead.last_error and status != "drafted" else ""))
+    if lead.id is not None:
+        row = db.get_lead(lead.id)
+        if row and row["status"] in ("drafted", "pending_approval", "held_accept_all"):
+            from .review import render_card
+            print("\n" + render_card(row))
     return 0
 
 
@@ -101,14 +107,16 @@ def cmd_add_text(args):
         lead.source_url = args.source_url
     print(f"extracted: company={lead.company!r} domain={lead.domain!r} email={lead.contact_email!r} "
           f"remote={lead.remote} paid={lead.stipend_signal}")
-    gemini, enricher, profile = GeminiClient(settings), Enricher(settings, db), load_profile()
+    gemini = GeminiClient(settings)
+    enricher, profile = Enricher(settings, db, gemini=gemini), load_profile()
     status = process_lead(lead, settings, db, gemini, enricher, profile,
                           force=args.force, skip_cap=args.force, notify_fn=_notify(settings))
-    print(f"→ status: {status}")
-    row = db.conn.execute("SELECT * FROM leads ORDER BY id DESC LIMIT 1").fetchone()
-    if row and row["status"] == "pending_approval":
-        from .review import render_card
-        print("\n" + render_card(row))
+    print(f"→ status: {status}" + (f" | last_error: {lead.last_error}" if lead.last_error and status != "drafted" else ""))
+    if lead.id is not None:
+        row = db.get_lead(lead.id)
+        if row and row["status"] in ("drafted", "pending_approval", "held_accept_all"):
+            from .review import render_card
+            print("\n" + render_card(row))
     return 0
 
 
@@ -157,8 +165,8 @@ def cmd_review(args):
 def cmd_set_email(args):
     settings = load_settings()
     db = _db(settings)
-    from .verify import verify_email, is_role_account
-    from .enrich import HunterClient, prospeo_verify_factory
+    from .verify import verify_email_detailed, is_role_account
+    from .enrich import HunterClient, ZeroBounceClient, prospeo_verify_factory
     from .score import score_lead
     from jobautomation.models import Lead
     row = db.get_lead(args.id)
@@ -166,22 +174,35 @@ def cmd_set_email(args):
         print(f"lead {args.id} not found")
         return 1
     email = args.email.strip().lower()
+    from .textutil import clean_email_address
+    from .db import utcnow
+    if not clean_email_address(email):
+        print(f"invalid or placeholder email address rejected: {email!r}")
+        return 2
     hunter = HunterClient(settings, db)
-    status, detail = verify_email(email, settings,
-                                  hunter_verifier=hunter.verify if hunter.available else None,
-                                  prospeo_verifier=prospeo_verify_factory(settings))
-    lead = Lead(**{k: row[k] for k in row.keys() if k in Lead.__dataclass_fields__})
-    lead.stack_hits = [s for s in str(row["stack_hits"]).split(",") if s]
+    zb = ZeroBounceClient(settings, db)
+    status, detail, verifier_label = verify_email_detailed(
+        email, settings,
+        hunter_verifier=hunter.verify if hunter.available else None,
+        prospeo_verifier=prospeo_verify_factory(settings),
+        zerobounce_verifier=zb.validate if zb.available else None)
+    lead = Lead.from_row(row)
     lead.contact_email = email
-    if is_role_account(email):
-        print("⚠ this is a role mailbox (info@/hr@/jobs@…) — it still works, but a founder > role account")
+    if is_role_account(email) or "role_based" in detail:
+        lead.contact_role = "generic"
+        print("⚠ this is a role mailbox (info@/hr@/jobs@… or ZeroBounce role_based) — never gets founder decision-maker score bonus")
+    lead.verify_status = status
     new_score = score_lead(lead, settings)
-    new_status = "verified" if row["status"] in ("failed", "enriched", "discovered") else row["status"]
+    new_status = "enriched" if row["status"] in ("failed", "enriched", "discovered", "rejected_hard", "held_accept_all") else row["status"]
+    if status == "catch_all" and not settings.allow_accept_all_send:
+        new_status = "held_accept_all"
     db.update_lead(args.id, contact_email=email, verify_status=status, verify_detail=detail,
-                   score=new_score, status=new_status, last_error="")
+                   email_provider="manual", email_verifier=verifier_label,
+                   email_verification_status=status, verified_at=utcnow(),
+                   contact_role=lead.contact_role, score=new_score, status=new_status, last_error="")
     print(f"verify: {status} ({detail}) | new score: {new_score} | status: {new_status}")
-    if new_status == "verified":
-        print("next: jobauto draft-pending   (drafts verified, undrafted leads up to your daily cap)")
+    if new_status == "enriched":
+        print("next: jobauto draft-pending   (drafts enriched, undrafted leads up to your daily cap)")
     return 0
 
 
@@ -206,7 +227,8 @@ def cmd_followups(args):
     db = _db(settings)
     from .followups import queue_followups
     out = queue_followups(settings, db, dry_run=args.dry_run, check_replies=not args.no_check)
-    print(f"follow-ups created: {out['created']}  | replies auto-cancelled: {out.get('replied_marked', 0)}")
+    print(f"follow-ups created: {out['created']}  | replies stopped: {out.get('replied_marked', 0)}  | "
+          f"bounces stopped: {out.get('bounced_marked', 0)}  | OOO deferred: {out.get('auto_deferred', 0)}")
     for d in out.get("details", []):
         print(" -", d)
     if not args.dry_run and out["created"]:
@@ -218,52 +240,122 @@ def cmd_check_replies(args):
     settings = load_settings()
     db = _db(settings)
     from . import gmail
-    rows = db.conn.execute("SELECT DISTINCT contact_email FROM leads WHERE status='sent' AND contact_email != ''").fetchall()
-    marked = 0
+    from .followups import sync_gmail_drafts
+    try:
+        synced = sync_gmail_drafts(settings, db)
+        if synced:
+            print(f"synced {synced} manually-sent Gmail draft(s) → status='sent'")
+    except Exception:  # noqa: BLE001
+        pass
+    rows = db.conn.execute(
+        "SELECT * FROM leads WHERE status='sent' AND contact_email != '' ORDER BY id DESC"
+    ).fetchall()
+    marked_r = marked_b = auto_n = unchecked = 0
     for r in rows:
-        em = r["contact_email"]
-        sent = db.conn.execute("SELECT MIN(sent_at) m FROM leads WHERE contact_email=? AND status='sent'", (em,)).fetchone()
         try:
-            epoch = datetime.fromisoformat(str(sent["m"]).replace("Z", "+00:00")).timestamp()
+            insp = gmail.inspect_thread_for_lead(settings, r)
         except Exception:  # noqa: BLE001
-            epoch = 0
-        if gmail.has_reply_from(settings, em, int(epoch)):
-            marked += db.mark_replied_by_email(em)
-            print(f"↩ reply detected → {em} (follow-ups auto-stopped)")
-    print(f"marked {marked} repl(y/ies)")
+            unchecked += 1
+            continue
+        if not insp.get("checked"):
+            unchecked += 1
+            continue
+        if insp.get("bounce"):
+            marked_b += db.mark_lead_bounced(r["id"])
+            print(f"✉ bounce detected → {r['contact_email']} marked status=bounced (follow-ups cancelled)")
+        elif insp.get("reply"):
+            marked_r += db.mark_lead_replied(r["id"])
+            print(f"↩ reply detected → {r['contact_email']} marked status=replied (follow-ups cancelled)")
+        elif insp.get("auto_reply"):
+            auto_n += 1
+            print(f"~ auto-responder/OOO only (not marked replied) → {r['contact_email']}: {insp.get('detail','')[:90]}")
+    print(f"replied marked: {marked_r} | bounced marked: {marked_b} | OOO noted: {auto_n} | unchecked (auth missing?): {unchecked}")
+    if unchecked and not rows == []:
+        print("Tip: run `jobauto gmail-auth` if Gmail OAuth token is missing (follow-ups fail closed without it).")
+    return 0
+
+
+def cmd_release_held(args):
+    settings = load_settings()
+    db = _db(settings)
+    from .review import release_held_lead
+    ok, msg = release_held_lead(args.id, settings, db, allow_send_catchall=args.allow_catchall)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_manual_apply(args):
+    """Show apply_manual jobs (JSearch, Gmail digests, Himalayas applicationLinks) — NEVER cold-emailed."""
+    settings = load_settings()
+    db = _db(settings)
+    rows = db.list_manual_jobs(limit=args.limit)
+    h_rows = db.conn.execute(
+        "SELECT id, company, role, source, source_url, application_link, pub_date FROM leads "
+        "WHERE application_link != '' AND lane = 'cold' ORDER BY id DESC LIMIT ?", (args.limit,)).fetchall()
+    print("=== Manual-apply track (apply_manual) — 0 Hunter/Datagma/ZeroBounce credits, never cold-emailed ===")
+    if not rows and not h_rows:
+        print("No manual-apply items yet. Set JSEARCH_API_KEY (optional) or run a pipeline run to populate "
+              "manual_jobs and Himalayas applicationLink entries.")
+        return 0
+    for r in rows:
+        print(f"[{r['source']}] {r['title']} — {r['company']}")
+        if r["application_link"]:
+            print(f"   apply (verbatim): {r['application_link']}")
+        if r["source_url"]:
+            print(f"   source: {r['source_url']}")
+    if h_rows:
+        print("\n=== Cold leads with external application links (attribution preserved) ===")
+        for r in h_rows:
+            label = "via Himalayas — attribute Himalayas when applying" if r["source"] == "himalayas" else f"via {r['source']}"
+            print(f"#{r['id']} {r['company']} — {r['role']} ({label})")
+            print(f"   apply (verbatim): {r['application_link']}")
     return 0
 
 
 def cmd_stats(args):
     settings = load_settings()
     db = _db(settings)
+    from .db import month_key
     print("== jobauto stats ==")
     for status, n in sorted(db.counts_by_status().items()):
         print(f"  {status:<18} {n}")
     print(f"  {'drafts today':<18} {db.drafts_made_today()}/{settings.daily_draft_cap}")
     print(f"  {'sends today':<18} {db.sends_made_today()}/{settings.daily_send_cap}")
-    print(f"  hunter finder credits this month: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap}")
-    print(f"  hunter verify credits this month: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap}")
+    print(f"  hunter_{month_key()} (Email Finder) credits: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap}")
+    print(f"  hunter_verify_{month_key()} credits: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap} (0.5/verify fallback; ZB primary & Finder hits skip it)")
+    print(f"  datagma_{month_key()} credits: {db.datagma_credits_used_this_month()}/{settings.datagma_monthly_cap} "
+          f"(fallback on miss: {int(settings.datagma_fallback_on_miss)}; Most Probable/catch-all = 0)")
+    print(f"  zerobounce_{month_key()} credits: {db.zerobounce_credits_used_this_month()}/{settings.zerobounce_monthly_cap} "
+          f"(unknown = 0, non-unknown = 1)")
+    print(f"  manual_jobs (apply_manual pool): {db.conn.execute('SELECT COUNT(*) c FROM manual_jobs').fetchone()['c']}")
+    print(f"  accept-all policy: ALLOW_ACCEPT_ALL_SEND={int(settings.allow_accept_all_send)} (held_accept_all pool: {len(db.list_leads(status='held_accept_all', limit=1000))})")
     print(f"  send mode: {settings.send_mode}  | db: {settings.db_path}")
     return 0
 
 
 def cmd_doctor(args):
-    import os, shutil
+    import os
+    from .config import REPO_ROOT
     settings = load_settings()
     ok = True
 
-    def check(label, good, hint=""):
+    def check(label, good, hint="", *, required=True):
         nonlocal ok
-        ok = ok and bool(good)
-        print(f"  [{'✓' if good else '✗'}] {label}" + ("" if good else f" — {hint}"))
+        if required:
+            ok = ok and bool(good)
+            print(f"  [{'✓' if good else '✗'}] {label}" + ("" if good else f" — {hint}"))
+        else:
+            print(f"  [{'✓' if good else '!'}] {label}" + ("" if good else f" (manual step — {hint})"))
 
     print("jobauto doctor\n")
     check("Python ≥ 3.10", sys.version_info >= (3, 10))
+    db_abs = settings.db_path == ":memory:" or Path(settings.db_path).is_absolute()
+    check(f"JOB_AUTO_DB resolves to repo-root-anchored path ({settings.db_path})", db_abs,
+          "relative DB path must resolve against repo root, not CWD")
     try:
         db = _db(settings)
         db.kv_get("doctor_probe", "0")
-        check(f"DB writable ({settings.db_path})", True)
+        check(f"DB writable & migrated ({settings.db_path})", True)
     except Exception as e:  # noqa: BLE001
         db = None
         check(f"DB writable ({settings.db_path})", False, str(e))
@@ -275,43 +367,103 @@ def cmd_doctor(args):
     except Exception as e:  # noqa: BLE001
         check("config/profile.yaml loads", False, str(e))
     for cfg in ("feeds.yaml", "watchlist.yaml"):
-        check(f"config/{cfg} present", (Path.cwd() / "config" / cfg).exists() or
-              (Path(__file__).resolve().parent.parent.parent / "config" / cfg).exists())
+        check(f"config/{cfg} present", (REPO_ROOT / "config" / cfg).exists(), required=True)
 
+    # Model check: retired Gemini 2.5 line must never be configured
+    not_retired = not (settings.gemini_model or "").lower().startswith("gemini-2.")
+    check(f"Gemini model active ({settings.gemini_model}, default gemini-3.5-flash-lite)", not_retired,
+          "gemini-2.5 line was retired Dec 1, 2026 — set GEMINI_MODEL=gemini-3.5-flash-lite")
+
+    # Policy sanity (strict defaults)
+    check(f"Strict verification policy (ALLOW_ACCEPT_ALL_SEND={int(settings.allow_accept_all_send)}, "
+          f"ALLOW_MX_ONLY_SEND={int(settings.allow_mx_only_send)})",
+          isinstance(settings.allow_accept_all_send, bool) and isinstance(settings.allow_mx_only_send, bool))
+    check("Gemini pacing configured (GEMINI_MIN_INTERVAL_SECONDS)",
+          settings.gemini_min_interval_seconds >= 0,
+          hint=f"currently {settings.gemini_min_interval_seconds}s")
+
+    # Credentials & manual steps (reported clearly, non-fatal for code doctor)
     check("GEMINI_API_KEY set (free: aistudio.google.com/apikey)", bool(settings.gemini_api_key),
-          "get a free key, put it in .env")
+          "get a free key at https://aistudio.google.com/apikey and put it in .env", required=False)
     if settings.gemini_api_key and args.ping:
         try:
             from .gemini import GeminiClient
             g = GeminiClient(settings)
             out = g.generate_json('Return {"pong": true}', max_output_tokens=20)
-            check(f"Gemini model reachable ({settings.gemini_model})", bool(out and out.get("pong")))
+            check(f"Gemini model reachable ({g.model})", bool(out and out.get("pong")), required=False)
         except Exception as e:  # noqa: BLE001
-            check("Gemini model reachable", False, str(e))
+            check("Gemini model reachable", False, str(e), required=False)
 
-    check("HUNTER_API_KEY set (free 50/mo: hunter.io)", bool(settings.hunter_api_key),
-          "without it only free MX/syntax checks apply — sends will be blocked in strict mode")
+    check("HUNTER_API_KEY set (free 50/mo: hunter.io) — optional primary Email Finder", bool(settings.hunter_api_key),
+          "Email Finder uses 1.0 credit incl. verification; Hunter Verifier is only the 0.5-credit fallback behind ZeroBounce", required=False)
+    from .db import month_key
+    if db is not None:
+        try:
+            print(f"       Hunter Finder used locally: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap} "
+                  f"(hunter_{month_key()}); Hunter Verifier fallback used: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Datagma (secondary email finder behind Hunter)
+    from .enrich import DatagmaClient, ZeroBounceClient
+    dm = DatagmaClient(settings, db) if db is not None else DatagmaClient(settings, None)
+    dm_local = db.datagma_credits_used_this_month() if db is not None else 0
+    if settings.datagma_api_key:
+        bal = dm.get_credit()
+        dm_state = f"configured & enabled (fallback_on_miss={int(settings.datagma_fallback_on_miss)})" if dm.available else "configured but DISABLED (auth/cap)"
+        print(f"  [{'✓' if dm.available else '!'}] Datagma finder: DATAGMA_API_KEY set — {dm_state}")
+        if bal is not None:
+            print(f"       Datagma remote balance (/v1/getCredit): {bal} credits")
+        else:
+            print("       Datagma remote balance (/v1/getCredit): unavailable" + (" (invalid/unauthorized key — disabled)" if dm.disabled else " (network/API error — non-fatal)"))
+    else:
+        print("  [-] Datagma finder: DATAGMA_API_KEY not set (disabled — optional; Hunter Finder + inline emails still work)")
+    print(f"       Local ledger datagma_{month_key()}: {dm_local}/{settings.datagma_monthly_cap} used (cap cushion under Free 100/mo)")
+
+    # ZeroBounce (primary standalone email verifier)
+    zb = ZeroBounceClient(settings, db) if db is not None else ZeroBounceClient(settings, None)
+    zb_local = db.zerobounce_credits_used_this_month() if db is not None else 0
+    if settings.zerobounce_api_key:
+        zbal = zb.get_credits()
+        if zbal == -1 or zb.disabled:
+            print(f"  [!] ZeroBounce verifier: INVALID API KEY (getcredits returned {zbal}) — ZeroBounce DISABLED immediately (no retry). "
+                  f"Local ledger zerobounce_{month_key()}: {zb_local}/{settings.zerobounce_monthly_cap}. Hunter Verifier fallback will be used.")
+        else:
+            print(f"  [{'✓' if zb.available else '!'}] ZeroBounce verifier: configured & enabled — remote balance {zbal if zbal is not None else 'unavailable'} credits "
+                  f"(base {settings.zerobounce_base_url})")
+            print(f"       Local ledger zerobounce_{month_key()}: {zb_local}/{settings.zerobounce_monthly_cap} used (cap cushion under Free 100/mo; unknown results cost 0)")
+    else:
+        print(f"  [-] ZeroBounce verifier: ZEROBOUNCE_API_KEY not set (disabled — optional; Hunter Verifier fallback / MX will be used) "
+              f"— local zerobounce_{month_key()}: {zb_local}/{settings.zerobounce_monthly_cap}")
+
+    print(f"  [-] Himalayas source: works KEYLESS (HIMALAYAS_API_KEY {'set (optional)' if settings.himalayas_api_key else 'not set — fine, keyless used'})")
+    print(f"  [-] JSearch (apply_manual manual-apply track only, never cold-emailed): JSEARCH_API_KEY {'set' if settings.jsearch_api_key else 'not set (optional)'}")
+
+    check("TELEGRAM_BOT_TOKEN & CHAT_ID set (optional, for phone approvals)",
+          bool(settings.telegram_bot_token and settings.telegram_chat_id),
+          "create with @BotFather; without it use terminal `jobauto review`", required=False)
     if args.ping and settings.telegram_bot_token:
         from .telegram import TelegramBot
         bot = TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id or "0")
         me = bot.api("getMe")
-        check("Telegram bot token valid", bool(me and me.get("id")), "create a bot via @BotFather")
-    else:
-        check("TELEGRAM_BOT_TOKEN set (optional, for phone approvals)", bool(settings.telegram_bot_token),
-              "create with @BotFather; get chat id via getUpdates")
+        check("Telegram bot token valid", bool(me and me.get("id")), "create a bot via @BotFather", required=False)
 
     gtok = Path(os.path.expanduser(settings.gmail_token))
-    check("Gmail token present (jobauto gmail-auth)", gtok.exists(), "run: jobauto gmail-auth")
+    check("Gmail token present (jobauto gmail-auth)", gtok.exists(),
+          "run `jobauto gmail-auth` (required for sending, drafts, and automatic reply/bounce checks)", required=False)
     gsec = Path(os.path.expanduser(settings.gmail_client_secret))
-    check("Gmail client_secret.json present", gsec.exists(), "download from Google Cloud Console (Desktop OAuth client)")
+    check("Gmail client_secret.json present", gsec.exists(),
+          "download OAuth Desktop client JSON from Google Cloud Console (see MANUAL_STEPS.md)", required=False)
 
     for label, p in (("AI resume", settings.ai_resume_path), ("backend resume", settings.backend_resume_path)):
-        check(f"{label} exists ({p})", Path(os.path.expanduser(p)).exists(), "drop the PDF into ./resumes/")
+        check(f"{label} exists ({p})", Path(os.path.expanduser(p)).exists(), "drop your resume PDF into ./resumes/", required=False)
 
     check(f"daily caps sane (draft {settings.daily_draft_cap}/day, send {settings.daily_send_cap}/day)",
           settings.daily_draft_cap <= 20 and settings.daily_send_cap <= 20,
           "keep ≤ 20/day to protect deliverability")
-    print("\nsend mode:", settings.send_mode, "(set SEND_MODE=send in .env to actually send on approve; default drafts to Gmail)")
+    print(f"\nsend mode: {settings.send_mode} (approve → Gmail draft by default; SEND_MODE=send sends directly on your tap).")
+    print(f"Repository root: {REPO_ROOT}")
+    print("doctor result:", "OK (code & config healthy; [!] items above are your manual credential/resume steps)" if ok else "ISSUES FOUND above")
     return 0 if ok else 1
 
 
@@ -370,19 +522,28 @@ def main(argv=None):
     p = sub.add_parser("gmail-auth", help="one-time Gmail OAuth (opens browser)")
     p.set_defaults(func=cmd_gmail_auth)
 
-    p = sub.add_parser("followups", help="queue Day-4/Day-10 follow-ups (pending your approval, auto-stops on reply)")
+    p = sub.add_parser("followups", help="queue Day-4/Day-10 follow-ups (pending your approval; checks replies/bounces/OOO first)")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--no-check", action="store_true", help="skip Gmail reply detection")
+    p.add_argument("--no-check", action="store_true", help="explicitly skip Gmail thread inspection (otherwise fails closed)")
     p.set_defaults(func=cmd_followups)
 
-    p = sub.add_parser("check-replies", help="scan Gmail for replies; stops follow-ups automatically")
+    p = sub.add_parser("check-replies", help="scan Gmail threads for replies, bounces & OOO; updates lead status and cancels follow-ups")
     p.set_defaults(func=cmd_check_replies)
+
+    p = sub.add_parser("release-held", help="manually review a held_accept_all lead, generate its draft and queue for approval")
+    p.add_argument("id", type=int)
+    p.add_argument("--allow-catchall", action="store_true", help="explicitly allow sending to this catch-all on approval (per-lead override)")
+    p.set_defaults(func=cmd_release_held)
+
+    p = sub.add_parser("manual-apply", help="list apply_manual track jobs (JSearch, Gmail digest, Himalayas verbatim links) — never cold-emailed")
+    p.add_argument("--limit", type=int, default=40)
+    p.set_defaults(func=cmd_manual_apply)
 
     p = sub.add_parser("stats", help="counts, daily caps, Hunter credit usage")
     p.set_defaults(func=cmd_stats)
 
     p = sub.add_parser("doctor", help="verify your setup step by step")
-    p.add_argument("--ping", action="store_true", help="also make real API calls to Gemini/Telegram")
+    p.add_argument("--ping", action="store_true", help="also make real Gemini/Telegram ping calls (Datagma/ZeroBounce balances are checked whenever keys are set)")
     p.set_defaults(func=cmd_doctor)
 
     args = parser.parse_args(argv)

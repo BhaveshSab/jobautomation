@@ -1,16 +1,22 @@
-"""Lane B — you hand us a LinkedIn/Wellfound post (URL or raw text). We never log in or scrape behind auth."""
+"""Lane B — manual LinkedIn/Wellfound URL or raw text paste. Never logs in behind auth.
+
+Handles Wellfound JSON-LD JobPosting (so <script> stripping never eats the real description),
+de-obfuscates [at]/[dot] emails, and never treats linkedin.com/wellfound.com as the company domain.
+"""
 from __future__ import annotations
 
+import html as htmlmod
+import json
 import logging
 import re
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
-from .base import fetch_text, fresh_lead
+from .base import fetch_text, fresh_lead, parse_iso_date
 from .. import http
 from ..textutil import (
-    extract_emails, normalize_domain, is_linkedin_url, is_wellfound_url,
-    strip_html, looks_remote, looks_paid, is_unpaid, extract_outbound_domain, is_blocked_domain,
-    is_freemail,
+    canonical_company_domain, extract_emails, extract_outbound_domain, is_blocked_domain,
+    is_freemail, is_linkedin_url, is_unpaid, is_wellfound_url, looks_paid, looks_remote,
+    normalize_domain, strip_html,
 )
 
 log = logging.getLogger("jobauto.sources.paste")
@@ -24,13 +30,108 @@ def is_supported_url(url: str) -> bool:
                           or re.search(r"linkedin\.com/posts/|wellfound\.com/jobs/|angel\.co/jobs/", url, re.I))
 
 
-def fetch_post_public(url: str) -> tuple[str, str]:
-    """Best-effort public fetch. Returns (text, note). Empty text => ask user to paste manually."""
+def _jsonld_blocks(html: str) -> list:
+    blocks = []
+    for raw in re.findall(r'(?is)<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html or ""):
+        raw = htmlmod.unescape(raw.strip())
+        try:
+            data = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            continue
+        items = data if isinstance(data, list) else [data]
+        for it in items:
+            if isinstance(it, dict) and isinstance(it.get("@graph"), list):
+                blocks.extend(x for x in it["@graph"] if isinstance(x, dict))
+            elif isinstance(it, dict):
+                blocks.append(it)
+    return blocks
+
+
+def _salary_text(js: dict) -> str:
+    bs = js.get("baseSalary") or {}
+    if isinstance(bs, list):
+        bs = bs[0] if bs else {}
+    if not isinstance(bs, dict):
+        return ""
+    cur = str(bs.get("currency") or "")
+    val = bs.get("value")
+    unit = bs.get("unitText") or ""
+    parts = []
+    if isinstance(val, dict):
+        mn, mx = val.get("minValue"), val.get("maxValue")
+        if mn and mx:
+            parts.append(f"{cur} {mn} - {mx}".strip())
+        elif val.get("value"):
+            parts.append(f"{cur} {val['value']}".strip())
+    elif val:
+        parts.append(f"{cur} {val}".strip())
+    if parts and unit:
+        parts.append(f"per {str(unit).lower()}")
+    return " ".join(parts)
+
+
+def _parse_wellfound_html(html: str) -> dict:
+    details: dict = {"text": "", "company": "", "role": "", "domain": "", "emails": [], "salary": "", "posted_date": "", "remote": False}
+    jd = next((b for b in _jsonld_blocks(html) if str(b.get("@type", "")).lower() == "jobposting"), None)
+    emails = extract_emails(html)  # raw HTML first: preserves mailto: and inline text before scripts stripped
+    og = " ".join(re.findall(r'<meta[^>]+(?:property|name)="(?:og:description|description)"[^>]+content="([^"]+)"', html or "", re.I))
+    if jd:
+        org = jd.get("hiringOrganization") or {}
+        if isinstance(org, dict):
+            details["company"] = str(org.get("name") or "").strip()
+            same_as = str(org.get("sameAs") or "").strip()
+            if same_as and not is_blocked_domain(normalize_domain(same_as)):
+                details["domain"] = canonical_company_domain(same_as) or normalize_domain(same_as)
+        details["role"] = str(jd.get("title") or "").strip()
+        desc_text = strip_html(str(jd.get("description") or ""))
+        sal = _salary_text(jd)
+        details["salary"] = sal
+        loc_type = str(jd.get("jobLocationType") or "")
+        loc = ""
+        jl = jd.get("jobLocation")
+        if isinstance(jl, dict):
+            addr = jl.get("address") or {}
+            if isinstance(addr, dict):
+                loc = str(addr.get("addressCountry") or addr.get("addressLocality") or "")
+        elif isinstance(jl, list) and jl and isinstance(jl[0], dict):
+            addr = jl[0].get("address") or {}
+            if isinstance(addr, dict):
+                loc = str(addr.get("addressCountry") or "")
+        details["remote"] = loc_type.upper() == "TELECOMMUTE"
+        details["posted_date"] = parse_iso_date(jd.get("datePosted")) or ""
+        emails.extend(extract_emails(desc_text))
+        text_parts = [
+            f"Company: {details['company']}" + (f" ({same_as})" if details["domain"] else ""),
+            f"Role: {details['role']}",
+            f"Location type: {loc_type} {loc}".strip(),
+        ]
+        if sal:
+            text_parts.append(f"Salary: {sal}")
+        if emails:
+            text_parts.append("Emails: " + ", ".join(dict.fromkeys(emails)))
+        text_parts.append(desc_text)
+        details["text"] = "\n".join(p for p in text_parts if p and p != "Company: ()")[:6000]
+    else:
+        text = strip_html(html or "")
+        details["text"] = (f"{og}\n{text}" if og else text)[:5000]
+    if not details["domain"]:
+        details["domain"] = extract_outbound_domain(html or "") or ""
+    dedup_emails = list(dict.fromkeys(emails))
+    details["emails"] = dedup_emails
+    if not details["domain"]:
+        for e in dedup_emails:
+            ed = e.split("@")[-1]
+            if not is_freemail(ed) and not is_blocked_domain(ed):
+                details["domain"] = canonical_company_domain(ed) or ed
+                break
+    return details
+
+
+def fetch_post_details(url: str) -> tuple[dict | None, str]:
     if not url or len(url) > 500:
-        return "", "url rejected (empty or too long)"
+        return None, "url rejected (empty or too long)"
 
     if is_linkedin_url(url):
-        # oEmbed is public and returns author + title, no auth. Full body almost never needs login-free fetch to work.
         try:
             r = http.session().get(f"https://www.linkedin.com/oembed?url={quote(url, safe='')}",
                                    timeout=15, headers={"User-Agent": UA_BROWSER, "Accept": "application/json"})
@@ -40,67 +141,87 @@ def fetch_post_public(url: str) -> tuple[str, str]:
                     parts = [str(data.get(k, "")) for k in ("title", "author_name", "html")]
                     oembed_text = strip_html(" ".join(parts))
                     if len(oembed_text) > 40:
-                        return oembed_text[:3000], "partial: LinkedIn oEmbed only (paste full post text for best results)"
+                        return ({"text": oembed_text[:4000], "company": str(data.get("author_name") or ""),
+                                 "emails": extract_emails(oembed_text)},
+                                "partial: LinkedIn oEmbed only (paste full post text for best results)")
                 except Exception:  # noqa: BLE001
                     pass
         except Exception as e:  # noqa: BLE001
-            log.info("linkedin oembed failed: %s", e)
+            log.info("linkedin oembed failed: %s", type(e).__name__)
         html = fetch_text(url, timeout=15, headers={"User-Agent": UA_BROWSER})
         if html and len(html) > 800 and "authwall" not in html.lower():
-            return strip_html(html)[:4000], "fetched public post HTML"
-        return "", "LinkedIn blocked anonymous fetch — paste the post text"
+            emails = extract_emails(html)
+            text = strip_html(html)[:4000]
+            if emails:
+                text = f"Emails: {', '.join(emails)}\n{text}"
+            return {"text": text, "emails": emails}, "fetched public post HTML"
+        return None, "LinkedIn blocked anonymous fetch — paste the post text (with --url for attribution)"
 
     if is_wellfound_url(url):
         html = fetch_text(url, timeout=15, headers={"User-Agent": UA_BROWSER})
         if html and len(html) > 500:
-            text = strip_html(html)
-            # keep og: tags too — wellfound sometimes renders the job description in meta tags only
-            og = " ".join(re.findall(r'<meta[^>]+(?:property|name)="(?:og:description|description)"[^>]+content="([^"]+)"', html, re.I))
-            if og:
-                text = f"{og} {text}"
-            return text[:5000], "fetched public page"
-        return "", "Wellfound blocked anonymous fetch — paste the job text"
+            details = _parse_wellfound_html(html)
+            return details, "fetched public Wellfound page (JSON-LD)" if details["role"] else "fetched public page"
+        return None, "Wellfound blocked anonymous fetch — paste the job text"
 
     html = fetch_text(url, timeout=15, headers={"User-Agent": UA_BROWSER})
     if html:
-        return strip_html(html)[:4000], "fetched page"
-    return "", "could not fetch URL"
+        emails = extract_emails(html)
+        text = strip_html(html)[:5000]
+        if emails:
+            text = f"Emails: {', '.join(emails)}\n{text}"
+        return {"text": text, "emails": emails, "domain": extract_outbound_domain(html or "") or ""}, "fetched page"
+    return None, "could not fetch URL"
 
 
-def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str = "") -> fresh_lead:
+def fetch_post_public(url: str) -> tuple[str, str]:
+    """Best-effort public fetch. Returns (text, note). Empty text => ask user to paste manually."""
+    details, note = fetch_post_details(url)
+    if not details or not details.get("text"):
+        return "", note
+    return details["text"], note
+
+
+def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str = "",
+                            company: str = "", role: str = "", domain: str = "",
+                            candidate_emails: list[str] | None = None, remote_hint: bool = False) -> fresh_lead:
     source = "linkedin" if (url and is_linkedin_url(url)) else ("wellfound" if (url and is_wellfound_url(url)) else "paste")
     text = (text or "").strip()
-    emails = extract_emails(text)
-    dom = ""
-    if url:
+    # De-obfuscation happens inside extract_emails ([at], (at), [dot], 'name at domain dot com')
+    emails = list(dict.fromkeys(list(candidate_emails or []) + extract_emails(text)))
+    dom = canonical_company_domain(domain or "") if domain else ""
+    if not dom and url:
         d = normalize_domain(url)
-        # wellfound/linkedin host is never the startup domain
         if d and not is_blocked_domain(d):
-            dom = d
+            dom = canonical_company_domain(d) or d
     if not dom:
-        m = re.search(r"https?://([A-Za-z0-9.\-]+)", text)
-        if m:
-            d = normalize_domain(m.group(1))
-            if d and not is_blocked_domain(d):
-                dom = d
+        for m in re.finditer(r"https?://([A-Za-z0-9.\-]+)", text):
+            cand = normalize_domain(m.group(1))
+            if cand and not is_blocked_domain(cand):
+                dom = canonical_company_domain(cand) or cand
+                break
     if not dom and emails:
         ed = emails[0].split("@")[-1].lower()
-        dom = "" if is_freemail(ed) else ed  # a freemail address is never the startup's domain
+        dom = ("" if is_freemail(ed) else canonical_company_domain(ed))  # freemail != company domain
 
     first_line = text.split("\n", 1)[0][:140]
+    comp_name = (company or first_line.split("|")[0].split(" - ")[0].strip()[:80] or dom or "Unknown company")
+    role_title = role or "Remote internship (post)"
     lead = fresh_lead(
-        company=(first_line.split("|")[0].split(" - ")[0].strip()[:80] or dom or "Unknown company"),
-        domain=dom,
+        company=comp_name,
+        domain=dom or "",
         source=source,
         source_url=url,
-        role="Remote internship (post)",
+        role=role_title,
         raw_text=text[:6000],
         contact_email=emails[0] if emails else "",
-        pub_date=posted_date or "",
-        remote=looks_remote(text),
+        candidate_emails=emails[:8],
+        pub_date=parse_iso_date(posted_date) if posted_date else "",
+        remote=remote_hint or looks_remote(text),
         stipend_signal=looks_paid(text),
         unpaid_signal=is_unpaid(text),
         intern=bool(re.search(r"intern", text, re.I)),
+        lane="cold",
     )
     lead.stack_hits = list(dict.fromkeys(lead.stack_hits))
     return lead

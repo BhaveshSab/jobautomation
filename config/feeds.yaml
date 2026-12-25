@@ -1,41 +1,54 @@
 # ============================================================================
-# Lane A discovery sources. Edit freely — every source is optional and fails soft.
+# Lane A discovery sources (COLD outreach). Edit freely — every source fails soft.
+# JSearch & Gmail job-alert digests run separately in sources/manual_track.py and
+# write ONLY to the manual_jobs table (apply_manual track — never cold-emailed).
 # ============================================================================
 
-# yc-oss static API: one JSON file per batch. Add/remove batches as they publish.
+# yc-oss static API: company directory (NOT a dated funding feed).
+# Only hiring/active startups are kept; YC batch membership NEVER earns funding recency points.
 yc_batches:
   - winter-2027
   - fall-2026
   - summer-2026
   - spring-2026
-  - winter-2026
 
-# Funding / launch RSS feeds (checked against FUNDING_RE in textutil.py)
+# Funding & launch RSS feeds
 rss_feeds:
   - name: TechCrunch Startups
     url: https://techcrunch.com/category/startups/feed/
+    kind: funding
   - name: TechCrunch Venture
     url: https://techcrunch.com/category/venture/feed/
+    kind: funding
   - name: Inc42
     url: https://inc42.com/feed/
+    kind: funding
   - name: Entrackr
     url: https://entrackr.com/rss
+    kind: funding
   - name: YourStory
     url: https://yourstory.com/feed
+    kind: funding
   - name: EU-Startups
     url: https://eu-startups.com/feed/
+    kind: funding
   - name: Sifted
     url: https://sifted.eu/feed
+    kind: funding
   - name: Tech.eu
     url: https://tech.eu/feed/
+    kind: funding
   - name: Crunchbase News
     url: https://news.crunchbase.com/feed/
+    kind: funding
   - name: Product Hunt AI
     url: https://www.producthunt.com/feed?category=artificial-intelligence
+    kind: launch
   - name: Product Hunt Developer Tools
     url: https://www.producthunt.com/feed?category=developer-tools
+    kind: launch
 
-# Remote job boards (internship-focused)
+# Remote job boards (internship-focused; senior/manager/director/executive/volunteer titles excluded)
 boards:
   remotive:
     enabled: true
@@ -43,11 +56,19 @@ boards:
     params: { search: "intern", limit: 50 }
   himalayas:
     enabled: true
-    # Free key: https://himalayas.app  (sign up -> API). Without a key this source is skipped.
-    # Supports worldwide + employment_type=Intern + seniority=Entry-level per himalayas.app/jobs/api docs.
-    requires_key: true
+    # Works KEYLESS (200 OK without HIMALAYAS_API_KEY; key is optional for higher limits).
+    # jobauto forces ai_training=hide, employment_type=Intern, timezone=UTC+05:30, sort=recent (unless overridden),
+    # keeps limit <= 20 (never offset), checks locationRestrictions & timezoneRestrictions on EVERY job,
+    # and preserves applicationLink VERBATIM.
+    requires_key: false
     url: https://himalayas.app/jobs/api/search
-    params: { employment_type: "Intern", seniority: "Entry-level", worldwide: "true", limit: 50 }
+    params:
+      ai_training: "hide"
+      employment_type: "Intern"
+      timezone: "UTC+05:30"
+      sort: "recent"
+      limit: 20
+      max_pages: 2
   jobicy:
     enabled: true
     url: https://jobicy.com/api/v2/remote-jobs
@@ -61,7 +82,7 @@ boards:
     url: https://www.arbeitnow.com/api/job-board-api
     pages: 2
 
-# Hacker News "Who is hiring?" + Show HN via Algolia (no key needed)
+# Hacker News "Who is hiring?" (top-level comments only) + Show HN (cold product launches, NOT funding)
 hn:
   who_is_hiring: true
   show_hn: true

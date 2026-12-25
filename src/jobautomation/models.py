@@ -1,43 +1,60 @@
-"""Lead model and lifecycle states."""
+"""Lead model, lifecycle states and row (de)serialization."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, asdict
 from typing import Optional
 
-# Lifecycle:
-#  discovered -> enriched -> verified -> drafted -> pending_approval -> approved -> sent
-#                                  \-> rejected (policy) / low_score / failed
-STATUS_DISCOVERED = "discovered"
+# Canonical granular lifecycle states:
+# new -> rejected_hard | failed_fetch (retryable, max 3) | rejected_score (post-fetch/score)
+#      -> enriched (verified contact ready for draft) | held_accept_all (manual review)
+#      -> drafted (awaiting human approval) -> approved -> sent (or gmail_draft in draft mode)
+#      -> replied | bounced
+STATUS_NEW = "new"
+STATUS_FAILED_FETCH = "failed_fetch"
+STATUS_REJECTED_HARD = "rejected_hard"
+STATUS_REJECTED_SCORE = "rejected_score"
 STATUS_ENRICHED = "enriched"
-STATUS_VERIFIED = "verified"
-STATUS_REJECTED = "rejected"        # failed a hard policy (unpaid, no remote, no stipend, …)
-STATUS_LOW_SCORE = "low_score"      # scored below threshold
-STATUS_PENDING = "pending_approval" # drafted, waiting for you
-STATUS_SKIPPED = "skipped"          # you pressed Skip
-STATUS_APPROVED = "approved"
+STATUS_HELD_ACCEPT_ALL = "held_accept_all"
+STATUS_DRAFTED = "drafted"
 STATUS_SENT = "sent"
 STATUS_REPLIED = "replied"
-STATUS_FAILED = "failed"
-STATUS_DRAFT_ONLY = "gmail_draft"   # approved & saved as Gmail draft (SEND_MODE=draft)
+STATUS_BOUNCED = "bounced"
 
-VERIFY_VALID = "valid"              # upstream verifier says valid
-VERIFY_ACCEPT_ALL = "accept_all"    # domain accepts everything (risky but deliverable-ish)
+# Legacy statuses retained so pre-existing DB rows & integrations still work:
+STATUS_DISCOVERED = "discovered"
+STATUS_VERIFIED = "verified"
+STATUS_REJECTED = "rejected"
+STATUS_LOW_SCORE = "low_score"
+STATUS_PENDING = "pending_approval"
+STATUS_SKIPPED = "skipped"
+STATUS_APPROVED = "approved"
+STATUS_FAILED = "failed"
+STATUS_DRAFT_ONLY = "gmail_draft"   # approved & saved as Gmail draft (SEND_MODE=draft), not yet sent
+
+DRAFT_PENDING_STATUSES = ("drafted", "pending_approval")
+# Lead states that mean we already committed effort/contact to this company (used by cooldown)
+CONTACT_ACTIVE_STATUSES = ("enriched", "drafted", "pending_approval", "approved", "sent", "gmail_draft", "replied", "bounced")
+
+VERIFY_VALID = "valid"              # upstream verifier says valid / deliverable / verified
+VERIFY_CATCH_ALL = "catch_all"      # domain accepts everything (risky — held unless ALLOW_ACCEPT_ALL_SEND=1)
+VERIFY_ACCEPT_ALL = VERIFY_CATCH_ALL  # legacy alias; canonical stored value is 'catch_all'
 VERIFY_MX_OK = "mx_ok"              # syntax + MX ok, not SMTP/API verified
 VERIFY_INVALID = "invalid"
 VERIFY_UNKNOWN = "unknown"
 
-SENDABLE_VERIFY = {VERIFY_VALID, VERIFY_ACCEPT_ALL}
+SENDABLE_VERIFY = {VERIFY_VALID}
 
 
 @dataclass
 class Lead:
     company: str = ""
     domain: str = ""
-    source: str = ""                # yc | hn-whohiring | remotive | jobicy | remoteok | arbeitnow | himalayas | rss:<name> | ats:<name> | linkedin | wellfound | paste
+    source: str = ""                # yc | hn-whohiring | remotive | jobicy | remoteok | arbeitnow | himalayas | rss:<name> | launch:... | show-hn | ats:... | linkedin | wellfound | paste
     source_url: str = ""
     role: str = ""
     remote: bool = False
-    stipend_signal: bool = False    # paid/stipend keyword present
+    stipend_signal: bool = False    # paid/stipend signal present (local)
     unpaid_signal: bool = False
     intern: bool = False
     funded: bool = False
@@ -46,32 +63,93 @@ class Lead:
     contact_name: str = ""
     contact_first: str = ""
     contact_last: str = ""
-    contact_role: str = ""          # founder | cto | head of eng | ... (free text)
+    contact_role: str = ""          # explicit role or "" / "unknown" / "generic" — NEVER defaulted to "founder"
     contact_email: str = ""
     verify_status: str = VERIFY_UNKNOWN
     verify_detail: str = ""
     score: int = 0
-    raw_text: str = ""              # post/description/article text used for drafting
-    pub_date: str = ""              # ISO date of the post/article if known
-    # drafting outputs
+    raw_text: str = ""
+    pub_date: str = ""              # real initial publish date (not 'last updated')
     fit: str = ""
     subject: str = ""
     body: str = ""
     matched_project: str = ""
     resume_track: str = ""          # ai | backend
     one_line_hook: str = ""
-    status: str = STATUS_DISCOVERED
+    status: str = STATUS_NEW
     followup_stage: int = 0
     sent_at: str = ""
     last_error: str = ""
     id: Optional[int] = None
 
+    # ---- new columns (added via idempotent migrations on existing DBs) ----
+    company_domain: str = ""        # canonical root company domain for dedup & 90-day cooldown
+    lane: str = "cold"              # cold | apply_manual
+    application_link: str = ""      # verbatim external apply link (Himalayas etc.), never rewritten
+    first_seen_at: str = ""         # local first-seen timestamp (protects against updated_at bumps)
+    last_attempt_at: str = ""
+    retry_count: int = 0
+    drafted_at: str = ""
+    verified_at: str = ""
+    pub_date_is_updated: bool = False
+    sources: str = ""               # comma-separated merged source labels
+    candidate_emails: list[str] = field(default_factory=list)
+    decision_makers: list[dict] = field(default_factory=list)
+    site_text: str = ""
+    site_fetched: bool = False
+    work_mode: str = "unclear"      # remote | hybrid | onsite | unclear
+    remote_india_eligible: Optional[bool] = None
+    pay_status: str = "unknown"     # paid | unpaid | equity_only | unknown
+    pay_evidence: str = ""
+    funding_stage: str = "unknown"  # pre_seed | seed | series_a | series_b_plus | none | unknown
+    funding_days_ago: Optional[int] = None
+    funding_tier: int = 0
+    funding_pub_date: str = ""      # dated funding announcement date (RSS only; never YC batch date)
+    is_genuine: Optional[bool] = None
+    genuineness_confidence: int = 0
+    classification_json: str = ""
+    email_provider: str = ""        # post_inline | site_inline | hunter | datagma | pattern | manual
+    email_verifier: str = ""        # hunter_finder | zerobounce | hunter_verifier | datagma | mx_only | none
+    email_verification_status: str = ""
+    manual_override: bool = False
+    gmail_draft_id: str = ""
+    gmail_message_id: str = ""
+    gmail_thread_id: str = ""
+
     def to_row(self) -> dict:
         d = asdict(self)
-        d["remote"] = int(bool(self.remote))
-        d["stipend_signal"] = int(bool(self.stipend_signal))
-        d["unpaid_signal"] = int(bool(self.unpaid_signal))
-        d["intern"] = int(bool(self.intern))
-        d["funded"] = int(bool(self.funded))
+        for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
+                  "pub_date_is_updated", "site_fetched", "manual_override"):
+            d[b] = int(bool(getattr(self, b)))
+        d["remote_india_eligible"] = None if self.remote_india_eligible is None else int(bool(self.remote_india_eligible))
         d["stack_hits"] = ",".join(self.stack_hits or [])
+        d["candidate_emails"] = json.dumps(self.candidate_emails or [], ensure_ascii=False)
+        d["decision_makers"] = json.dumps(self.decision_makers or [], ensure_ascii=False)
         return d
+
+    @classmethod
+    def from_row(cls, row) -> "Lead":
+        keys = set(cls.__dataclass_fields__)
+        data = {k: row[k] for k in row.keys() if k in keys}
+        for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
+                  "pub_date_is_updated", "site_fetched", "manual_override"):
+            data[b] = bool(data.get(b, 0))
+        rie = data.get("remote_india_eligible")
+        data["remote_india_eligible"] = None if rie is None else bool(rie)
+        sh = data.get("stack_hits")
+        data["stack_hits"] = [s for s in sh.split(",") if s] if isinstance(sh, str) else (list(sh) if isinstance(sh, list) else [])
+        for jf in ("candidate_emails", "decision_makers"):
+            val = data.get(jf)
+            if isinstance(val, str):
+                try:
+                    data[jf] = json.loads(val) if val.strip() else []
+                except json.JSONDecodeError:
+                    data[jf] = []
+            elif val is None:
+                data[jf] = []
+        if data.get("funding_days_ago") is not None:
+            try:
+                data["funding_days_ago"] = int(data["funding_days_ago"])
+            except (ValueError, TypeError):
+                data["funding_days_ago"] = None
+        return cls(**data)

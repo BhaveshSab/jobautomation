@@ -1,6 +1,4 @@
-"""End-to-end pipeline with ALL network/LLM mocked. Verifies the safety properties the user demanded."""
-import pytest
-
+"""End-to-end pipeline tests — ALL network/LLM mocked. Verifies safety & credit-first order."""
 import jobautomation.enrich as enrich_mod
 import jobautomation.pipeline as pl
 from jobautomation.models import Lead
@@ -8,148 +6,176 @@ from jobautomation.models import Lead
 
 def _lead(**kw):
     base = dict(company="Acme", domain="acme.ai", source="remotive",
-                raw_text="Remote internship, NestJS PostgreSQL backend. Stipend $1500/month. We are hiring.",
-                remote=True, stipend_signal=True, intern=True, stack_hits=["nestjs"])
+                raw_text="Remote software engineering internship. Work from home worldwide, NestJS PostgreSQL backend. Stipend $1500/month. We are hiring software interns now.",
+                work_mode="remote", remote_india_eligible=True,
+                remote=True, stipend_signal=True, pay_status="paid",
+                intern=True, stack_hits=["nestjs", "postgresql"])
     base.update(kw)
     return Lead(**base)
 
 
-def _mock_all(monkeypatch):
-    monkeypatch.setattr(enrich_mod, "verify_email",
-                        lambda email, settings, hunter_verifier=None, prospeo_verifier=None: ("mx_ok", "mx ok (test)"))
-    monkeypatch.setattr(pl, "collect_all", lambda settings: [])
-    monkeypatch.setattr("jobautomation.profile.load_profile", lambda *a, **k: {
-        "resume_facts": "facts", "templates": "templates", "routing_rules": "rules",
-        "followup_templates": "fu"})
-
-
-def _good_gemini(monkeypatch):
+def _mock_all(monkeypatch, verify_status="valid"):
+    monkeypatch.setattr(enrich_mod.Enricher, "_verify_with_meta",
+                        lambda self, email: (verify_status, f"test:{verify_status}", "zerobounce"))
+    monkeypatch.setattr(pl, "fetch_site_text_detailed",
+                        lambda target, settings, **kw: ("Remote NestJS PostgreSQL software startup site.", {
+                            "ok": True, "transient": False, "homepage_ok": True, "pages_fetched": 1, "emails": []}))
+    monkeypatch.setattr(pl, "run_manual_track", lambda s, d: {"jsearch": 0, "gmail_digest": 0})
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [])
+    monkeypatch.setattr(pl, "_draft_for_lead", lambda lead, s, d, g, p, note="": _stamp_draft(lead))
     from jobautomation import gemini as gmod
-    def fake_draft(self, prompt, **kw):
-        return {"fit": "backend", "subject": "Remote Backend Intern | ledger proof",
-                "body": ("Hey Ada,\n\nSkipping the fake compliment about your site. I'm Bhavesh, 3rd-year "
-                         "B.Tech at PEC Chandigarh, building ledgers where race conditions and drift are not "
-                         "acceptable. Looking for a remote backend internship alongside college.\n\n"
-                         "VendorBridge: Node.js/Express 5, PostgreSQL/Prisma, append-only double-entry "
-                         "ledger with row locks, 692 automated checks. AssetFlow: NestJS + BullMQ, "
-                         "451 checks, 12-job CI, 14s row-verified S3 restore.\n\n"
-                         "Have a flaky migration backlog? Happy to PR a fix first.\n\nBest,\nBhavesh"),
-                "matched_project": "VendorBridge", "resume_track": "backend",
-                "one_line_hook": "ledger race conditions", "reason": "fintech"}
-    monkeypatch.setattr(gmod.GeminiClient, "draft_email", fake_draft)
+    monkeypatch.setattr(gmod.GeminiClient, "classify_lead",
+                        lambda self, text, **kw: {**self.heuristic_classify(text), "is_genuine": True,
+                                                  "work_mode": "remote", "remote_india_eligible": True,
+                                                  "pay_status": "paid", "pay_evidence": "$1500/month"})
     monkeypatch.setattr(gmod.GeminiClient, "available", property(lambda self: True))
 
 
-def test_unpaid_lead_rejected(settings, db, monkeypatch):
+def _stamp_draft(lead):
+    lead.fit = "backend"
+    lead.subject = "Remote Backend Intern | ledger proof"
+    lead.body = ("Hey Ada,\n\nRemote backend internship with VendorBridge double-entry ledger proof. "
+                 "Best,\nBhavesh")
+    lead.matched_project = "VendorBridge"
+    lead.resume_track = "backend"
+    from jobautomation.db import utcnow
+    lead.status = "drafted"
+    lead.drafted_at = utcnow()
+    return lead
+
+
+def test_unpaid_lead_rejected_before_credits(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
+    enrich_calls = []
+    monkeypatch.setattr(enrich_mod.Enricher, "enrich", lambda self, l: enrich_calls.append(1) or l)
     leads = [_lead(raw_text="unpaid volunteer internship, equity only, no stipend, remote",
-                   stipend_signal=False, unpaid_signal=True)]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+                   stipend_signal=False, unpaid_signal=True, pay_status="unpaid")]
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: leads)
     out = pl.run_daily(settings, db)
-    assert out["rejected"] == 1
-    assert db.counts_by_status().get("pending_approval", 0) == 0
+    assert out.get("rejected_hard") == 1
+    assert enrich_calls == []  # zero enrichment credits spent on unpaid
+
+
+def test_scam_paid_program_rejected_before_credits(settings, db, monkeypatch):
+    _mock_all(monkeypatch)
+    from jobautomation import gemini as gmod
+    # Even when model marks is_genuine/paid, deterministic scam guard + classifier flag must block
+    monkeypatch.setattr(gmod.GeminiClient, "classify_lead",
+                        lambda self, text, **kw: {
+                            "is_genuine": True, "confidence": 90, "work_mode": "remote",
+                            "remote_india_eligible": True, "pay_status": "paid",
+                            "pay_evidence": "write up to 10k per month",
+                            "is_scam_or_paid_program": True, "scam_evidence": "write up to 10k per month",
+                            "funding_stage": "unknown", "funding_days_ago": None,
+                            "decision_makers": [], "role": "writer", "company": "ScamCo", "reason": "x"})
+    enrich_calls = []
+    monkeypatch.setattr(enrich_mod.Enricher, "enrich", lambda self, l: enrich_calls.append(1) or l)
+    lead = _lead(company="ScamCo", domain="scamco.example",
+                 raw_text="Content gig internship remote. Writers can write up to 10k per month from home. Apply now to start earning!")
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [lead])
+    out = pl.run_daily(settings, db)
+    assert out.get("rejected_hard", 0) >= 1
+    assert enrich_calls == []
+    assert db.counts_by_status().get("drafted", 0) == 0
 
 
 def test_job_like_without_remote_rejected(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
-    leads = [_lead(remote=False, raw_text="Onsite-only internship in Berlin, stipend $1500/month, we are hiring NestJS")]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+    leads = [_lead(remote=False, work_mode="onsite", raw_text="Onsite-only internship in Berlin office, stipend $1500/month, NestJS backend software role hiring")]
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: leads)
     out = pl.run_daily(settings, db)
-    assert out["rejected"] == 1
+    assert out.get("rejected_hard") == 1
 
 
 def test_good_lead_drafted_and_queued(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
     leads = [_lead(contact_email="founder@acme.ai", contact_name="Ada Lovelace",
                    contact_first="Ada", contact_last="Lovelace", contact_role="founder")]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: leads)
     out = pl.run_daily(settings, db)
-    assert out.get("pending_approval") == 1
+    assert out.get("drafted") == 1
     row = db.conn.execute("SELECT * FROM leads").fetchone()
-    assert row["status"] == "pending_approval"
-    assert row["verify_status"] == "mx_ok"
+    assert row["status"] == "drafted"
+    assert row["verify_status"] == "valid"
+    assert row["email_verifier"] == "zerobounce"
     assert "VendorBridge" in row["body"]
-    assert row["subject"].startswith("Remote Backend")
 
 
 def test_dedupe_blocks_same_domain_twice(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
-    lead = _lead(contact_email="founder@acme.ai")
-    monkeypatch.setattr(pl, "collect_all", lambda settings: [lead])
+    lead = _lead(contact_email="founder@acme.ai", contact_role="founder")
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [lead])
     pl.run_daily(settings, db)
     out2 = pl.run_daily(settings, db)
     assert out2.get("duplicate") == 1
-    assert db.counts_by_status().get("pending_approval", 0) == 1
+    assert db.counts_by_status().get("drafted", 0) == 1
 
 
 def test_daily_cap_respected(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
     settings.daily_draft_cap = 1
-    leads = [_lead(domain="a1.ai", company="A1", contact_email="a@a1.ai"),
-             _lead(domain="b2.ai", company="B2", contact_email="b@b2.ai")]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+    leads = [_lead(domain="a1.ai", company="A1", contact_email="a@a1.ai", contact_role="founder"),
+             _lead(domain="b2.ai", company="B2", contact_email="b@b2.ai", contact_role="founder")]
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: leads)
     out = pl.run_daily(settings, db)
-    assert out.get("pending_approval") == 1
+    assert out.get("drafted") == 1
     assert out.get("daily_cap") == 1
 
 
-def test_low_score_not_drafted(settings, db, monkeypatch):
+def test_low_score_dropped_after_site_fetch(settings, db, monkeypatch):
     _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
-    lead = _lead(raw_text="remote writing jobs, stipend, hiring", stack_hits=[], funded=False,
-                 remote=True, stipend_signal=True, intern=True, contact_role="",
-                 contact_email="jobs@randomwriter.example")
-    # remove stack match (+25) and founder role (+20) and funded (+25) => 30+5=35 < 70
-    monkeypatch.setattr(pl, "collect_all", lambda settings: [lead])
+    site_fetches = []
+    monkeypatch.setattr(pl, "fetch_site_text_detailed",
+                        lambda target, settings, **kw: (site_fetches.append(target) or ("site", {"ok": True, "transient": False, "emails": []})))
+    lead = _lead(raw_text="remote writing role with competitive pay", stack_hits=[], pay_status="unknown",
+                 stipend_signal=False, work_mode="unclear", remote=True)
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [lead])
     out = pl.run_daily(settings, db)
-    assert out.get("low_score") == 1
+    assert site_fetches != []  # site fetched BEFORE score drop
+    assert out.get("rejected_score", 0) == 1
+    assert out.get("drafted", 0) == 0
 
 
-def test_paste_lane_requires_stipend(settings, db, monkeypatch):
-    _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
+def test_paste_lane_requires_stipend_when_enabled(settings):
+    settings.paste_require_stipend = True
     lead = _lead(source="linkedin",
-                 raw_text="We are hiring a remote intern to build with us. Apply at careers@acme.ai. Remote ok.",
-                 stipend_signal=False, unpaid_signal=False)
-    ok, reason = pl.policy_violations(lead, settings), None
-    assert any("stipend" in r for r in ok)
-
-
-def test_paste_lane_requires_email(settings, db, monkeypatch):
-    _mock_all(monkeypatch)
-    lead = _lead(source="wellfound",
-                 raw_text="Hiring remote intern! Paid stipend $1200/month. Apply via our site form. We are hiring.",
-                 stipend_signal=True)
+                 raw_text="We are hiring a software intern to build with us. Apply at careers@acme.ai. Remote ok.",
+                 stipend_signal=False, pay_status="unknown")
     reasons = pl.policy_violations(lead, settings)
-    assert any("no email" in r for r in reasons)
+    assert any("stipend" in r for r in reasons)
+    settings.paste_require_stipend = False
+    assert not any("stipend" in r for r in pl.policy_violations(lead, settings))
 
 
-def test_gemini_skip_fit_marks_failed(settings, db, monkeypatch):
-    _mock_all(monkeypatch)
+def test_paste_lane_email_flag(settings):
+    settings.paste_require_email = True
+    lead = _lead(source="wellfound",
+                 raw_text="Hiring remote software intern! Paid stipend $1200/month. Apply via our site form.",
+                 candidate_emails=[], contact_email="")
+    assert any("no email" in r for r in pl.policy_violations(lead, settings))
+    settings.paste_require_email = False
+    assert not any("no email" in r for r in pl.policy_violations(lead, settings))
+
+
+def test_gemini_skip_fit_preserves_enrichment(settings, db, monkeypatch):
+    real_dfl = pl._draft_for_lead  # capture real validator wrapper before mock_all replaces it
+    _mock_all(monkeypatch, verify_status="valid")
     from jobautomation import gemini as gmod
-    monkeypatch.setattr(gmod.GeminiClient, "available", property(lambda self: True))
     monkeypatch.setattr(gmod.GeminiClient, "draft_email",
                         lambda self, prompt, **kw: {"fit": "skip", "subject": "", "body": ""})
-    leads = [_lead(contact_email="founder@acme.ai", stack_hits=["nestjs"], funded=True,
-                   pub_date="", contact_role="founder")]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+    monkeypatch.setattr(pl, "_draft_for_lead", real_dfl)
+    lead = _lead(contact_email="founder@acme.ai", contact_role="founder",
+                 decision_makers=[{"name": "Founder Person", "role": "founder"}])
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [lead])
     out = pl.run_daily(settings, db)
-    assert out.get("failed") == 1
+    assert out.get("draft_failed_kept_enriched", 0) == 1
+    assert db.counts_by_status().get("enriched", 0) == 1
 
 
 def test_invalid_email_never_drafted(settings, db, monkeypatch):
-    _mock_all(monkeypatch)
-    _good_gemini(monkeypatch)
-    monkeypatch.setattr(enrich_mod, "verify_email",
-                        lambda email, settings, hunter_verifier=None, prospeo_verifier=None: ("invalid", "hunter:invalid"))
-    leads = [_lead(contact_email="ghost@acme.ai", stack_hits=["nestjs"], funded=True,
-                   contact_role="founder")]
-    monkeypatch.setattr(pl, "collect_all", lambda settings: leads)
+    _mock_all(monkeypatch, verify_status="invalid")
+    lead = _lead(contact_email="ghost@acme.ai", contact_role="founder")
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [lead])
     out = pl.run_daily(settings, db)
-    assert out.get("failed") == 1
-    assert db.counts_by_status().get("pending_approval", 0) == 0
+    assert out.get("drafted", 0) == 0
+    assert out.get("rejected_hard", 0) == 1

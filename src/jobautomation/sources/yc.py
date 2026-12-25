@@ -1,43 +1,82 @@
-"""yc-oss static API — pulls entire batches (ALL YC startups, not just funded news)."""
+"""yc-oss static API — company directory of YC startups (NOT a dated funding or job feed)."""
 from __future__ import annotations
 
 import logging
 
 from .base import fetch_json, fresh_lead
-from ..textutil import normalize_domain
+from ..textutil import canonical_company_domain, normalize_domain
 
 log = logging.getLogger("jobauto.sources.yc")
 BASE = "https://yc-oss.github.io/api/batches/{batch}.json"
 
+_INACTIVE_STATUSES = {"inactive", "acquired", "public", "closed", "dead"}
 
-def fetch_yc(batches: list[str]) -> list:
+
+def fetch_yc(batches: list[str], active_only: bool = True) -> list:
     leads = []
+    seen_domains: set[str] = set()
     for batch in batches:
         data = fetch_json(BASE.format(batch=batch), timeout=45)
         if not isinstance(data, list):
             log.warning("YC batch %s unavailable or unexpected shape; skipped", batch)
             continue
         for co in data:
-            website = (co.get("website") or "").strip()
-            domain = normalize_domain(website)
-            if not domain:
+            if not isinstance(co, dict):
                 continue
-            tags = " ".join(co.get("tags") or []) + " " + (co.get("industry") or "")
+            status = str(co.get("status") or "").strip().lower()
+            if status in _INACTIVE_STATUSES:
+                continue
+            # Only startups that actually signal hiring interest (explicit False = not hiring)
+            is_hiring = co.get("isHiring") if "isHiring" in co else co.get("is_hiring")
+            if active_only and is_hiring is False:
+                continue
+
+            website = str(co.get("website") or "").strip()
+            domain = normalize_domain(website)
+            if not domain or "." not in domain:
+                continue
+            cdom = canonical_company_domain(domain) or domain
+            if cdom in seen_domains:
+                continue
+            seen_domains.add(cdom)
+
+            # Mixed casing / schema drift: all_locations (list) vs legacy location (string)
+            locs = co.get("all_locations")
+            if isinstance(locs, list):
+                loc = ", ".join(str(x) for x in locs if x)
+            elif isinstance(locs, str):
+                loc = locs
+            else:
+                loc = str(co.get("location") or "")
+
+            tags = " ".join(str(t) for t in (co.get("tags") or [])) + " " + str(co.get("industry") or "")
             text = " ".join(filter(None, [
-                co.get("one_liner", ""), co.get("long_description", "")[:1200], tags]))
-            loc = co.get("location", "") or ""
-            remote_hint = any(k in text.lower() for k in ("remote", "distributed", "anywhere")) or \
-                          any(k in loc.lower() for k in ("remote", "anywhere"))
+                str(co.get("one_liner") or ""), str(co.get("long_description") or "")[:1200], tags,
+            ]))
+            work_mode_hint = str(co.get("work_mode") or co.get("workMode") or "")
+            remote_hint = (
+                any(k in text.lower() for k in ("remote-first", "fully remote", "distributed", "work from anywhere", "async-first"))
+                or "remote" in loc.lower() or "anywhere" in loc.lower()
+                or work_mode_hint.lower() == "remote"
+            )
+            batch_label = co.get("batch") or batch
+            # CRITICAL: YC directory membership is NOT a fresh funding round. Never set pub_date
+            # or funding_days_ago from batch name or launched_at (company launch date, not funding).
             leads.append(fresh_lead(
-                company=(co.get("name") or "").strip(),
+                company=str(co.get("name") or "").strip(),
                 domain=domain,
                 source="yc",
                 source_url=f"https://www.ycombinator.com/companies/{co.get('slug', '')}".rstrip("/"),
-                role="Founding engineer (internship pitch)",
-                raw_text=f"{text} | Batch: {co.get('batch','')} | HQ: {loc} | Team size: {co.get('team_size','?')}",
-                funded=True,  # YC-backed implies raised (at least the YC deal)
-                funding_summary=f"YC {co.get('batch', '')} batch company",
+                role="Founding engineer (cold internship pitch)",
+                raw_text=f"{text} | Batch: {batch_label} | HQ: {loc} | Team size: {co.get('team_size', '?')} | isHiring: {is_hiring}",
+                funded=True,  # YC-backed context only — funding_tier stays 0 (no recency points)
+                funding_summary=f"YC {batch_label} company directory listing (not a dated funding announcement)",
+                funding_stage="unknown",
+                funding_days_ago=None,
+                funding_pub_date="",
+                funding_tier=0,
                 remote=remote_hint,
                 pub_date="",
+                lane="cold",
             ))
     return leads

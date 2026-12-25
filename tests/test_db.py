@@ -2,14 +2,21 @@ from jobautomation.models import Lead
 from jobautomation.db import Database
 
 
-def test_insert_and_dedupe():
+def test_insert_dedupe_helpers_and_cooldown():
     d = Database(":memory:")
-    lid = d.insert_lead(Lead(company="Acme", domain="acme.ai", contact_email="a@acme.ai"))
+    lid = d.insert_lead(Lead(company="Acme", domain="acme.ai", contact_email="a@acme.ai",
+                             status="rejected_hard"))
     assert lid is not None
     assert d.domain_seen("acme.ai")
     assert d.lead_exists("acme.ai", "a@acme.ai")
-    # exact re-insert hits the unique index -> None, no crash
-    assert d.insert_lead(Lead(company="Acme", domain="acme.ai", contact_email="a@acme.ai")) is None
+    # Rejected rows never put a company on outreach cooldown
+    on_cd, _ = d.is_company_on_cooldown("acme.ai", 90)
+    assert on_cd is False
+    # Multiple contacts at same company allowed now (legacy unique index dropped)
+    lid2 = d.insert_lead(Lead(company="Acme", domain="acme.ai", contact_email="b@acme.ai", status="drafted"))
+    assert lid2 is not None
+    on_cd, _ = d.is_company_on_cooldown("acme.ai", 90)
+    assert on_cd is True
     d.close()
 
 
@@ -20,9 +27,7 @@ def test_status_transitions_and_counts():
     d.update_lead(lid, status="sent", sent_at="2999-01-01T00:00:00+00:00")
     row = d.get_lead(lid)
     assert row["status"] == "sent"
-    assert d.sends_made_today() == 0  # sent_at is in the future relative to 'today' logic? date('now')=2026-12-25
-    d.update_lead(lid, sent_at="2026-12-25T10:00:00+00:00")
-    # note: sends_made_today uses date(sent_at) = date('now'); sent_at stored as ISO with tz — date() parses prefix fine
+    assert d.sends_made_today() == 0
     assert d.counts_by_status().get("sent") == 1
     d.close()
 
@@ -30,9 +35,9 @@ def test_status_transitions_and_counts():
 def test_drafts_today_counter():
     d = Database(":memory:")
     d.insert_lead(Lead(company="A", domain="a.ai", contact_email="a@a.ai",
-                      status="pending_approval", subject="s"))
+                       status="pending_approval", subject="s"))
     d.insert_lead(Lead(company="B", domain="b.ai", contact_email="b@b.ai",
-                      status="skipped", subject="s"))
+                       status="skipped", subject="s"))
     assert d.drafts_made_today() == 2
     d.close()
 
@@ -43,6 +48,8 @@ def test_hunter_credit_ledger():
     d.hunter_credit_spend("finder", 2)
     d.hunter_credit_spend("finder", 3)
     assert d.hunter_credits_used_this_month("finder") == 5
+    d.hunter_credit_spend("verify", 0.5)
+    assert d.hunter_credits_used_this_month("verify") == 0.5
     d.close()
 
 
@@ -56,6 +63,8 @@ def test_followups_flow():
     pend = d.pending_followups()
     assert pend[0]["id"] == fid and pend[0]["company"] == "Acme"
     d.update_followup(fid, status="sent", sent_at="2026-12-25T00:00:00+00:00")
-    d.update_lead(lid, followup_stage=1, sent_at="2026-12-25T00:00:00+00:00")
+    d.update_lead(lid, followup_stage=1)
     assert d.pending_followups() == []
+    # Original sent_at must not be overwritten by updating followup_stage
+    assert d.get_lead(lid)["sent_at"] == "2026-12-20T00:00:00+00:00"
     d.close()

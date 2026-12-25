@@ -1,11 +1,20 @@
-"""SQLite storage: leads + small key/value ledger (Hunter credits, run stats)."""
+"""SQLite storage: leads (granular states, company cooldown), follow-ups, watermarks and credit ledgers.
+
+Migrations are idempotent ALTER TABLE / CREATE TABLE statements — existing
+jobautomation.db files upgrade in place without losing any history.
+"""
 from __future__ import annotations
 
-import json
+import logging
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+
+from .config import resolve_path
+from .textutil import canonical_company_domain
+
+log = logging.getLogger("jobauto.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS leads (
@@ -38,14 +47,45 @@ CREATE TABLE IF NOT EXISTS leads (
   matched_project TEXT NOT NULL DEFAULT '',
   resume_track TEXT NOT NULL DEFAULT '',
   one_line_hook TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'discovered',
+  status TEXT NOT NULL DEFAULT 'new',
   followup_stage INTEGER NOT NULL DEFAULT 0,
   sent_at TEXT NOT NULL DEFAULT '',
   last_error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  company_domain TEXT NOT NULL DEFAULT '',
+  lane TEXT NOT NULL DEFAULT 'cold',
+  application_link TEXT NOT NULL DEFAULT '',
+  first_seen_at TEXT NOT NULL DEFAULT '',
+  last_attempt_at TEXT NOT NULL DEFAULT '',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  drafted_at TEXT NOT NULL DEFAULT '',
+  verified_at TEXT NOT NULL DEFAULT '',
+  pub_date_is_updated INTEGER NOT NULL DEFAULT 0,
+  sources TEXT NOT NULL DEFAULT '',
+  candidate_emails TEXT NOT NULL DEFAULT '[]',
+  decision_makers TEXT NOT NULL DEFAULT '[]',
+  site_text TEXT NOT NULL DEFAULT '',
+  site_fetched INTEGER NOT NULL DEFAULT 0,
+  work_mode TEXT NOT NULL DEFAULT 'unclear',
+  remote_india_eligible INTEGER,
+  pay_status TEXT NOT NULL DEFAULT 'unknown',
+  pay_evidence TEXT NOT NULL DEFAULT '',
+  funding_stage TEXT NOT NULL DEFAULT 'unknown',
+  funding_days_ago INTEGER,
+  funding_tier INTEGER NOT NULL DEFAULT 0,
+  funding_pub_date TEXT NOT NULL DEFAULT '',
+  is_genuine INTEGER,
+  genuineness_confidence INTEGER NOT NULL DEFAULT 0,
+  classification_json TEXT NOT NULL DEFAULT '',
+  email_provider TEXT NOT NULL DEFAULT '',
+  email_verifier TEXT NOT NULL DEFAULT '',
+  email_verification_status TEXT NOT NULL DEFAULT '',
+  manual_override INTEGER NOT NULL DEFAULT 0,
+  gmail_draft_id TEXT NOT NULL DEFAULT '',
+  gmail_message_id TEXT NOT NULL DEFAULT '',
+  gmail_thread_id TEXT NOT NULL DEFAULT ''
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_leads_domain_email ON leads(domain, contact_email);
 CREATE INDEX IF NOT EXISTS ix_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS ix_leads_domain ON leads(domain);
 
@@ -65,7 +105,62 @@ CREATE TABLE IF NOT EXISTS followups (
   sent_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_followups_status ON followups(status);
+
+CREATE TABLE IF NOT EXISTS manual_jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL DEFAULT '',
+  company TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  application_link TEXT NOT NULL DEFAULT '',
+  raw_text TEXT NOT NULL DEFAULT '',
+  pub_date TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
+
+# (column, DDL definition) for idempotent upgrades of older jobautomation.db files
+_MIGRATION_COLS = [
+    ("source_url", "TEXT NOT NULL DEFAULT ''"),
+    ("status", "TEXT NOT NULL DEFAULT 'new'"),
+    ("contact_email", "TEXT NOT NULL DEFAULT ''"),
+    ("verify_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("verify_detail", "TEXT NOT NULL DEFAULT ''"),
+    ("score", "INTEGER NOT NULL DEFAULT 0"),
+    ("company_domain", "TEXT NOT NULL DEFAULT ''"),
+    ("lane", "TEXT NOT NULL DEFAULT 'cold'"),
+    ("application_link", "TEXT NOT NULL DEFAULT ''"),
+    ("first_seen_at", "TEXT NOT NULL DEFAULT ''"),
+    ("last_attempt_at", "TEXT NOT NULL DEFAULT ''"),
+    ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("drafted_at", "TEXT NOT NULL DEFAULT ''"),
+    ("verified_at", "TEXT NOT NULL DEFAULT ''"),
+    ("pub_date_is_updated", "INTEGER NOT NULL DEFAULT 0"),
+    ("sources", "TEXT NOT NULL DEFAULT ''"),
+    ("candidate_emails", "TEXT NOT NULL DEFAULT '[]'"),
+    ("decision_makers", "TEXT NOT NULL DEFAULT '[]'"),
+    ("site_text", "TEXT NOT NULL DEFAULT ''"),
+    ("site_fetched", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_mode", "TEXT NOT NULL DEFAULT 'unclear'"),
+    ("remote_india_eligible", "INTEGER"),
+    ("pay_status", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("pay_evidence", "TEXT NOT NULL DEFAULT ''"),
+    ("funding_stage", "TEXT NOT NULL DEFAULT 'unknown'"),
+    ("funding_days_ago", "INTEGER"),
+    ("funding_tier", "INTEGER NOT NULL DEFAULT 0"),
+    ("funding_pub_date", "TEXT NOT NULL DEFAULT ''"),
+    ("is_genuine", "INTEGER"),
+    ("genuineness_confidence", "INTEGER NOT NULL DEFAULT 0"),
+    ("classification_json", "TEXT NOT NULL DEFAULT ''"),
+    ("email_provider", "TEXT NOT NULL DEFAULT ''"),
+    ("email_verifier", "TEXT NOT NULL DEFAULT ''"),
+    ("email_verification_status", "TEXT NOT NULL DEFAULT ''"),
+    ("manual_override", "INTEGER NOT NULL DEFAULT 0"),
+    ("gmail_draft_id", "TEXT NOT NULL DEFAULT ''"),
+    ("gmail_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ("gmail_thread_id", "TEXT NOT NULL DEFAULT ''"),
+]
 
 
 def utcnow() -> str:
@@ -76,14 +171,68 @@ def month_key() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
+def _parse_dt(s: str) -> datetime | None:
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
 class Database:
     def __init__(self, path: str):
-        self.path = str(Path(path).expanduser())
+        # Resolve relative DB path against repo root, never CWD
+        self.path = path if path == ":memory:" else resolve_path(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+        self._lead_columns = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(leads)").fetchall()
+        }
+        self.conn.commit()
+
+    def _migrate(self):
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(leads)").fetchall()}
+        for name, ddl in _MIGRATION_COLS:
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE leads ADD COLUMN {name} {ddl}")
+        # Old unique (domain, contact_email) index blocked multiple contacts and stored ''
+        # collisions per domain; cooldown logic replaces it cleanly.
+        self.conn.execute("DROP INDEX IF EXISTS ux_leads_domain_email")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_domain_email ON leads(domain, contact_email)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_company_domain ON leads(company_domain, status)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_source_url ON leads(source_url)")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_contact_email ON leads(contact_email)")
+
+        # Backfill denormalized columns on legacy rows without losing history
+        rows = self.conn.execute(
+            "SELECT id, domain, source, created_at, verify_status FROM leads "
+            "WHERE company_domain = '' OR first_seen_at = '' OR sources = '' OR email_verification_status = ''"
+        ).fetchall()
+        for r in rows:
+            cdom = canonical_company_domain(r["domain"] or "")
+            self.conn.execute(
+                "UPDATE leads SET "
+                "company_domain = CASE WHEN company_domain='' THEN ? ELSE company_domain END, "
+                "first_seen_at = CASE WHEN first_seen_at='' THEN ? ELSE first_seen_at END, "
+                "sources = CASE WHEN sources='' THEN ? ELSE sources END, "
+                "email_verification_status = CASE WHEN email_verification_status='' THEN ? ELSE email_verification_status END "
+                "WHERE id = ?",
+                (cdom, r["created_at"] or utcnow(), r["source"] or "", r["verify_status"] or "unknown", r["id"]),
+            )
+        # Backfill verifier label where unambiguous, and normalize legacy catch-all spellings
+        self.conn.execute("UPDATE leads SET email_verifier='mx_only' WHERE email_verifier='' AND verify_status='mx_ok'")
+        self.conn.execute("UPDATE leads SET email_verifier='hunter_finder' WHERE email_verifier='' AND email_provider='hunter' AND verify_status='valid'")
+        self.conn.execute("UPDATE leads SET verify_status='catch_all' WHERE verify_status IN ('accept-all','accept_all')")
+        self.conn.execute("UPDATE leads SET email_verification_status='catch_all' WHERE email_verification_status IN ('accept-all','accept_all')")
         self.conn.commit()
 
     def close(self):
@@ -91,36 +240,150 @@ class Database:
 
     # ---------- leads ----------
     def lead_exists(self, domain: str, email: str) -> bool:
+        if not email:
+            return False
+        cdom = canonical_company_domain(domain or "")
         row = self.conn.execute(
-            "SELECT 1 FROM leads WHERE domain = ? AND contact_email = ? LIMIT 1",
-            (domain or "", email or ""),
+            "SELECT 1 FROM leads WHERE (company_domain = ? OR domain = ?) AND lower(contact_email) = lower(?) LIMIT 1",
+            (cdom, domain or "", email or ""),
         ).fetchone()
         return row is not None
 
     def domain_seen(self, domain: str) -> bool:
-        if not domain:
+        cdom = canonical_company_domain(domain or "")
+        if not cdom:
             return False
         row = self.conn.execute(
-            "SELECT 1 FROM leads WHERE domain = ? LIMIT 1", (domain,)).fetchone()
+            "SELECT 1 FROM leads WHERE (company_domain = ? OR domain = ?) AND status NOT IN ('failed_fetch') LIMIT 1",
+            (cdom, domain or ""),
+        ).fetchone()
         return row is not None
+
+    def is_company_on_cooldown(self, domain: str, cooldown_days: int = 90) -> tuple[bool, str]:
+        """True only when this startup is already being actively contacted, in the draft queue,
+        or already enriched in the pool — never because of a rejected or failed_fetch row."""
+        cdom = canonical_company_domain(domain or "")
+        if not cdom:
+            return False, ""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, cooldown_days))).isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            "SELECT status, updated_at, sent_at, last_error FROM leads WHERE company_domain = ? OR domain = ?",
+            (cdom, cdom),
+        ).fetchall()
+        for r in rows:
+            st = r["status"]
+            ts = r["sent_at"] or r["updated_at"]
+            dt = _parse_dt(ts)
+            if st in ("sent", "replied", "bounced", "approved", "pending_approval", "drafted", "gmail_draft"):
+                # Drafts queued/sent never go stale within cooldown window unless very old draft (>cooldown)
+                if st in ("drafted", "pending_approval") or dt is None or dt >= datetime.fromisoformat(cutoff):
+                    return True, f"already {st} within company cooldown"
+            elif st == "enriched" and (dt is None or dt >= datetime.fromisoformat(cutoff)):
+                return True, "already enriched in pool (draft from pool first)"
+            elif st == "held_accept_all":
+                hold_cutoff = datetime.now(timezone.utc) - timedelta(days=min(14, max(1, cooldown_days)))
+                if dt is None or dt >= hold_cutoff:
+                    return True, "held_accept_all recently (manual review pending)"
+        return False, ""
+
+    def email_bounced(self, email: str) -> bool:
+        if not email:
+            return False
+        row = self.conn.execute(
+            "SELECT 1 FROM leads WHERE lower(contact_email) = lower(?) AND status = 'bounced' LIMIT 1",
+            (email,),
+        ).fetchone()
+        return row is not None
+
+    def recent_verified_email(self, email: str, max_age_days: int = 30) -> Optional[sqlite3.Row]:
+        """Reuse a recent upstream verification of the same address -> 0 extra Hunter/verifier credits."""
+        if not email:
+            return None
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, max_age_days))).isoformat(timespec="seconds")
+        return self.conn.execute(
+            "SELECT contact_email, verify_status, verify_detail, email_provider, email_verifier, verified_at FROM leads "
+            "WHERE lower(contact_email) = lower(?) AND verify_status IN ('valid','catch_all','accept_all') AND verified_at != '' "
+            "AND julianday(verified_at) >= julianday(?) ORDER BY julianday(verified_at) DESC LIMIT 1",
+            (email, cutoff),
+        ).fetchone()
+
+    def find_leads_by_domain(self, domain: str, statuses: tuple | None = None, limit: int = 50):
+        cdom = canonical_company_domain(domain or "")
+        if not cdom:
+            return []
+        if statuses:
+            ph = ",".join("?" * len(statuses))
+            return self.conn.execute(
+                f"SELECT * FROM leads WHERE company_domain = ? AND status IN ({ph}) ORDER BY id DESC LIMIT ?",
+                (cdom, *statuses, limit),
+            ).fetchall()
+        return self.conn.execute(
+            "SELECT * FROM leads WHERE company_domain = ? ORDER BY id DESC LIMIT ?",
+            (cdom, limit),
+        ).fetchall()
+
+    def find_by_source_url(self, source_url: str):
+        if not source_url:
+            return None
+        return self.conn.execute(
+            "SELECT * FROM leads WHERE source_url = ? ORDER BY id DESC LIMIT 1", (source_url,)
+        ).fetchone()
+
+    def backlog_for_drafting(self, min_score: int = 0, limit: int = 100):
+        """Already-enriched, verified leads that have not been drafted yet — free to draft next."""
+        return self.conn.execute(
+            "SELECT * FROM leads WHERE status IN ('enriched','verified') AND contact_email != '' "
+            "AND subject = '' AND score >= ? ORDER BY funding_tier DESC, score DESC, id DESC LIMIT ?",
+            (min_score, limit),
+        ).fetchall()
 
     def insert_lead(self, lead) -> Optional[int]:
         row = lead.to_row()
         row.pop("id", None)
+        cdom = row.get("company_domain") or canonical_company_domain(row.get("domain", ""))
+        row["company_domain"] = cdom
+        if not row.get("first_seen_at"):
+            row["first_seen_at"] = utcnow()
+        if not row.get("sources") and row.get("source"):
+            row["sources"] = row["source"]
+        if not row.get("email_verification_status"):
+            row["email_verification_status"] = row.get("verify_status") or "unknown"
+        row["created_at"] = utcnow()
+        row["updated_at"] = row["created_at"]
+        allowed = self._lead_columns
+        row = {k: v for k, v in row.items() if k in allowed}
         cols = ", ".join(row)
         placeholders = ", ".join(["?"] * len(row))
         try:
             cur = self.conn.execute(
                 f"INSERT INTO leads ({cols}) VALUES ({placeholders})", list(row.values()))
             self.conn.commit()
-            return int(cur.lastrowid)
-        except sqlite3.IntegrityError:
+            lead.id = int(cur.lastrowid)
+            return lead.id
+        except sqlite3.IntegrityError as e:
+            log.warning("insert_lead integrity error (company=%s email=%s): %s",
+                        lead.company, bool(lead.contact_email), e)
             return None
+
+    def save_new_lead(self, lead, existing_id: int | None = None) -> Optional[int]:
+        if existing_id:
+            fields = lead.to_row()
+            fields.pop("id", None)
+            fields.pop("created_at", None)
+            fields["first_seen_at"] = fields.get("first_seen_at") or utcnow()
+            self.update_lead(existing_id, **fields)
+            lead.id = existing_id
+            return existing_id
+        return self.insert_lead(lead)
 
     def get_lead(self, lead_id: int):
         return self.conn.execute("SELECT * FROM leads WHERE id = ?", (lead_id,)).fetchone()
 
     def list_leads(self, status: str | None = None, limit: int = 100):
+        if status == "drafted":
+            return self.conn.execute(
+                "SELECT * FROM leads WHERE status IN ('drafted','pending_approval') ORDER BY funding_tier DESC, score DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
         if status:
             return self.conn.execute(
                 "SELECT * FROM leads WHERE status = ? ORDER BY score DESC, id DESC LIMIT ?",
@@ -131,35 +394,72 @@ class Database:
     def update_lead(self, lead_id: int, **fields):
         if not fields:
             return
-        fields["updated_at"] = utcnow()
-        sets = ", ".join(f"{k} = ?" for k in fields)
-        self.conn.execute(f"UPDATE leads SET {sets} WHERE id = ?", [*fields.values(), lead_id])
+        clean = {k: v for k, v in fields.items() if k in self._lead_columns and k not in ("id", "created_at")}
+        if "contact_email" in clean and "email_verification_status" not in clean and "verify_status" in clean:
+            clean["email_verification_status"] = clean["verify_status"]
+        if "verify_status" in clean:
+            vs = str(clean["verify_status"] or "unknown")
+            clean["verify_status"] = "catch_all" if vs in ("accept-all", "accept_all") else vs
+            clean["email_verification_status"] = clean["verify_status"]
+        elif "email_verification_status" in clean:
+            ev = str(clean["email_verification_status"] or "")
+            if ev in ("accept-all", "accept_all"):
+                clean["email_verification_status"] = "catch_all"
+        clean["updated_at"] = utcnow()
+        if not clean:
+            return
+        sets = ", ".join(f"{k} = ?" for k in clean)
+        self.conn.execute(f"UPDATE leads SET {sets} WHERE id = ?", [*clean.values(), lead_id])
         self.conn.commit()
 
-    def mark_replied_by_email(self, email: str) -> int:
+    def mark_lead_replied(self, lead_id: int) -> int:
+        self.cancel_followups_for_lead(lead_id)
         cur = self.conn.execute(
-            "UPDATE leads SET status='replied', updated_at=? WHERE contact_email = ? AND status='sent'",
-            (utcnow(), email))
+            "UPDATE leads SET status='replied', updated_at=? WHERE id=? AND status != 'bounced'",
+            (utcnow(), lead_id))
         self.conn.commit()
         return cur.rowcount
+
+    def mark_lead_bounced(self, lead_id: int) -> int:
+        self.cancel_followups_for_lead(lead_id)
+        cur = self.conn.execute(
+            "UPDATE leads SET status='bounced', updated_at=? WHERE id=?",
+            (utcnow(), lead_id))
+        self.conn.commit()
+        return cur.rowcount
+
+    def mark_replied_by_email(self, email: str) -> int:
+        rows = self.conn.execute(
+            "SELECT id FROM leads WHERE lower(contact_email) = lower(?) AND status IN ('sent','gmail_draft')",
+            (email,)).fetchall()
+        n = 0
+        for r in rows:
+            n += self.mark_lead_replied(r["id"])
+        return n
 
     def counts_by_status(self) -> dict[str, int]:
         rows = self.conn.execute("SELECT status, COUNT(*) c FROM leads GROUP BY status").fetchall()
         return {r["status"]: r["c"] for r in rows}
 
     def drafts_made_today(self) -> int:
+        """Count drafts actually created today (drafted_at when present, else created_at for legacy rows)."""
         row = self.conn.execute(
-            "SELECT COUNT(*) c FROM leads WHERE date(created_at) = date('now') AND "
-            "status IN ('pending_approval','approved','sent','gmail_draft','skipped') AND subject != ''",
+            "SELECT COUNT(*) c FROM leads WHERE date(COALESCE(NULLIF(drafted_at,''), created_at)) = date('now') AND "
+            "status IN ('drafted','pending_approval','approved','sent','gmail_draft','skipped') AND subject != ''",
         ).fetchone()
         return int(row["c"])
 
     def sends_made_today(self) -> int:
         row = self.conn.execute(
-            "SELECT COUNT(*) c FROM leads WHERE date(sent_at) = date('now') AND status IN ('sent','gmail_draft')",
+            "SELECT COUNT(*) c FROM leads WHERE date(sent_at) = date('now') AND status = 'sent'",
         ).fetchone()
         return int(row["c"])
 
+    def last_send_at(self) -> str:
+        row = self.conn.execute(
+            "SELECT sent_at FROM leads WHERE status = 'sent' AND sent_at != '' ORDER BY sent_at DESC LIMIT 1"
+        ).fetchone()
+        return row["sent_at"] if row else ""
 
     # ---------- followups ----------
     def insert_followup(self, lead_id: int, stage: int, subject: str, body: str) -> int:
@@ -171,37 +471,108 @@ class Database:
 
     def pending_followups(self) -> list:
         return self.conn.execute(
-            "SELECT f.*, l.company, l.contact_email, l.contact_name, l.domain, l.resume_track "
+            "SELECT f.*, l.company, l.contact_email, l.contact_name, l.domain, l.company_domain, l.resume_track "
             "FROM followups f JOIN leads l ON l.id = f.lead_id "
             "WHERE f.status = 'pending_approval' ORDER BY f.id").fetchall()
 
     def update_followup(self, followup_id: int, **fields):
         if not fields:
             return
-        sets = ", ".join(f"{k} = ?" for k in fields)
+        allowed = {"status", "sent_at", "subject", "body"}
+        clean = {k: v for k, v in fields.items() if k in allowed}
+        if not clean:
+            return
+        sets = ", ".join(f"{k} = ?" for k in clean)
         self.conn.execute(f"UPDATE followups SET {sets} WHERE id = ?",
-                          [*fields.values(), followup_id])
+                          [*clean.values(), followup_id])
         self.conn.commit()
 
-    def followups_due(self, limit: int = 20) -> list:
-        return self.conn.execute(
-            "SELECT * FROM leads WHERE status = 'sent' AND followup_stage < 2 AND sent_at != '' ORDER BY sent_at").fetchall()
+    def cancel_followups_for_lead(self, lead_id: int):
+        self.conn.execute(
+            "UPDATE followups SET status = 'cancelled' WHERE lead_id = ? AND status = 'pending_approval'",
+            (lead_id,),
+        )
+        self.conn.commit()
 
-    # ---------- kv ledger ----------
+    def has_active_or_handled_followup(self, lead_id: int, stage: int) -> bool:
+        """True if this stage is already queued, sent, saved as draft, or deliberately skipped by user."""
+        row = self.conn.execute(
+            "SELECT 1 FROM followups WHERE lead_id = ? AND stage = ? AND status IN ('pending_approval','sent','gmail_draft','skipped') LIMIT 1",
+            (lead_id, stage),
+        ).fetchone()
+        return row is not None
+
+    def followups_due(self, limit: int = 100) -> list:
+        return self.conn.execute(
+            "SELECT * FROM leads WHERE status = 'sent' AND followup_stage < 2 AND sent_at != '' ORDER BY sent_at LIMIT ?",
+            (limit,)).fetchall()
+
+    # ---------- manual-apply track (JSearch / Gmail digest / Himalayas links) ----------
+    def insert_manual_job(self, *, dedupe_key: str, title: str = "", company: str = "", source: str = "",
+                          source_url: str = "", application_link: str = "", raw_text: str = "",
+                          pub_date: str = "") -> bool:
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO manual_jobs(dedupe_key, title, company, source, source_url, application_link, raw_text, pub_date) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (dedupe_key, title, company, source, source_url, application_link, raw_text, pub_date))
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def list_manual_jobs(self, limit: int = 50):
+        return self.conn.execute(
+            "SELECT * FROM manual_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # ---------- kv ledger & watermarks ----------
     def kv_get(self, key: str, default: str = "0") -> str:
         row = self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
-    def kv_incr(self, key: str, delta: int = 1) -> int:
-        cur = int(self.kv_get(key, "0")) + delta
+    def kv_set(self, key: str, value: str):
         self.conn.execute(
             "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, str(cur)))
+            (key, str(value)))
         self.conn.commit()
-        return cur
 
-    def hunter_credits_used_this_month(self, kind: str = "finder") -> int:
-        return int(self.kv_get(f"hunter_{kind}_{month_key()}", "0"))
+    def kv_incr(self, key: str, delta: float = 1):
+        cur = float(self.kv_get(key, "0")) + float(delta)
+        sval = str(int(cur)) if cur.is_integer() else str(round(cur, 4))
+        self.kv_set(key, sval)
+        n = int(cur) if cur.is_integer() else round(cur, 4)
+        return n
 
-    def hunter_credit_spend(self, kind: str, n: int = 1) -> int:
-        return self.kv_incr(f"hunter_{kind}_{month_key()}", n)
+    def get_watermark(self, source_key: str) -> str:
+        return self.kv_get(f"watermark:{source_key}", "") or ""
+
+    def set_watermark(self, source_key: str, iso_ts: str | None = None):
+        ts = iso_ts or utcnow()
+        self.kv_set(f"watermark:{source_key}", ts)
+
+    def hunter_credits_used_this_month(self, kind: str = "finder"):
+        # Canonical Hunter Email Finder ledger key is hunter_YYYY-MM (hunter_finder_YYYY-MM summed for legacy rows).
+        if kind in ("finder", "hunter"):
+            cur = float(self.kv_get(f"hunter_{month_key()}", "0")) + float(self.kv_get(f"hunter_finder_{month_key()}", "0"))
+        else:
+            cur = float(self.kv_get(f"hunter_{kind}_{month_key()}", "0"))
+        return int(cur) if cur.is_integer() else round(cur, 4)
+
+    def hunter_credit_spend(self, kind: str, n: float = 1):
+        key = f"hunter_{month_key()}" if kind in ("finder", "hunter") else f"hunter_{kind}_{month_key()}"
+        return self.kv_incr(key, n)
+
+    def datagma_credits_used_this_month(self) -> int:
+        try:
+            return int(float(self.kv_get(f"datagma_{month_key()}", "0")))
+        except ValueError:
+            return 0
+
+    def datagma_credit_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"datagma_{month_key()}", int(n)))
+
+    def zerobounce_credits_used_this_month(self) -> int:
+        try:
+            return int(float(self.kv_get(f"zerobounce_{month_key()}", "0")))
+        except ValueError:
+            return 0
+
+    def zerobounce_credit_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"zerobounce_{month_key()}", int(n)))

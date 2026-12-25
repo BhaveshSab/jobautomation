@@ -1,22 +1,44 @@
-"""End-to-end pipeline: discover -> policy filter -> dedupe -> enrich -> verify -> score -> draft -> queue for approval."""
+"""Global outreach pipeline (credit-conserving order):
+
+1. Collect cold-outreach leads only (YC, HN, Show HN, funding/launch RSS, ATS watchlists, boards, Himalayas).
+   JSearch & Gmail job digests stay strictly in `manual_jobs` (apply_manual track — never cold-emailed).
+2. Deduplicate & merge signals by canonical company domain.
+3. Fast unambiguous pre-filters (cooldown, hard unpaid/volunteer/certificate rejects, age limits,
+   PASTE_REQUIRE_EMAIL, explicit India-ineligible geo rules).
+4. Fetch site text for ALL surviving candidates BEFORE any score drop (never pre_score < threshold-20 pre-fetch).
+5. Gemini (gemini-3.5-flash-lite) structured JSON classification of ambiguous pay/remote/work-mode/funding/people.
+6. Nuanced lane gating + 0-100 scoring.
+7. Global sort BEFORE any paid credit call by (funding_tier DESC, score DESC, signal_date DESC)
+   + FUNDED_DAILY_RESERVED_SLOTS for recently funded startups.
+8. Enrich & verify from top of sorted queue down (inline ZeroBounce -> Hunter Verifier fallback; missing: Hunter Finder -> Datagma fallback),
+   stopping at DAILY_DRAFT_CAP or credit caps; catch-all held at held_accept_all.
+9. Draft with validation retry (never discarding paid enrichment on draft failure) -> human approval.
+"""
 from __future__ import annotations
 
+import json
 import logging
-import random
-from dataclasses import asdict
 from collections import Counter
+from datetime import datetime, timezone
 
-from . import __version__
-from .db import Database
-from .enrich import Enricher
+from .db import Database, utcnow
+from .enrich import Enricher, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
-from .models import Lead
+from .models import (
+    DRAFT_PENDING_STATUSES, Lead, STATUS_DRAFTED, STATUS_ENRICHED, STATUS_FAILED_FETCH,
+    STATUS_HELD_ACCEPT_ALL, STATUS_NEW, STATUS_REJECTED_HARD, STATUS_REJECTED_SCORE,
+)
 from .prompts import build_draft_prompt
 from .profile import load_profile
 from .score import score_lead
 from .sources import collect_all
-from .textutil import is_unpaid, looks_paid, looks_remote, extract_emails, STACK_KEYWORDS
-import re
+from .sources.manual_track import run_manual_track
+from .textutil import (
+    canonical_company_domain, extract_emails, find_paid_evidence, hard_reject_reason,
+    india_geo_local, is_blocked_domain, looks_hybrid, looks_onsite, looks_paid,
+    looks_remote, parse_funding_stage_local, normalize_domain, scam_or_paid_program_reason,
+    stack_hits,
+)
 
 log = logging.getLogger("jobauto.pipeline")
 
@@ -32,56 +54,159 @@ def is_paste_like(source: str) -> bool:
     return source in PASTE_LIKE
 
 
-# ----------------------- hard policy filters -----------------------
-def policy_violations(lead: Lead, settings) -> list[str]:
-    reasons = []
-    blob = f"{lead.raw_text} {lead.funding_summary}"
-    if settings.reject_unpaid and (lead.unpaid_signal or is_unpaid(blob)):
-        reasons.append("explicitly unpaid / volunteer / no-stipend")
+def is_job_board_lane(source: str) -> bool:
+    return source in JOB_LIKE or source.startswith("ats:")
+
+
+def is_funding_rss(lead: Lead) -> bool:
+    return lead.source.startswith("rss:") and bool(lead.funded)
+
+
+def is_startup_cold_pitch(lead: Lead) -> bool:
+    """Startup directory / funding-news / launch leads (cold pitch of a remote internship, not a specific posted job)."""
+    s = lead.source or ""
+    return s == "yc" or s == "show-hn" or s.startswith("rss:") or s.startswith("launch:")
+
+
+def _parse_dt(s: str) -> datetime | None:
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (ValueError, TypeError):
+        return None
+
+
+# ----------------------- hard & hybrid policy gates -----------------------
+def policy_violations(lead: Lead, settings, classification: dict | None = None) -> list[str]:
+    """Pure rule gate (no LLM call inside) — works on local signals before site fetch OR enriched Gemini fields after."""
+    reasons: list[str] = []
+    snippet = lead.raw_text or ""
+    text = f"{snippet} {lead.funding_summary or ''} {lead.role or ''}".strip()
+
+    # 1) Unambiguous local rejections (negations-aware: 'not unpaid' and 'volunteer matching app' do NOT trigger)
+    hard_local = hard_reject_reason(snippet)
+    pay = (lead.pay_status or "unknown").lower()
+
+    # 2) REJECT_UNPAID: hard-reject unpaid & equity_only across ALL lanes; unknown allowed per lane rules below
+    if getattr(settings, "reject_unpaid", True):
+        if pay in ("unpaid", "equity_only") or (pay == "unknown" and hard_local):
+            reasons.append(f"explicitly unpaid / equity-only / volunteer ({hard_local or pay})")
+
+    # 2b) Anti-scam / anti-paid-program / gig-bait gate (runs pre-site AND post-Gemini, before any paid credit)
+    local_scam = scam_or_paid_program_reason(text)
+    llm_scam = False
+    if lead.classification_json:
+        try:
+            llm_scam = bool(json.loads(lead.classification_json).get("is_scam_or_paid_program"))
+        except Exception:  # noqa: BLE001
+            llm_scam = False
+    if local_scam or llm_scam:
+        reasons.append(f"scam / paid-program / gig-bait red flag ({local_scam or 'Gemini flagged scam/paid program'}) — never email")
+
+    # 3) Pay strength on job / paste lanes (funding RSS, Show HN, YC cold pitches allow unknown pay)
     if is_paste_like(lead.source):
-        if settings.paste_require_stipend and not (lead.stipend_signal or looks_paid(blob)):
-            reasons.append("post mentions no pay/stipend (PASTE_REQUIRE_STIPEND=1)")
-        if settings.paste_require_email and not extract_emails(blob):
-            reasons.append("post contains no email address (PASTE_REQUIRE_EMAIL=1)")
-        if settings.require_remote and not lead.remote and not looks_remote(blob):
-            reasons.append("post does not say remote")
-    elif settings.require_remote and is_job_like(lead.source):
-        if not lead.remote and not looks_remote(blob):
-            reasons.append("not marked remote")
+        if getattr(settings, "paste_require_stipend", False) and pay != "paid" and not looks_paid(text):
+            reasons.append("post mentions no stipend or paid compensation (PASTE_REQUIRE_STIPEND=1)")
+        if getattr(settings, "paste_require_email", True):
+            has_email = bool(extract_emails(snippet) or lead.contact_email or lead.candidate_emails)
+            if not has_email:
+                reasons.append("post contains no email address (PASTE_REQUIRE_EMAIL=1)")
+        else:
+            # PASTE_REQUIRE_EMAIL=0: allow when we have an email OR a company domain / founder / company name
+            has_email = bool(extract_emails(snippet) or lead.contact_email or lead.candidate_emails)
+            has_identity = bool(
+                (lead.domain or lead.company_domain)
+                or lead.contact_name
+                or (lead.decision_makers or [])
+                or (lead.company and lead.company.lower() not in ("unknown company", ""))
+            )
+            if not (has_email or has_identity):
+                reasons.append("no email, company domain, or founder/company identity (PASTE_REQUIRE_EMAIL=0)")
+    elif is_job_board_lane(lead.source):
+        if getattr(settings, "require_explicit_paid_on_jobs", False) and pay != "paid" and not looks_paid(text):
+            reasons.append("job pay_status not explicitly paid (REQUIRE_EXPLICIT_PAID_ON_JOBS=1)")
+
+    # 4) Remote & India geo gate (REQUIRE_REMOTE)
+    if getattr(settings, "require_remote", True):
+        wm = (lead.work_mode or "unclear").lower()
+        if wm == "unclear":
+            if looks_onsite(text):
+                wm = "onsite"
+            elif looks_hybrid(text) and not looks_remote(text):
+                wm = "hybrid"
+            elif lead.remote or looks_remote(text):
+                wm = "remote"
+        rie = lead.remote_india_eligible
+        if rie is None:
+            geo_local = india_geo_local(text)
+            if geo_local is False:
+                rie = False
+
+        if rie is False:
+            reasons.append("remote/geo restrictions exclude India (remote_india_eligible=false)")
+        elif wm in ("onsite", "hybrid"):
+            reasons.append(f"work_mode is {wm} (REQUIRE_REMOTE=1; funded exemption applies only to work_mode=unclear)")
+        elif wm == "unclear":
+            # Funded-startup cold outreach (and Show HN / product-launch cold pitches) exempt ONLY on unclear work_mode
+            if not is_startup_cold_pitch(lead):
+                if not lead.remote and not looks_remote(text):
+                    reasons.append("not marked remote (work_mode unclear on non-cold-pitch lane)")
     return reasons
 
 
+def age_violation(lead: Lead, settings, db_first_seen: str = "", now: datetime | None = None) -> str:
+    """Separate age limits: jobs MAX_JOB_AGE_DAYS(30), funding news MAX_FUNDING_AGE_DAYS(90), posts MAX_POST_AGE_DAYS(45).
+    Never trust 'updated_at'/'pubDate' bumps blindly: use local first_seen_at when pub_date_is_updated or known in DB.
+    """
+    now = now or datetime.now(timezone.utc)
+    ref_iso = lead.pub_date or ""
+    if is_funding_rss(lead):
+        limit = int(getattr(settings, "max_funding_age_days", 90) or 90)
+        ref_iso = lead.funding_pub_date or lead.pub_date
+        label = "MAX_FUNDING_AGE_DAYS"
+    elif is_job_board_lane(lead.source):
+        limit = int(getattr(settings, "max_job_age_days", 30) or 30)
+        label = "MAX_JOB_AGE_DAYS"
+        fs = db_first_seen or lead.first_seen_at
+        if lead.pub_date_is_updated or db_first_seen:
+            ref_iso = fs or ref_iso
+    else:
+        limit = int(getattr(settings, "max_post_age_days", 45) or 45)
+        label = "MAX_POST_AGE_DAYS"
+        if lead.pub_date_is_updated and (db_first_seen or lead.first_seen_at):
+            ref_iso = db_first_seen or lead.first_seen_at
+
+    dt = _parse_dt(ref_iso)
+    if dt is None:
+        return ""
+    days = (now - dt).days
+    if days > limit:
+        return f"older than {label}={limit}d (age={days}d, ref={ref_iso[:10]})"
+    return ""
+
+
 def genuineness_check(lead: Lead, gemini, settings) -> tuple[bool, str]:
-    """Paste lane only. Returns (ok, reason). Heuristic fallback when Gemini unavailable/fails."""
+    """Single-lead genuineness helper (used by process_lead / callers). Uses hybrid classifier with fallback."""
     text = lead.raw_text or ""
     if gemini and gemini.available:
-        out = gemini.classify_post(text)
-        if isinstance(out, dict):
-            if not out.get("is_genuine_job_post", False):
-                return False, f"not genuine ({out.get('confidence', '?')}/100): {out.get('reason', '')[:120]}"
-            if out.get("unpaid_or_volunteer", False):
-                return False, "classifier: unpaid/volunteer"
-            if settings.paste_require_stipend and not out.get("mentions_paid_or_stipend", False):
-                return False, "classifier: no pay/stipend mentioned"
-            if settings.require_remote and not out.get("remote", False):
-                return False, "classifier: not remote"
-            return True, f"genuine ({out.get('confidence', '?')}/100)"
-        log.info("classifier failed — falling back to heuristics")
-    # heuristic fallback
-    if len(text) < 150:
-        return False, "post too short to be genuine"
-    if len(re.findall(r"https?://", text)) > 8:
-        return False, "too many links — looks like spam"
-    if is_unpaid(text):
-        return False, "unpaid/volunteer wording"
-    if settings.paste_require_stipend and not looks_paid(text):
-        return False, "no pay/stipend keywords"
-    if settings.require_remote and not looks_remote(text):
-        return False, "not stated remote"
-    hiring_words = re.compile(r"\b(hir(e|ing)|intern|apply|join|opening|position|referral|recruit)\b", re.I)
-    if not hiring_words.search(text):
-        return False, "no hiring/internship language found"
-    return True, "heuristic pass"
+        cls = gemini.classify_lead(text, lane="paste", source=lead.source, company_hint=lead.company)
+    else:
+        cls = gemini.heuristic_classify(text) if gemini else None
+    if not isinstance(cls, dict):
+        return False, "classifier unavailable"
+    if not cls.get("is_genuine", False):
+        return False, f"not genuine ({cls.get('confidence', '?')}/100): {cls.get('reason', '')[:120]}"
+    if settings.reject_unpaid and cls.get("pay_status") in ("unpaid", "equity_only"):
+        return False, f"classifier pay_status={cls['pay_status']}"
+    if cls.get("is_scam_or_paid_program"):
+        return False, f"classifier flagged scam/paid program: {cls.get('scam_evidence', '')[:100]}"
+    if settings.paste_require_stipend and cls.get("pay_status") != "paid":
+        return False, "classifier: pay status not confirmed paid"
+    return True, f"genuine ({cls.get('confidence', '?')}/100)"
 
 
 # ----------------------- draft validation -----------------------
@@ -96,7 +221,7 @@ def validate_draft(parsed: dict) -> dict:
     subject = parsed.get("subject", "").strip()
     if not (8 <= len(subject) <= 60):
         raise DraftValidationError(f"subject length {len(subject)} outside 8–60")
-    if re.match(r"(?i)^(re|fwd)\s*:", subject) or "!" in subject:
+    if re_match_re(subject):
         raise DraftValidationError("subject has Re:/Fwd:/!")
     body = parsed.get("body", "").strip()
     words = len(body.split())
@@ -111,18 +236,13 @@ def validate_draft(parsed: dict) -> dict:
         raise DraftValidationError("unfilled placeholder in body")
     if "Bhavesh" not in body:
         raise DraftValidationError("body must sign off as Bhavesh")
-    parsed["resume_track"] = "backend" if parsed.get("resume_track", "").lower() == "backend" else "ai"
+    parsed["resume_track"] = "backend" if str(parsed.get("resume_track", "")).lower() == "backend" else "ai"
     return parsed
 
 
-def _priority_key(lead: Lead):
-    return (
-        1 if lead.stipend_signal else 0,
-        1 if lead.remote else 0,
-        1 if lead.intern else 0,
-        len(lead.stack_hits),
-        1 if lead.funded else 0,
-    )
+def re_match_re(subject: str) -> bool:
+    import re
+    return bool(re.match(r"(?i)^(re|fwd)\s*:", subject)) or "!" in subject
 
 
 def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "") -> Lead:
@@ -136,90 +256,334 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     lead.fit = parsed["fit"]
     lead.subject = parsed["subject"]
     lead.body = parsed["body"]
-    lead.matched_project = parsed.get("matched_project", "")[:200]
-    lead.one_line_hook = parsed.get("one_line_hook", "")[:300]
+    lead.matched_project = str(parsed.get("matched_project", ""))[:200]
+    lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
     lead.resume_track = parsed.get("resume_track", "ai")
-    lead.status = "pending_approval"
+    lead.status = STATUS_DRAFTED
+    if not lead.drafted_at:
+        lead.drafted_at = utcnow()
     return lead
 
 
+def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict) -> Lead:
+    try:
+        return _draft_for_lead(lead, settings, db, gemini, profile)
+    except DraftValidationError as first_err:
+        # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
+        return _draft_for_lead(lead, settings, db, gemini, profile,
+                               note=f"A previous draft was rejected for this reason: {first_err}. Fix it strictly and follow every length/rule constraint.")
+
+
+# ----------------------- global merge, sort & reserved slots -----------------------
+def _merge_two(primary: Lead, other: Lead) -> Lead:
+    # Union of source labels
+    src_list = [s for s in (primary.sources or primary.source or "").split(",") if s]
+    for s in [other.source] + (other.sources or "").split(","):
+        if s and s not in src_list:
+            src_list.append(s)
+    primary.sources = ",".join(src_list)
+
+    # Union of candidate emails (preserving primary's verified/inline priority)
+    ce: list[str] = []
+    for e in list(primary.candidate_emails or []) + ([primary.contact_email] if primary.contact_email else []) + \
+             list(other.candidate_emails or []) + ([other.contact_email] if other.contact_email else []):
+        if e and e not in ce:
+            ce.append(e)
+    primary.candidate_emails = ce[:12]
+    if not primary.contact_email and other.contact_email:
+        primary.contact_email = other.contact_email
+        if not primary.contact_name and other.contact_name:
+            primary.contact_name = other.contact_name
+
+    # Merge raw_text with source attribution
+    if other.raw_text and other.raw_text[:120] not in primary.raw_text:
+        primary.raw_text = f"{primary.raw_text}\n\n[also from {other.source}]\n{other.raw_text}"[:9000]
+    primary.stack_hits = list(dict.fromkeys(list(primary.stack_hits or []) + list(other.stack_hits or [])))
+    dm_names = {str(d.get("name", "")).lower() for d in (primary.decision_makers or []) if isinstance(d, dict)}
+    for d in (other.decision_makers or []):
+        if isinstance(d, dict) and str(d.get("name", "")).lower() not in dm_names:
+            primary.decision_makers.append(d)
+            dm_names.add(str(d.get("name", "")).lower())
+
+    # Funding signals: freshest dated funding wins; YC directory never injects recency
+    if other.funded:
+        primary.funded = True
+    if other.funding_days_ago is not None:
+        if primary.funding_days_ago is None or other.funding_days_ago < primary.funding_days_ago:
+            primary.funding_days_ago = other.funding_days_ago
+    if other.funding_pub_date and other.funding_pub_date > (primary.funding_pub_date or ""):
+        primary.funding_pub_date = other.funding_pub_date
+    if other.funding_summary and (not primary.funding_summary or (other.funded and not is_funding_rss(primary))):
+        primary.funding_summary = other.funding_summary
+    if (primary.funding_stage or "unknown") in ("unknown", "none") and (other.funding_stage or "unknown") not in ("unknown", "none"):
+        primary.funding_stage = other.funding_stage
+
+    if not primary.application_link and other.application_link:
+        primary.application_link = other.application_link
+    elif primary.source != "himalayas" and other.source == "himalayas" and other.application_link:
+        primary.application_link = other.application_link  # keep verbatim Himalayas applicationLink available
+
+    primary.remote = bool(primary.remote or other.remote)
+    primary.intern = bool(primary.intern or other.intern)
+    primary.stipend_signal = bool(primary.stipend_signal or other.stipend_signal)
+    if not primary.contact_role or primary.contact_role in ("unknown", ""):
+        if other.contact_role and other.contact_role not in ("unknown", ""):
+            primary.contact_role = other.contact_role
+    # Earliest local first_seen_at wins (never reset age clock on re-collection)
+    fs_vals = [x for x in (primary.first_seen_at, other.first_seen_at) if x]
+    if fs_vals:
+        primary.first_seen_at = min(fs_vals)
+    return primary
+
+
+def deduplicate_and_merge(leads: list[Lead], settings, db: Database | None = None) -> list[tuple[Lead, int | None]]:
+    """Merge leads by canonical company domain (or source_url when domain unknown). Returns [(lead, retry_row_id)]."""
+    # Prioritize funding/YC/launch startup signals as primary so company.source reflects cold-pitch lane
+    def _prim_rank(l: Lead):
+        return (1 if is_startup_cold_pitch(l) else 0, 1 if l.funded else 0, 1 if l.funding_pub_date else 0)
+
+    ordered = sorted(leads, key=_prim_rank, reverse=True)
+    groups: dict[str, Lead] = {}
+    order: list[str] = []
+    for l in ordered:
+        if getattr(l, "lane", "cold") != "cold":
+            continue  # strict isolation: apply_manual jobs NEVER enter cold pipeline
+        cdom = canonical_company_domain(l.domain or "") or canonical_company_domain(l.company_domain or "")
+        if cdom:
+            l.domain = cdom
+            l.company_domain = cdom
+            key = f"dom:{cdom}"
+        else:
+            l.company_domain = ""
+            key = f"url:{l.source_url}" if l.source_url else f"co:{l.company.lower()}|{l.role}"
+        if key not in groups:
+            groups[key] = l
+            order.append(key)
+        else:
+            _merge_two(groups[key], l)
+
+    out: list[tuple[Lead, int | None]] = []
+    for key in order:
+        lead = groups[key]
+        retry_id = None
+        db_first_seen = ""
+        if db is not None:
+            db_row = None
+            if lead.source_url:
+                try:
+                    db_row = db.find_by_source_url(lead.source_url)
+                except Exception:  # noqa: BLE001
+                    db_row = None
+            if db_row is None and lead.company_domain:
+                try:
+                    failed_rows = db.find_leads_by_domain(lead.company_domain, statuses=(STATUS_FAILED_FETCH,), limit=5)
+                    # Pick a failed_fetch row whose source_url matches OR a fresh merged lead for that company
+                    db_row = next((r for r in failed_rows if r["source_url"] == lead.source_url), failed_rows[0] if failed_rows and not lead.source_url else None)
+                except Exception:  # noqa: BLE001
+                    db_row = None
+            if db_row is not None:
+                db_first_seen = db_row["first_seen_at"] or ""
+                if db_row["status"] == STATUS_FAILED_FETCH and int(db_row["retry_count"] or 0) < int(getattr(settings, "max_fetch_retries", 3)):
+                    retry_id = int(db_row["id"])
+                    lead.retry_count = int(db_row["retry_count"] or 0)
+                elif lead.source_url and db_row["source_url"] == lead.source_url and db_row["status"] in (
+                        "drafted", "pending_approval", "sent", "gmail_draft", "approved", "enriched",
+                        "held_accept_all", "rejected_hard", "rejected_score", "skipped"):
+                    # Exact same posting already handled in a non-retryable state -> don't burn site/Gemini credits again
+                    lead.status = STATUS_NEW
+                    lead.last_error = f"__duplicate_source_url__ (existing status={db_row['status']})"
+        if db_first_seen and (not lead.first_seen_at or db_first_seen < lead.first_seen_at):
+            lead.first_seen_at = db_first_seen
+        out.append((lead, retry_id))
+    return out
+
+
+def _signal_ts(lead: Lead) -> float:
+    dt = _parse_dt(lead.funding_pub_date or lead.pub_date or lead.first_seen_at or "")
+    return dt.timestamp() if dt else 0.0
+
+
+def sort_leads_globally(leads: list[Lead]) -> list[Lead]:
+    """Global sort BEFORE paid calls: (funding_tier DESC, score DESC, signal_date DESC)."""
+    return sorted(leads, key=lambda l: (int(l.funding_tier or 0), int(l.score or 0), _signal_ts(l)), reverse=True)
+
+
+def enrichment_order(leads: list[Lead], settings) -> list[Lead]:
+    """Apply FUNDED_DAILY_RESERVED_SLOTS: recently funded startups get first claim on daily draft slots,
+    then the rest of the queue follows global (funding_tier, score, signal_date) order.
+    """
+    ordered = sort_leads_globally(leads)
+    reserved_n = max(0, int(getattr(settings, "funded_daily_reserved_slots", 3) or 0))
+    reserved = [l for l in ordered if int(l.funding_tier or 0) >= 1][:reserved_n]
+    used = {id(l) for l in reserved}
+    rest = [l for l in ordered if id(l) not in used]
+    return reserved + rest
+
+
+# ----------------------- persistence helpers -----------------------
+def _persist(db: Database, lead: Lead, existing_id: int | None = None) -> int | None:
+    lead.company_domain = lead.company_domain or canonical_company_domain(lead.domain or "") or lead.domain
+    if not lead.first_seen_at:
+        lead.first_seen_at = utcnow()
+    if not lead.email_verification_status:
+        lead.email_verification_status = lead.verify_status or "unknown"
+    return db.save_new_lead(lead, existing_id)
+
+
+def _apply_classification(lead: Lead, cls: dict) -> None:
+    lead.work_mode = cls.get("work_mode", "unclear") or "unclear"
+    lead.remote_india_eligible = cls.get("remote_india_eligible")
+    lead.pay_status = cls.get("pay_status", "unknown") or "unknown"
+    lead.pay_evidence = cls.get("pay_evidence", "") or ""
+
+    # Funding stage & recency: NEVER award funding recency from YC directory or Show HN / job boards
+    local_stage = parse_funding_stage_local(f"{lead.funding_summary} {lead.raw_text[:1200]}")
+    cls_stage = cls.get("funding_stage") or "unknown"
+    if cls_stage not in ("unknown", "none"):
+        lead.funding_stage = cls_stage
+    elif local_stage != "unknown":
+        lead.funding_stage = local_stage
+
+    if lead.source == "yc" or lead.source == "show-hn" or lead.source.startswith("launch:"):
+        lead.funding_days_ago = None
+        if lead.source in ("show-hn",) or lead.source.startswith("launch:"):
+            lead.funded = False
+            lead.funding_stage = "none" if lead.source.startswith("launch:") or lead.source == "show-hn" else lead.funding_stage
+    elif is_funding_rss(lead):
+        # Dated RSS pubDate (computed at ingestion) is authoritative over LLM relative-day arithmetic
+        if lead.funding_days_ago is None and cls.get("funding_days_ago") is not None:
+            lead.funding_days_ago = cls["funding_days_ago"]
+    else:
+        # Job boards / paste are not funding announcements unless genuinely dated funding text exists
+        if not lead.funded:
+            lead.funding_days_ago = None
+
+    if cls.get("decision_makers"):
+        # Merge grounded classifier people with any already present (dedup by name)
+        seen = {str(d.get("name", "")).lower() for d in (lead.decision_makers or [])}
+        for d in cls["decision_makers"]:
+            if str(d.get("name", "")).lower() not in seen:
+                lead.decision_makers.append(d)
+                seen.add(str(d.get("name", "")).lower())
+    if cls.get("company") and (not lead.company or lead.company in ("HN startup", "Unknown company")):
+        lead.company = cls["company"]
+    if cls.get("role") and (not lead.role or lead.role.startswith("Cold startup") or lead.role.startswith("Founding engineer (")):
+        lead.role = cls["role"]
+    lead.is_genuine = bool(cls.get("is_genuine", True))
+    lead.genuineness_confidence = int(cls.get("confidence") or 0)
+    lead.classification_json = json.dumps({k: v for k, v in cls.items() if not k.startswith("_")}, ensure_ascii=False)
+    lead.remote = bool(lead.work_mode == "remote") or (bool(lead.remote) and lead.work_mode == "unclear")
+    if lead.pay_status == "paid":
+        lead.stipend_signal = True
+    if cls.get("is_scam_or_paid_program"):
+        # Never treat 'write up to 10k/mo' style bait as a paid stipend, and ensure policy_violations blocks it
+        lead.pay_status = "unknown"
+        lead.pay_evidence = ""
+        lead.stipend_signal = False
+        lead.is_genuine = False
+
+
+# ----------------------- single-lead pipeline (manual paste / add-url / process_lead) -----------------------
 def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enricher: Enricher,
                  profile: dict, *, skip_cap: bool = False, force: bool = False,
                  notify_fn=None) -> str:
-    """Full single-lead pipeline. Returns final status."""
-    # dedupe (manual paste with force=True bypasses)
-    domain = (lead.domain or "").strip().lower()
-    if not force:
-        if domain and db.domain_seen(domain):
-            return "duplicate"
-        if lead.contact_email and db.lead_exists(domain, lead.contact_email):
+    """Full single-lead pipeline used by `jobauto add-url` / `jobauto add-text` (global run uses run_daily)."""
+    domain = canonical_company_domain(lead.domain or lead.company_domain) or lead.domain
+    lead.domain = domain
+    lead.company_domain = canonical_company_domain(domain) if domain else ""
+    existing_id = None
+    if not force and lead.company_domain:
+        on_cd, why = db.is_company_on_cooldown(lead.company_domain, settings.company_cooldown_days)
+        if on_cd:
             return "duplicate"
 
-    reasons = policy_violations(lead, settings)
-    if reasons and not force:
-        lead.status = "rejected"
+    reasons = policy_violations(lead, settings) if not force else []
+    av = age_violation(lead, settings) if not force else ""
+    if av:
+        reasons.append(av)
+    if reasons:
+        lead.status = STATUS_REJECTED_HARD
         lead.last_error = "; ".join(reasons)
         db.insert_lead(lead)
         return lead.status
 
-    if is_paste_like(lead.source) and not force:
-        ok, reason = genuineness_check(lead, gemini, settings)
-        if not ok:
-            lead.status = "rejected"
-            lead.last_error = f"genuineness: {reason}"
+    target = lead.domain or lead.source_url
+    if target:
+        site_text, meta = fetch_site_text_detailed(target, settings)
+        lead.site_text = site_text
+        lead.site_fetched = True
+        for e in meta.get("emails", []):
+            if e not in lead.candidate_emails:
+                lead.candidate_emails.append(e)
+        if not site_text and meta.get("transient") and len(lead.raw_text.strip()) < 200 and not lead.contact_email:
+            lead.status = STATUS_FAILED_FETCH
+            lead.retry_count = 1
+            lead.last_attempt_at = utcnow()
+            lead.last_error = "transient site fetch failure — retryable next run"
             db.insert_lead(lead)
             return lead.status
 
-    # Pre-score gate: skip enrichment (page fetches + Hunter credits) for hopeless leads.
-    # Contact-role bonus (+20) and personal-mailbox bonus (+10) are added after enrichment,
-    # so we only bail when even WITH a bonus the lead can't reach the threshold.
-    pre_score = score_lead(lead, settings)
-    if pre_score < settings.score_threshold - 20 and not force:
-        lead.score = pre_score
-        lead.status = "low_score"
-        lead.last_error = f"pre-score {pre_score} < {settings.score_threshold - 20}"
-        db.insert_lead(lead)
-        return lead.status
+    combined = f"{lead.raw_text[:5000]}\n\n{lead.site_text[:4500]}".strip()
+    cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)
+    if not isinstance(cls, dict):
+        cls = gemini.heuristic_classify(combined)
+    _apply_classification(lead, cls)
+    lead.score = score_lead(lead, settings)
 
-    # enrich (site -> patterns -> hunter), verify happens inside
+    if not force:
+        if is_paste_like(lead.source) and not lead.is_genuine:
+            lead.status = STATUS_REJECTED_HARD
+            lead.last_error = f"classifier: not genuine ({lead.genuineness_confidence})"
+            db.insert_lead(lead)
+            return lead.status
+        post_reasons = policy_violations(lead, settings)
+        if post_reasons:
+            lead.status = STATUS_REJECTED_HARD
+            lead.last_error = "; ".join(post_reasons)
+            db.insert_lead(lead)
+            return lead.status
+        if lead.score < max(0, settings.score_threshold - 15):
+            lead.status = STATUS_REJECTED_SCORE
+            lead.last_error = f"post-site score {lead.score} below pre-enrichment floor {max(0, settings.score_threshold - 15)}"
+            db.insert_lead(lead)
+            return lead.status
+
+    if not skip_cap and db.drafts_made_today() >= settings.daily_draft_cap:
+        lead.status = STATUS_ENRICHED  # nothing persisted yet for unpaid? Don't insert; caller checks return
+        return "daily_cap"
+
     enricher.enrich(lead)
-    if not lead.contact_email:
-        lead.status = "failed"
-        db.insert_lead(lead)
+    if lead.status == STATUS_HELD_ACCEPT_ALL:
+        _persist(db, lead)
         return lead.status
-    if lead.verify_status == "invalid":
-        # Don't spend a draft slot on an undeliverable address.
-        lead.status = "failed"
-        lead.last_error = f"email failed verification ({lead.verify_detail})"
-        db.insert_lead(lead)
+    if not lead.contact_email or lead.verify_status not in settings.sendable_verify_statuses:
+        lead.status = STATUS_REJECTED_HARD
+        lead.last_error = lead.last_error or f"email verification failed/unusable ({lead.verify_status})"
+        _persist(db, lead)
         return lead.status
 
     lead.score = score_lead(lead, settings)
     if lead.score < settings.score_threshold and not force:
-        lead.status = "low_score"
-        db.insert_lead(lead)
+        lead.status = STATUS_REJECTED_SCORE
+        lead.last_error = f"post-enrichment score {lead.score} < {settings.score_threshold}"
+        _persist(db, lead)
         return lead.status
-
-    drafted_today = db.drafts_made_today()
-    if not skip_cap and drafted_today >= settings.daily_draft_cap:
-        # do NOT insert — leave undiscovered so tomorrow's run can pick it up
-        return "daily_cap"
 
     if gemini.available:
         try:
-            lead = _draft_for_lead(lead, settings, db, gemini, profile)
+            _draft_with_retry(lead, settings, db, gemini, profile)
         except DraftValidationError as e:
-            log.warning("draft failed for %s: %s", lead.company, e)
-            lead.last_error = f"draft: {e}"
-            lead.status = "failed"
-            db.insert_lead(lead)
+            # Keep paid enrichment intact for later `jobauto draft-pending`
+            lead.status = STATUS_ENRICHED
+            lead.last_error = f"draft failed validation after retry: {e}"
+            _persist(db, lead)
             return lead.status
     else:
-        lead.status = "verified"  # no key yet — parked for `jobauto draft-pending`
-        lead.last_error = "no GEMINI_API_KEY — parked un-drafted"
+        lead.status = STATUS_ENRICHED
+        lead.last_error = "no GEMINI_API_KEY — enriched & parked for `jobauto draft-pending`"
 
-    lead_id = db.insert_lead(lead)
-    if notify_fn and lead_id and lead.status == "pending_approval":
+    lid = _persist(db, lead)
+    if notify_fn and lid and lead.status in DRAFT_PENDING_STATUSES:
         try:
             notify_fn(f"📬 Draft queued: {lead.company} — {lead.subject}")
         except Exception:  # noqa: BLE001
@@ -227,69 +591,290 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     return lead.status
 
 
+# ----------------------- daily global pipeline -----------------------
 def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool = False,
               notify_fn=None) -> dict:
-    gemini = GeminiClient(settings)
-    enricher = Enricher(settings, db)
-    profile = load_profile()
-    summary = Counter()
+    summary: Counter = Counter()
     warnings: list[str] = []
 
+    leads = _call_collect(settings, db)
+    summary["collected"] = len(leads)
+    by_source = Counter(l.source for l in leads)
+
     if dry_run:
-        leads = collect_all(settings)
-        by_source = Counter(l.source for l in leads)
-        print("DRY RUN — sources collected:", dict(by_source))
-        print(f"total candidate leads: {len(leads)} (nothing written to DB)")
+        cdoms = {canonical_company_domain(l.domain or "") for l in leads if l.domain}
+        print("DRY RUN — cold sources collected:", dict(by_source))
+        print(f"total candidate leads: {len(leads)} across {len(cdoms)} canonical company domains (nothing written to DB, 0 API credits spent)")
         return {"dry_run": True, "total": len(leads), "by_source": dict(by_source)}
 
-    leads = collect_all(settings)
-    summary["collected"] = len(leads)
-    leads = sorted(leads, key=_priority_key, reverse=True)
-    if limit:
-        leads = leads[:limit]
+    # Manual-apply track (JSearch / Gmail digest) -> manual_jobs ONLY, 0 enrichment credits, never cold-emailed
+    try:
+        manual_counts = run_manual_track(settings, db)
+        summary["manual_jobs_added"] = sum(manual_counts.values())
+    except Exception as e:  # noqa: BLE001
+        log.warning("manual-apply track skipped: %s", type(e).__name__)
 
-    for lead in leads:
-        try:
-            outcome = process_lead(lead, settings, db, gemini, enricher, profile, notify_fn=notify_fn)
-            summary[outcome] += 1
-            if outcome == "daily_cap":
-                warnings.append(f"daily draft cap ({settings.daily_draft_cap}) reached — rest wait for tomorrow")
-                break
-        except Exception as e:  # noqa: BLE001 — never crash the whole run on one lead
-            log.exception("lead processing crashed")
-            lead.status = "failed"
-            lead.last_error = str(e)[:300]
+    gemini = GeminiClient(settings)
+    enricher = Enricher(settings, db, gemini=gemini)  # shared Gemini rate pacing across classification & people lookup
+    profile = load_profile()
+
+    # Stage 2: merge & dedup by canonical company domain; separate retries from fresh leads
+    merged = deduplicate_and_merge(leads, settings, db)
+    to_process: list[tuple[Lead, int | None]] = []
+    cooldown_skips = 0
+    pre_rejected = 0
+
+    for lead, retry_id in merged:
+        if lead.last_error.startswith("__duplicate_source_url__"):
+            summary["duplicate"] += 1
+            lead.last_error = ""
+            continue
+        if lead.company_domain and not retry_id:
+            on_cd, why = db.is_company_on_cooldown(lead.company_domain, settings.company_cooldown_days)
+            if on_cd:
+                summary["duplicate"] += 1
+                cooldown_skips += 1
+                continue
+        # Stage 3: fast unambiguous pre-filters (age + local hard rules + paste email requirement)
+        db_fs = lead.first_seen_at
+        av = age_violation(lead, settings, db_first_seen=db_fs)
+        local_reasons = policy_violations(lead, settings)
+        reasons = ([av] if av else []) + local_reasons
+        if reasons:
+            lead.status = STATUS_REJECTED_HARD
+            lead.last_error = "; ".join(dict.fromkeys(reasons))
+            _persist(db, lead, retry_id)
+            pre_rejected += 1
+            summary[STATUS_REJECTED_HARD] += 1
+            continue
+        to_process.append((lead, retry_id))
+
+    # Rough pre-batch order so `--limit` and MAX_CANDIDATES_PER_RUN consider promising leads first
+    to_process.sort(key=lambda pair: (1 if is_startup_cold_pitch(pair[0]) else 0, int(pair[0].funded or 0),
+                                      1 if pair[0].intern else 0), reverse=True)
+    max_batch = limit if limit is not None else int(getattr(settings, "max_candidates_per_run", 80) or 80)
+    capped_for_run = max(0, len(to_process) - max(0, max_batch)) if max_batch > 0 else len(to_process)
+    to_process = to_process[:max(0, max_batch)] if max_batch > 0 else []
+
+    # Stage 4: fetch site text for ALL surviving candidates BEFORE any score drop
+    survivors: list[tuple[Lead, int | None]] = []
+    for lead, retry_id in to_process:
+        target = lead.domain or lead.source_url
+        if target:
+            host = normalize_domain(target)
+            if not host or is_blocked_domain(host):
+                target = lead.domain if lead.domain and not is_blocked_domain(lead.domain) else ""
+        if target:
             try:
-                db.insert_lead(lead)
-            except Exception:  # noqa: BLE001
-                pass
-            summary["failed"] += 1
+                site_text, meta = fetch_site_text_detailed(target, settings)
+            except Exception as e:  # noqa: BLE001
+                site_text, meta = "", {"ok": False, "transient": True, "homepage_ok": False, "emails": []}
+                log.info("site fetch error for %s: %s", target, type(e).__name__)
+            lead.site_text = site_text
+            lead.site_fetched = True
+            for e in meta.get("emails", []):
+                if e and e not in lead.candidate_emails:
+                    lead.candidate_emails.append(e)
+            if not site_text and meta.get("transient"):
+                lead.retry_count = int(lead.retry_count or 0) + 1
+                lead.last_attempt_at = utcnow()
+                if lead.retry_count >= int(getattr(settings, "max_fetch_retries", 3) or 3):
+                    lead.status = STATUS_REJECTED_HARD
+                    lead.last_error = f"site fetch failed {lead.retry_count} times (exhausted max retries)"
+                    _persist(db, lead, retry_id)
+                    summary[STATUS_REJECTED_HARD] += 1
+                else:
+                    lead.status = STATUS_FAILED_FETCH
+                    lead.last_error = "transient site fetch failure — will retry (up to MAX_FETCH_RETRIES)"
+                    _persist(db, lead, retry_id)
+                    summary[STATUS_FAILED_FETCH] += 1
+                continue
+        else:
+            lead.site_fetched = True  # no fetch target (e.g. inline email only) — classify snippet directly
+
+        # Stage 5: Gemini structured classification on post + site text
+        combined = f"{(lead.raw_text or '')[:5500]}\n\nCompany site text:\n{(lead.site_text or '')[:4500]}".strip()
+        try:
+            cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)
+        except Exception as e:  # noqa: BLE001
+            log.warning("classify_lead failed for %s: %s — heuristic fallback", lead.company, type(e).__name__)
+            cls = None
+        if not isinstance(cls, dict):
+            cls = gemini.heuristic_classify(combined)
+        _apply_classification(lead, cls)
+
+        # Stage 6: lane gating + score
+        post_reasons = []
+        if not lead.is_genuine and (is_paste_like(lead.source) or (lead.genuineness_confidence or 0) >= 70):
+            post_reasons.append(f"classifier flagged not genuine ({lead.genuineness_confidence}/100)")
+        post_reasons.extend(policy_violations(lead, settings))
+        if post_reasons:
+            lead.status = STATUS_REJECTED_HARD
+            lead.last_error = "; ".join(dict.fromkeys(post_reasons))
+            _persist(db, lead, retry_id)
+            summary[STATUS_REJECTED_HARD] += 1
+            continue
+
+        lead.score = score_lead(lead, settings)  # also sets funding_tier
+        pre_floor = max(0, int(settings.score_threshold) - 15)
+        if lead.score < pre_floor:
+            # Score drop happens ONLY AFTER site fetch + Gemini classification (spec Section 1.4)
+            lead.status = STATUS_REJECTED_SCORE
+            lead.last_error = f"post-site score {lead.score} < pre-enrichment floor {pre_floor} (no enrichment credits spent)"
+            _persist(db, lead, retry_id)
+            summary[STATUS_REJECTED_SCORE] += 1
+            continue
+        survivors.append((lead, retry_id))
+
+    # Stage 7: Global sort before ANY paid credit call + funded reserved slots
+    survivor_leads = [l for l, _ in survivors]
+    sorted_survivors = sort_leads_globally(survivor_leads)
+    # Keep mapping lead -> retry_id (key by id())
+    retry_map = {id(l): rid for l, rid in survivors}
+    ordered_leads = enrichment_order(sorted_survivors, settings)
+
+    # Stage 8 & 9: enrich from top of sorted queue down, stop at DAILY_DRAFT_CAP / caps
+    drafted_this_run = 0
+    for idx, lead in enumerate(ordered_leads):
+        if db.drafts_made_today() >= settings.daily_draft_cap:
+            # Leave remaining queue untouched (no credits spent, retrievable next run)
+            remaining = len(ordered_leads) - idx
+            summary["daily_cap"] += remaining
+            warnings.append(f"daily draft cap ({settings.daily_draft_cap}) reached — remaining {remaining} scored leads deferred to tomorrow (0 enrichment credits spent on them)")
+            break
+
+        rid = retry_map.get(id(lead))
+        try:
+            enricher.enrich(lead)
+        except Exception as e:  # noqa: BLE001
+            log.warning("enrich failed for %s: %s", lead.company, type(e).__name__)
+            lead.last_error = f"enrich error: {type(e).__name__}"
+
+        if lead.status == STATUS_HELD_ACCEPT_ALL or lead.verify_status in ("accept_all", "accept-all", "catch_all"):
+            lead.status = STATUS_HELD_ACCEPT_ALL
+            lead.verify_status = "catch_all"
+            lead.email_verification_status = "catch_all"
+            _persist(db, lead, rid)
+            summary[STATUS_HELD_ACCEPT_ALL] += 1
+            continue
+
+        if not lead.contact_email or lead.verify_status not in settings.sendable_verify_statuses:
+            lead.status = STATUS_REJECTED_HARD
+            lead.last_error = lead.last_error or f"email not sendable-verified ({lead.verify_status or 'none'})"
+            _persist(db, lead, rid)
+            summary[STATUS_REJECTED_HARD] += 1
+            continue
+
+        lead.score = score_lead(lead, settings)
+        if lead.score < settings.score_threshold:
+            lead.status = STATUS_REJECTED_SCORE
+            lead.last_error = f"post-enrichment score {lead.score} < {settings.score_threshold}"
+            _persist(db, lead, rid)
+            summary[STATUS_REJECTED_SCORE] += 1
+            continue
+
+        if gemini.available:
+            try:
+                _draft_with_retry(lead, settings, db, gemini, profile)
+            except DraftValidationError as e:
+                # Do NOT discard paid enrichment on draft validation failure — keep in enriched pool for draft-pending
+                lead.status = STATUS_ENRICHED
+                lead.last_error = f"draft failed after retry (enrichment preserved): {e}"
+                _persist(db, lead, rid)
+                summary["draft_failed_kept_enriched"] += 1
+                continue
+        else:
+            lead.status = STATUS_ENRICHED
+            lead.last_error = "no GEMINI_API_KEY — enriched & parked for `jobauto draft-pending`"
+
+        lid = _persist(db, lead, rid)
+        if lead.status == STATUS_DRAFTED:
+            summary[STATUS_DRAFTED] += 1
+            drafted_this_run += 1
+            if notify_fn:
+                try:
+                    notify_fn(f"📬 Draft ready for approval #{lid}: {lead.company} → {lead.contact_email} (provider={lead.email_provider}, status={lead.email_verification_status}) — subject: {lead.subject}. Run `jobauto review`.")
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            summary[lead.status] += 1
+
+    # Also draft any previously enriched backlog if daily draft cap still has room and Gemini is available
+    if gemini.available and db.drafts_made_today() < settings.daily_draft_cap:
+        try:
+            bp = draft_pending(settings, db, gemini=gemini, profile=profile)
+            summary[STATUS_DRAFTED] += int(bp.get("drafted") or 0)
+        except Exception as e:  # noqa: BLE001
+            log.info("backlog drafting skipped: %s", type(e).__name__)
+
+    # Persist source watermarks ONLY on non-dry-run completion and ONLY for sources that succeeded
+    try:
+        from .sources import last_health as current_health
+        health = current_health or getattr(collect_all, "last_health", {}) or {}
+        _update_watermarks(settings, db, health)
+    except Exception as e:  # noqa: BLE001
+        log.info("watermark update skipped: %s", type(e).__name__)
 
     out = dict(summary)
+    out.setdefault("collected", len(leads))
+    out["by_source"] = dict(by_source)
     out["warnings"] = warnings
+    out["drafts_made_today"] = db.drafts_made_today()
     return out
 
 
-def draft_pending(settings, db: Database, limit: int | None = None) -> dict:
-    """Draft any verified leads that were parked earlier (e.g. Gemini key was missing)."""
-    gemini = GeminiClient(settings)
-    profile = load_profile()
+def _call_collect(settings, db: Database) -> list[Lead]:
+    try:
+        return collect_all(settings, db=db)
+    except TypeError:
+        # Compatibility with tests monkeypatching collect_all(settings) with a 1-arg lambda
+        return collect_all(settings)
+
+
+def _update_watermarks(settings, db: Database, health: dict) -> None:
+    now_iso = utcnow()
+    db.set_watermark("rss", now_iso) if health.get("rss-funding", True) else None
+    if health.get("yc", True):
+        db.set_watermark("yc", now_iso)
+    if health.get("hn-whohiring", True):
+        db.set_watermark("hn-whohiring", now_iso)
+    if health.get("show-hn", True):
+        db.set_watermark("show-hn", now_iso)
+    if health.get("boards", True):
+        db.set_watermark("boards", now_iso)
+    if health.get("ats-watchlist", True):
+        db.set_watermark("ats-watchlist", now_iso)
+    for key, ok in (health or {}).items():
+        if ok and (key.startswith("rss:") or key.startswith("launch:")):
+            db.set_watermark(key, now_iso)
+
+
+def draft_pending(settings, db: Database, limit: int | None = None, *,
+                  gemini: GeminiClient | None = None, profile: dict | None = None) -> dict:
+    """Draft any enriched/verified leads parked earlier (e.g. Gemini key missing, or draft validation retry later)."""
+    gemini = gemini or GeminiClient(settings)
+    profile = profile or load_profile()
     rows = db.conn.execute(
-        "SELECT * FROM leads WHERE status IN ('verified','enriched') AND contact_email != '' AND subject = '' "
-        "AND score >= ? ORDER BY score DESC LIMIT ?",
-        (settings.score_threshold, limit or settings.daily_draft_cap)).fetchall()
+        "SELECT * FROM leads WHERE status IN ('enriched','verified') AND contact_email != '' AND subject = '' "
+        "AND score >= ? ORDER BY funding_tier DESC, score DESC, id DESC LIMIT ?",
+        (settings.score_threshold, (limit or settings.daily_draft_cap) * 2)).fetchall()
     done = 0
     for row in rows:
         if db.drafts_made_today() >= settings.daily_draft_cap:
             break
-        lead = Lead(**{k: row[k] for k in row.keys() if k in Lead.__dataclass_fields__})
-        lead.stack_hits = [s for s in str(row["stack_hits"]).split(",") if s]
+        if limit and done >= limit:
+            break
+        lead = Lead.from_row(row)
+        # Only auto-draft sendable-verified emails (or explicit manual override)
+        if lead.verify_status not in settings.sendable_verify_statuses and not lead.manual_override:
+            continue
         try:
             lead = _draft_for_lead(lead, settings, db, gemini, profile)
             db.update_lead(row["id"], fit=lead.fit, subject=lead.subject, body=lead.body,
                            matched_project=lead.matched_project, one_line_hook=lead.one_line_hook,
-                           resume_track=lead.resume_track, status="pending_approval", last_error="")
+                           resume_track=lead.resume_track, status=STATUS_DRAFTED, last_error="",
+                           drafted_at=lead.drafted_at)
             done += 1
         except DraftValidationError as e:
-            db.update_lead(row["id"], status="failed", last_error=f"draft: {e}")
+            db.update_lead(row["id"], last_error=f"draft still failing validation: {e}")  # stays enriched
     return {"drafted": done}

@@ -1,26 +1,17 @@
 # ============================================================================
-# Dream-startup ATS watchlist — checked daily, catches newly posted remote /
-# intern roles hours before LinkedIn aggregates them.
-#
-# ats: greenhouse | lever | ashby
-# slug: the board slug in their careers URL, e.g.
-#   boards.greenhouse.io/<slug>  ->  ats: greenhouse, slug: <slug>
-#   jobs.lever.co/<slug>         ->  ats: lever,      slug: <slug>
-#   jobs.ashbyhq.com/<slug>      ->  ats: ashby,      slug: <slug>
-#
-# The seed entries below are POPULAR PUBLIC BOARDS whose slugs are widely
-# documented, but they are NOT guaranteed correct — if a board 404s this source
-# logs a warning and skips it (nothing breaks). Verify/fix slugs as you like.
-# Add your dream startups here as you discover them.
+# Dream-startup ATS watchlist — polled ONE SLUG PER COMPANY (duplicates skipped).
+# `domain` gives the real employer domain so Hunter/Datagma never pitch the ATS host
+# (greenhouse.io / lever.co / ashbyhq.com are NEVER treated as company domains).
+# updated_at bumps are guarded via local first_seen_at (created_at used when exposed).
 # ============================================================================
 watchlist:
-  - { name: "Anthropic",       ats: ashby,     slug: anthropic }
-  - { name: "OpenAI",          ats: ashby,     slug: openai }
-  - { name: "Scale AI",        ats: greenhouse, slug: scaleai }
-  - { name: "Stripe",          ats: greenhouse, slug: stripe }
-  - { name: "Datadog",         ats: greenhouse, slug: datadog }
-  - { name: "Perplexity",      ats: ashby,     slug: perplexity }
-  - { name: "Notion",          ats: greenhouse, slug: notion }
-  - { name: "Linear",          ats: ashby,     slug: linear }
-  - { name: "Vercel",          ats: greenhouse, slug: vercel }
-  - { name: "PostHog",         ats: ashby,     slug: posthog }
+  - { name: "Anthropic",       ats: greenhouse, slug: anthropic,  domain: anthropic.com }
+  - { name: "OpenAI",          ats: ashby,      slug: openai,     domain: openai.com }
+  - { name: "Scale AI",        ats: greenhouse, slug: scaleai,    domain: scale.com }
+  - { name: "Stripe",          ats: greenhouse, slug: stripe,     domain: stripe.com }
+  - { name: "Datadog",         ats: greenhouse, slug: datadog,    domain: datadoghq.com }
+  - { name: "Perplexity",      ats: ashby,      slug: perplexity, domain: perplexity.ai }
+  - { name: "Notion",          ats: ashby,      slug: notion,     domain: notion.so }
+  - { name: "Linear",          ats: ashby,      slug: linear,     domain: linear.app }
+  - { name: "Vercel",          ats: greenhouse, slug: vercel,     domain: vercel.com }
+  - { name: "PostHog",         ats: ashby,      slug: posthog,    domain: posthog.com }

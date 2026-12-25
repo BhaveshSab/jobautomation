@@ -1,18 +1,39 @@
-"""Environment-driven settings. Everything is overridable via .env or real env vars."""
+"""Environment-driven settings. Everything is overridable via .env or real env vars.
+
+Relative paths (DB, resumes, config files) resolve against the repository root,
+NOT the caller's current working directory — so Windows Task Scheduler / cron
+launched from anywhere never opens a fresh empty SQLite DB or misses a resume.
+"""
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
 try:
     from dotenv import load_dotenv
-    for candidate in (Path.cwd() / ".env", Path.home() / ".config" / "jobautomation" / ".env"):
+    # Real environment variables win over .env (important for schedulers & tests).
+    for candidate in (REPO_ROOT / ".env", Path.cwd() / ".env", Path.home() / ".config" / "jobautomation" / ".env"):
         if candidate.exists():
-            load_dotenv(candidate)
-            break
+            load_dotenv(candidate, override=False)
 except Exception:  # dotenv optional at import time
     pass
+
+
+def resolve_path(value: str) -> str:
+    """Expand ~ and env vars; resolve relative paths against repo root (never CWD)."""
+    raw = os.path.expandvars(os.path.expanduser(str(value or "").strip()))
+    if not raw:
+        return str(REPO_ROOT / "jobautomation.db")
+    if raw == ":memory:":
+        return raw
+    p = Path(raw)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    return str(p.resolve())
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -29,48 +50,111 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+_SECRET_ENV_KEYS = (
+    "GEMINI_API_KEY", "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
+    "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
+    "JSEARCH_API_KEY", "RAPIDAPI_KEY",
+)
+_URL_SECRET_QS = re.compile(r"([?&](?:api_key|apikey|apiid|key|token|access_token|auth_key)=)([^&\s]+)", re.I)
+_AI_KEY = re.compile(r"AIza[A-Za-z0-9_\-]{20,}")
+
+
+def redact_secrets(text: str) -> str:
+    """Strip API keys/tokens from any string before logging or storing last_error."""
+    s = str(text or "")
+    for env_key in _SECRET_ENV_KEYS:
+        val = os.environ.get(env_key, "")
+        if val and len(val) >= 6 and val in s:
+            s = s.replace(val, "***")
+    s = _URL_SECRET_QS.sub(r"\1***", s)
+    s = _AI_KEY.sub("***", s)
+    return s
+
+
 @dataclass
 class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", "").strip())
-    gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip())
+    gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite")
+    gemini_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL_FALLBACKS", "gemini-3.5-flash,gemini-3-flash-lite").strip())
+    gemini_min_interval_seconds: float = field(default_factory=lambda: _float("GEMINI_MIN_INTERVAL_SECONDS", 4.0))
     hunter_api_key: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY", "").strip())
     hunter_monthly_cap: int = field(default_factory=lambda: _int("HUNTER_MONTHLY_CAP", 50))
     hunter_domain_search: bool = field(default_factory=lambda: _bool("HUNTER_DOMAIN_SEARCH", False))
     hunter_verify: bool = field(default_factory=lambda: _bool("HUNTER_VERIFY", True))
     hunter_verify_monthly_cap: int = field(default_factory=lambda: _int("HUNTER_VERIFY_MONTHLY_CAP", 40))
+    datagma_api_key: str = field(default_factory=lambda: os.environ.get("DATAGMA_API_KEY", "").strip())
+    datagma_monthly_cap: int = field(default_factory=lambda: _int("DATAGMA_MONTHLY_CAP", 90))
+    datagma_fallback_on_miss: bool = field(default_factory=lambda: _bool("DATAGMA_FALLBACK_ON_MISS", True))
+    zerobounce_api_key: str = field(default_factory=lambda: os.environ.get("ZEROBOUNCE_API_KEY", "").strip())
+    zerobounce_monthly_cap: int = field(default_factory=lambda: _int("ZEROBOUNCE_MONTHLY_CAP", 95))
+    zerobounce_base_url: str = field(default_factory=lambda: os.environ.get("ZEROBOUNCE_BASE_URL", "https://api.zerobounce.net").strip().rstrip("/") or "https://api.zerobounce.net")
     prospeo_api_key: str = field(default_factory=lambda: os.environ.get("PROSPEO_API_KEY", "").strip())
     prospeo_verify_url: str = field(default_factory=lambda: os.environ.get("PROSPEO_VERIFY_URL", "https://api.prospeo.io/email-verifier").strip())
     jina_api_key: str = field(default_factory=lambda: os.environ.get("JINA_API_KEY", "").strip())
+    jsearch_api_key: str = field(default_factory=lambda: os.environ.get("JSEARCH_API_KEY", os.environ.get("RAPIDAPI_KEY", "")).strip())
+    himalayas_api_key: str = field(default_factory=lambda: os.environ.get("HIMALAYAS_API_KEY", "").strip())
 
+    # Hard & hybrid policy knobs
     reject_unpaid: bool = field(default_factory=lambda: _bool("REJECT_UNPAID", True))
     require_remote: bool = field(default_factory=lambda: _bool("REQUIRE_REMOTE", True))
-    paste_require_stipend: bool = field(default_factory=lambda: _bool("PASTE_REQUIRE_STIPEND", True))
+    require_explicit_paid_on_jobs: bool = field(default_factory=lambda: _bool("REQUIRE_EXPLICIT_PAID_ON_JOBS", False))
+    paste_require_stipend: bool = field(default_factory=lambda: _bool("PASTE_REQUIRE_STIPEND", False))
     paste_require_email: bool = field(default_factory=lambda: _bool("PASTE_REQUIRE_EMAIL", True))
     max_post_age_days: int = field(default_factory=lambda: _int("MAX_POST_AGE_DAYS", 45))
-    lookback_days: int = field(default_factory=lambda: _int("LOOKBACK_DAYS", 3))
+    max_job_age_days: int = field(default_factory=lambda: _int("MAX_JOB_AGE_DAYS", 30))
+    max_funding_age_days: int = field(default_factory=lambda: _int("MAX_FUNDING_AGE_DAYS", 90))
+    company_cooldown_days: int = field(default_factory=lambda: _int("COMPANY_COOLDOWN_DAYS", 90))
+    lookback_days: int = field(default_factory=lambda: _int("LOOKBACK_DAYS", 7))
+    max_fetch_retries: int = field(default_factory=lambda: _int("MAX_FETCH_RETRIES", 3))
 
     score_threshold: int = field(default_factory=lambda: _int("SCORE_THRESHOLD", 70))
     daily_draft_cap: int = field(default_factory=lambda: _int("DAILY_DRAFT_CAP", 10))
     daily_send_cap: int = field(default_factory=lambda: _int("DAILY_SEND_CAP", 10))
+    funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
+    max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
+    max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
 
     send_mode: str = field(default_factory=lambda: os.environ.get("SEND_MODE", "draft").strip().lower())
     send_delay_seconds: int = field(default_factory=lambda: _int("SEND_DELAY_SECONDS", 45))
+    allow_accept_all_send: bool = field(default_factory=lambda: _bool("ALLOW_ACCEPT_ALL_SEND", False))
     allow_mx_only_send: bool = field(default_factory=lambda: _bool("ALLOW_MX_ONLY_SEND", False))
     smtp_probe: bool = field(default_factory=lambda: _bool("SMTP_PROBE", False))
+    pattern_guess_verify: bool = field(default_factory=lambda: _bool("PATTERN_GUESS_VERIFY", False))
+    max_inline_emails_to_verify: int = field(default_factory=lambda: _int("MAX_INLINE_EMAILS_TO_VERIFY", 3))
+    email_verification_cache_days: int = field(default_factory=lambda: _int("EMAIL_VERIFICATION_CACHE_DAYS", 30))
 
-    gmail_client_secret: str = field(default_factory=lambda: os.environ.get("GMAIL_CLIENT_SECRET", "~/.config/jobautomation/client_secret.json"))
-    gmail_token: str = field(default_factory=lambda: os.environ.get("GMAIL_TOKEN", "~/.config/jobautomation/token.json"))
-    ai_resume_path: str = field(default_factory=lambda: os.environ.get("AI_RESUME_PATH", "./resumes/ai-resume.pdf"))
-    backend_resume_path: str = field(default_factory=lambda: os.environ.get("BACKEND_RESUME_PATH", "./resumes/backend-resume.pdf"))
+    gmail_client_secret: str = field(default_factory=lambda: os.path.expanduser(os.environ.get("GMAIL_CLIENT_SECRET", "~/.config/jobautomation/client_secret.json")))
+    gmail_token: str = field(default_factory=lambda: os.path.expanduser(os.environ.get("GMAIL_TOKEN", "~/.config/jobautomation/token.json")))
+    ai_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("AI_RESUME_PATH", "./resumes/ai-resume.pdf")))
+    backend_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("BACKEND_RESUME_PATH", "./resumes/backend-resume.pdf")))
 
     telegram_bot_token: str = field(default_factory=lambda: os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_chat_id: str = field(default_factory=lambda: os.environ.get("TELEGRAM_CHAT_ID", "").strip())
 
-    db_path: str = field(default_factory=lambda: os.environ.get("JOB_AUTO_DB", "./jobautomation.db"))
+    db_path: str = field(default_factory=lambda: resolve_path(os.environ.get("JOB_AUTO_DB", "./jobautomation.db")))
+
+    @property
+    def gemini_fallback_list(self) -> list[str]:
+        out = []
+        for part in (self.gemini_model_fallbacks or "").split(","):
+            m = part.strip()
+            # Never use the retired Dec 1, 2026 2.5 line as a fallback
+            if m and "gemini-2.5" not in m and m not in out:
+                out.append(m)
+        return out
 
     @property
     def sendable_verify_statuses(self) -> set[str]:
-        base = {"valid", "accept_all"}
+        base = {"valid"}
+        if self.allow_accept_all_send:
+            base.update({"catch_all", "accept_all"})
         if self.allow_mx_only_send:
             base.add("mx_ok")
         return base
