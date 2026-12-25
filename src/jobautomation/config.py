@@ -117,7 +117,7 @@ class Settings:
     lookback_days: int = field(default_factory=lambda: _int("LOOKBACK_DAYS", 7))
     max_fetch_retries: int = field(default_factory=lambda: _int("MAX_FETCH_RETRIES", 3))
 
-    score_threshold: int = field(default_factory=lambda: _int("SCORE_THRESHOLD", 70))
+    score_threshold: int = field(default_factory=lambda: _int("SCORE_THRESHOLD", 50))
     daily_draft_cap: int = field(default_factory=lambda: _int("DAILY_DRAFT_CAP", 10))
     daily_send_cap: int = field(default_factory=lambda: _int("DAILY_SEND_CAP", 10))
     funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
