@@ -74,7 +74,7 @@ class Lead:
     subject: str = ""
     body: str = ""
     matched_project: str = ""
-    resume_track: str = ""          # ai | backend
+    resume_track: str = ""          # ai | backend | devops | frontend
     one_line_hook: str = ""
     status: str = STATUS_NEW
     followup_stage: int = 0

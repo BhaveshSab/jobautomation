@@ -137,6 +137,8 @@ class Settings:
     gmail_token: str = field(default_factory=lambda: os.path.expanduser(os.environ.get("GMAIL_TOKEN", "~/.config/jobautomation/token.json")))
     ai_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("AI_RESUME_PATH", "./resumes/ai-resume.pdf")))
     backend_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("BACKEND_RESUME_PATH", "./resumes/backend-resume.pdf")))
+    devops_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("DEVOPS_RESUME_PATH", "./resumes/devops-resume.pdf")))
+    frontend_resume_path: str = field(default_factory=lambda: resolve_path(os.environ.get("FRONTEND_RESUME_PATH", "./resumes/frontend-resume.pdf")))
 
     telegram_bot_token: str = field(default_factory=lambda: os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
     telegram_chat_id: str = field(default_factory=lambda: os.environ.get("TELEGRAM_CHAT_ID", "").strip())

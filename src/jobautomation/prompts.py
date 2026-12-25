@@ -45,10 +45,14 @@ EXTRA HARD RULES:
 - The recipient's first name is "{first}" — greet them by it if not "there", otherwise "Hey there,".
 - If this lead came from a job/internship posting, acknowledge that specific posted role. If it is a cold startup pitch (YC, Show HN, funding news), pitch a REMOTE software internship (Summer 2027) or part-time remote internship alongside college — NEVER pretend they posted a job when they didn't, and never invent a funding round.
 - Never say "Congrats on the funding" or use any fake praise. Reference one concrete, specific thing the startup actually builds (from the snippet/site excerpt above) and connect it to ONE matching Bhavesh project (AssetFlow, VendorBridge, AuditLens, or Cuebolt per routing rules).
-- Choose resume_track: "backend" for backend/infra/fintech/distributed-systems roles (VendorBridge / AssetFlow backend proof); "ai" for AI/agent/RAG/ML roles (AuditLens / Cuebolt / AssetFlow AI proof).
-- Output "fit": "backend" or "ai" (use "skip" if the startup is genuinely non-technical / non-software with no software internship fit, OR if the pre-draft legitimacy check flagged a scam or paid-program scheme).
+- Choose resume_track (must be one of the 4 tailored resumes — match it to the role's primary discipline):
+  - "ai": AI / LLM / agent / RAG / evals / voice / ML application roles -> lead with AuditLens / Cuebolt (AI resume).
+  - "backend": backend / API / fintech / payments / ERP / database / distributed-systems roles -> lead with VendorBridge / AssetFlow (Backend resume).
+  - "devops": DevOps / SRE / cloud / platform / infrastructure / CI-CD / Docker / Kubernetes / AWS / observability / deployment roles -> lead with AssetFlow infra & CI/CD + reliability proof (DevOps resume).
+  - "frontend": frontend / React / Next.js / TypeScript UI / web application / UI-engineering roles -> lead with VendorBridge React 19 + TypeScript UI & Cuebolt real-time WebRTC UI (Frontend resume).
+- Output "fit": match the chosen track ("ai", "backend", "devops", or "frontend"; or "hw_ai" with resume_track="ai" only for robotics/EV/IoT hardware-AI pitches). Use "skip" if the startup is genuinely non-technical / non-software with no software internship fit, OR if the pre-draft legitimacy check flagged a scam or paid-program scheme.
 - 80–115 words in the body. Plain text. Sign off as "Bhavesh". Subject < 50 characters, no "Re:" prefix, no exclamation marks.
-- Output STRICT JSON with exactly these keys: fit, subject, body, matched_project, resume_track (ai|backend), one_line_hook, reason.
+- Output STRICT JSON with exactly these keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.
 """
 
 

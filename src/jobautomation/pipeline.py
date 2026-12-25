@@ -215,9 +215,12 @@ class DraftValidationError(Exception):
     pass
 
 
+VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
+
+
 def validate_draft(parsed: dict) -> dict:
     fit = str(parsed.get("fit", "skip")).lower()
-    if fit not in ("ai", "backend", "hw_ai"):
+    if fit not in ("ai", "backend", "devops", "frontend", "hw_ai"):
         raise DraftValidationError(f"fit={fit} — model chose to skip")
     subject = parsed.get("subject", "").strip()
     if not (8 <= len(subject) <= 60):
@@ -237,7 +240,10 @@ def validate_draft(parsed: dict) -> dict:
         raise DraftValidationError("unfilled placeholder in body")
     if "Bhavesh" not in body:
         raise DraftValidationError("body must sign off as Bhavesh")
-    parsed["resume_track"] = "backend" if str(parsed.get("resume_track", "")).lower() == "backend" else "ai"
+    track = str(parsed.get("resume_track", "")).strip().lower()
+    if track not in VALID_RESUME_TRACKS:
+        track = fit if fit in VALID_RESUME_TRACKS else "ai"  # legacy hw_ai or missing track -> ai
+    parsed["resume_track"] = track
     return parsed
 
 

@@ -70,3 +70,26 @@ def test_validate_rejects_missing_signoff():
     bad = dict(GOOD, body=GOOD["body"].replace("Bhavesh", "B."))
     with pytest.raises(DraftValidationError):
         validate_draft(bad)
+
+
+def test_validate_draft_supports_all_four_tracks():
+    for track in ("ai", "backend", "devops", "frontend"):
+        out = validate_draft(dict(GOOD, fit=track, resume_track=track))
+        assert out["resume_track"] == track and out["fit"] == track
+    # hw_ai fit falls back to ai resume track if track missing
+    out = validate_draft(dict(GOOD, fit="hw_ai", resume_track=""))
+    assert out["fit"] == "hw_ai" and out["resume_track"] == "ai"
+    # missing track falls back to fit
+    out = validate_draft(dict(GOOD, fit="devops", resume_track=""))
+    assert out["resume_track"] == "devops"
+
+
+def test_draft_prompt_mentions_all_four_tracks():
+    from jobautomation.models import Lead
+    from jobautomation.profile import load_profile
+    from jobautomation.prompts import build_draft_prompt
+
+    prompt = build_draft_prompt(Lead(company="InfraCo", domain="infraco.io", role="DevOps Intern"), load_profile())
+    for tok in ("devops", "frontend", "DEVOPS_RESUME_PATH")[:2]:
+        assert tok in prompt
+    assert "resume_track (ai|backend|devops|frontend)" in prompt

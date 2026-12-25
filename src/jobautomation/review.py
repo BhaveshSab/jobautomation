@@ -96,6 +96,21 @@ def _claim_lead_for_approval(lead_id: int, db: Database) -> bool:
     return cur.rowcount == 1
 
 
+RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
+
+
+def resume_path_for_track(settings, track: str) -> str:
+    """Map resume_track to the matching tailored PDF path (hw_ai/legacy/unknown fall back to AI resume)."""
+    t = str(track or "").strip().lower()
+    if t == "backend":
+        return settings.backend_resume_path
+    if t == "devops":
+        return getattr(settings, "devops_resume_path", "") or settings.backend_resume_path
+    if t == "frontend":
+        return getattr(settings, "frontend_resume_path", "") or settings.backend_resume_path
+    return settings.ai_resume_path
+
+
 def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool = False) -> tuple[bool, str]:
     row = db.get_lead(lead_id)
     if row is None:
@@ -119,7 +134,7 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
             return False, (f"⛔ NOT sending: email verify_status={status_ver!s} "
                            f"(need one of {sorted(allowed)}). Use set-email to supply a verified address, or SEND_MODE=draft.")
 
-    attachment = settings.ai_resume_path if row["resume_track"] != "backend" else settings.backend_resume_path
+    attachment = resume_path_for_track(settings, row["resume_track"])
     prev_status = row["status"]
     if not _claim_lead_for_approval(lead_id, db):
         return False, f"lead {lead_id} is already being approved/processed — duplicate tap ignored"

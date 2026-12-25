@@ -525,7 +525,8 @@ def cmd_doctor(args):
     check("Gmail client_secret.json present", gsec.exists(),
           "download OAuth Desktop client JSON from Google Cloud Console (see MANUAL_STEPS.md)", required=False)
 
-    for label, p in (("AI resume", settings.ai_resume_path), ("backend resume", settings.backend_resume_path)):
+    for label, p in (("AI resume", settings.ai_resume_path), ("backend resume", settings.backend_resume_path),
+                     ("DevOps resume", settings.devops_resume_path), ("Frontend resume", settings.frontend_resume_path)):
         check(f"{label} exists ({p})", Path(os.path.expanduser(p)).exists(), "drop your resume PDF into ./resumes/", required=False)
 
     check(f"daily caps sane (draft {settings.daily_draft_cap}/day, send {settings.daily_send_cap}/day)",
