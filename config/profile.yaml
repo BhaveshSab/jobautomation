@@ -113,7 +113,7 @@ routing_rules: |
      - NEVER claim traditional ML model-training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation).
      - Keep the Kagnus ERP internship phrasing from the templates ("previously interned remotely at Kagnus building an ERP capstone" in T1; "Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks." in T3). Do not add invented client names.
      - Plain text only (plain line breaks as in templates are fine, NO markdown bold/bullets), 1 link maximum in body (the {{single_link}}), 115–170 words for cold emails across 10–14 short lines (blank lines between short paragraphs). First line after the greeting must hook the reader with a specific, concrete detail from their round/product/post tied to a real metric of Bhavesh's work — never generic praise or filler.
-     - Subject under 50 characters (max 58), no "Re:", no exclamation marks, no ALL-CAPS words. For Template 2, hard cap <=50 characters.
+     - Subject under 50 characters (max 58), in proper Title Case / natural capitalization: ALWAYS capitalize the first letter, company name, project names, and role keywords (e.g. "Backend Engineering Intern", "Seed") — NEVER write an all-lowercase subject. No "Re:", no exclamation marks, no ALL-CAPS words. For Template 2, hard cap <=50 characters.
      - Cold email sign-off is exactly "Bhavesh Sabnani" with no footer links. Day-4 follow-up sign-off is "Bhavesh".
      - If the company/post doesn't look like a genuine remote, paid internship/hire signal, return fit="skip".
   5. Output STRICT JSON with keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.

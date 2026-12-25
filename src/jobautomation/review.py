@@ -166,6 +166,52 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
     return True, f"✅ {verb} → {row['contact_email']}{extra}"
 
 
+def save_draft_without_recipient(lead_id: int, settings, db: Database) -> tuple[bool, str]:
+    """Create a Gmail DRAFT with NO To: address (portal-only job alerts without a public email).
+
+    User fills To: in Gmail (or just clicks the application link) before sending. Never sends.
+    """
+    row = db.get_lead(lead_id)
+    if row is None:
+        return False, f"lead {lead_id} not found"
+    if row["status"] not in DRAFT_PENDING_STATUSES:
+        return False, f"lead {lead_id} is not awaiting approval (status={row['status']})"
+    if not (row["subject"] or "").strip() or not (row["body"] or "").strip():
+        return False, "lead has no subject/body"
+    attachment = resume_path_for_track(settings, row["resume_track"])
+    prev_status = row["status"]
+    if not _claim_lead_for_approval(lead_id, db):
+        return False, f"lead {lead_id} is already being processed"
+    try:
+        result = gmail.send_or_draft(settings, to_addr="", subject=row["subject"],
+                                     body=row["body"], attachment_path=attachment)
+    except Exception as e:  # noqa: BLE001
+        msg = redact_secrets(str(e))[:300]
+        db.update_lead(lead_id, status=prev_status, last_error=msg)
+        return False, f"Gmail error: {msg}"
+    if result.get("mode") != "draft":
+        # Paranoia guard: we only ever auto-save drafts
+        return False, "unexpected non-draft Gmail response — check Gmail Sent immediately"
+    db.update_lead(lead_id, status="gmail_draft", sent_at="",
+                   gmail_draft_id=result.get("id") or "",
+                   gmail_message_id=result.get("message_id") or "",
+                   gmail_thread_id=result.get("threadId") or "", last_error="")
+    extra = "" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk"
+    return True, f"✅ saved as Gmail DRAFT with no To: address (fill To: in Gmail Drafts){extra}"
+
+
+def ensure_gmail_draft(lead_id: int, settings, db: Database) -> tuple[bool, str]:
+    """Save a drafted lead into Gmail Drafts (never sends). Uses recipient if present, else leaves To: blank."""
+    row = db.get_lead(lead_id)
+    if row is None:
+        return False, f"lead {lead_id} not found"
+    if row["status"] == "gmail_draft" and row["gmail_draft_id"]:
+        return True, f"already saved as Gmail DRAFT ({row['gmail_draft_id']})"
+    if row["contact_email"]:
+        return approve_lead(lead_id, settings, db)
+    return save_draft_without_recipient(lead_id, settings, db)
+
+
 def skip_lead(lead_id: int, db: Database) -> str:
     db.update_lead(lead_id, status="skipped")
     return f"⏭ Skipped lead {lead_id}"

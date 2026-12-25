@@ -25,9 +25,37 @@ UA_BROWSER = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
               "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 
 
+_LNKD_RE = re.compile(r"https?://(?:[a-z0-9-]+\.)?lnkd\.in/", re.I)
+_LI_END_RE = re.compile(r"\s+\d+\s+(?:\d+\s+Comments\s+)?Like Comment\b|\s+Like Comment Share Copy\b")
+
+
 def is_supported_url(url: str) -> bool:
-    return bool(url) and (is_linkedin_url(url) or is_wellfound_url(url)
+    return bool(url) and (is_linkedin_url(url) or bool(_LNKD_RE.search(url or "")) or is_wellfound_url(url)
                           or re.search(r"linkedin\.com/posts/|wellfound\.com/jobs/|angel\.co/jobs/", url, re.I))
+
+
+def clean_linkedin_post_text(text: str) -> str:
+    """Strip LinkedIn page chrome/nav and trailing comments out of public post HTML text."""
+    t = (text or "").strip()
+    # Drop leading 'Emails: ...' prefix temporarily so marker search runs on body
+    prefix = ""
+    if t.lower().startswith("emails:") and "\n" in t:
+        first, rest = t.split("\n", 1)
+        prefix, t = first + "\n", rest
+    idx = t.find("Report this post")
+    if idx >= 0:
+        t = t[idx + len("Report this post"):].strip()
+    m = _LI_END_RE.search(t)
+    if m and m.start() >= 120:
+        t = t[:m.start()].strip()
+    out = (prefix + t).strip() if prefix else t
+    return out if len(out) >= 120 else (text or "").strip()
+
+
+def resolve_url_redirect(url: str, timeout: int = 20) -> str:
+    """Follow redirects (e.g. lnkd.in shortlinks) and return canonical URL without tracking query params."""
+    r = http.session().get(url, timeout=timeout, headers={"User-Agent": UA_BROWSER}, allow_redirects=True)
+    return r.url
 
 
 def _jsonld_blocks(html: str) -> list:
@@ -131,9 +159,25 @@ def fetch_post_details(url: str) -> tuple[dict | None, str]:
     if not url or len(url) > 500:
         return None, "url rejected (empty or too long)"
 
-    if is_linkedin_url(url):
+    if is_linkedin_url(url) or _LNKD_RE.search(url):
+        resolved_url = url
+        html = ""
         try:
-            r = http.session().get(f"https://www.linkedin.com/oembed?url={quote(url, safe='')}",
+            r = http.session().get(url, timeout=20, headers={"User-Agent": UA_BROWSER}, allow_redirects=True)
+            resolved_url = (r.url or url).split("?")[0] or r.url
+            if r.status_code == 200 and r.text:
+                html = r.text
+        except Exception as e:  # noqa: BLE001
+            log.info("linkedin direct fetch failed: %s", type(e).__name__)
+        if html and len(html) > 800 and "authwall" not in html.lower():
+            emails = extract_emails(html)
+            text = clean_linkedin_post_text(strip_html(html))[:5000]
+            if emails and not text.lower().startswith("emails:"):
+                text = f"Emails: {', '.join(emails)}\n{text}"
+            if len(text) >= 200:
+                return {"text": text, "emails": emails, "url": resolved_url, "company": ""}, "fetched public post HTML"
+        try:
+            r = http.session().get(f"https://www.linkedin.com/oembed?url={quote(resolved_url, safe='')}",
                                    timeout=15, headers={"User-Agent": UA_BROWSER, "Accept": "application/json"})
             if r.status_code == 200:
                 try:
@@ -142,19 +186,12 @@ def fetch_post_details(url: str) -> tuple[dict | None, str]:
                     oembed_text = strip_html(" ".join(parts))
                     if len(oembed_text) > 40:
                         return ({"text": oembed_text[:4000], "company": str(data.get("author_name") or ""),
-                                 "emails": extract_emails(oembed_text)},
+                                 "emails": extract_emails(oembed_text), "url": resolved_url},
                                 "partial: LinkedIn oEmbed only (paste full post text for best results)")
                 except Exception:  # noqa: BLE001
                     pass
         except Exception as e:  # noqa: BLE001
             log.info("linkedin oembed failed: %s", type(e).__name__)
-        html = fetch_text(url, timeout=15, headers={"User-Agent": UA_BROWSER})
-        if html and len(html) > 800 and "authwall" not in html.lower():
-            emails = extract_emails(html)
-            text = strip_html(html)[:4000]
-            if emails:
-                text = f"Emails: {', '.join(emails)}\n{text}"
-            return {"text": text, "emails": emails}, "fetched public post HTML"
         return None, "LinkedIn blocked anonymous fetch — paste the post text (with --url for attribution)"
 
     if is_wellfound_url(url):
@@ -185,7 +222,8 @@ def fetch_post_public(url: str) -> tuple[str, str]:
 def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str = "",
                             company: str = "", role: str = "", domain: str = "",
                             candidate_emails: list[str] | None = None, remote_hint: bool = False) -> fresh_lead:
-    source = "linkedin" if (url and is_linkedin_url(url)) else ("wellfound" if (url and is_wellfound_url(url)) else "paste")
+    is_li = bool(url and (is_linkedin_url(url) or _LNKD_RE.search(url)))
+    source = "linkedin" if is_li else ("wellfound" if (url and is_wellfound_url(url)) else "paste")
     text = (text or "").strip()
     # De-obfuscation happens inside extract_emails ([at], (at), [dot], 'name at domain dot com')
     emails = list(dict.fromkeys(list(candidate_emails or []) + extract_emails(text)))

@@ -135,11 +135,12 @@ def collect_paste_url(url: str, posted_date: str = "", force: bool = False):
     if not details or not details.get("text"):
         return None, note
     lead = paste.build_lead_from_payload(
-        url=url, text=details["text"], posted_date=posted_date or details.get("posted_date", ""),
+        url=details.get("url") or url, text=details["text"], posted_date=posted_date or details.get("posted_date", ""),
         company=details.get("company", ""), role=details.get("role", ""),
         domain=details.get("domain", ""), candidate_emails=details.get("emails") or [],
         remote_hint=bool(details.get("remote", False)),
     )
+    lead.source = "linkedin" if ("linkedin.com" in (lead.source_url or "") or "lnkd.in" in (lead.source_url or "")) else lead.source
     return lead, note
 
 

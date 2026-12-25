@@ -163,7 +163,8 @@ def _access_token(settings) -> str:
 def _build_mime(to_addr: str, subject: str, body: str, attachment_path: str | None = None,
                 *, in_reply_to: str = "", references: str = "") -> MIMEMultipart:
     msg = MIMEMultipart()
-    msg["To"] = to_addr
+    if to_addr:
+        msg["To"] = to_addr
     msg["Subject"] = subject
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to

@@ -46,6 +46,35 @@ def cmd_run(args):
     return 0
 
 
+def cmd_bot(args):
+    """Run the Telegram link-listener + daily auto-draft daemon."""
+    import logging
+    from .config import REPO_ROOT
+    settings = load_settings()
+    db = _db(settings)
+    fh = logging.FileHandler(REPO_ROOT / "bot.log", encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.getLogger().addHandler(fh)
+    print(f"jobauto bot starting (daily auto-draft at {settings.auto_draft_time} local time; log: {REPO_ROOT / 'bot.log'}). Ctrl+C to stop.")
+    from .bot import run_bot
+    run_bot(settings, db, max_cycles=1 if args.once else None)
+
+
+def cmd_auto_drafts(args):
+    """Run the auto-draft batch now (saves to Gmail Drafts, never sends)."""
+    settings = load_settings()
+    db = _db(settings)
+    from .autodraft import run_auto_draft_batch
+    res = run_auto_draft_batch(settings, db, run_cold=not args.skip_cold, send_notifications=not args.no_telegram)
+    print("\n=== auto-drafts summary ===")
+    print(f"new Gmail drafts created: {res.get('gmail_drafts_created', 0)}")
+    print(f"gmail_alert: {res.get('gmail_alert', {})}")
+    if res.get("error"):
+        print(res["error"])
+        return 1
+    return 0
+
+
 def cmd_draft_pending(args):
     settings = load_settings()
     db = _db(settings)
@@ -548,6 +577,15 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=None, help="max candidate leads to process this run")
     p.add_argument("--dry-run", action="store_true", help="only show what sources would collect; write nothing")
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("bot", help="run Telegram bot daemon: LinkedIn link -> Gmail draft + daily auto-drafts at AUTO_DRAFT_TIME")
+    p.add_argument("--once", action="store_true", help="run a single poll cycle and exit (for testing)")
+    p.set_defaults(func=cmd_bot)
+
+    p = sub.add_parser("auto-drafts", help="run daily auto-draft batch now -> saves Gmail drafts (never sends) + Telegram cards")
+    p.add_argument("--skip-cold", action="store_true", help="skip cold web sources and only draft from Gmail remote-intern job alerts")
+    p.add_argument("--no-telegram", action="store_true", help="do not send Telegram notifications for this batch")
+    p.set_defaults(func=cmd_auto_drafts)
 
     p = sub.add_parser("draft-pending", help="draft any verified leads parked without a draft (e.g. missing key earlier)")
     p.add_argument("--limit", type=int, default=None)

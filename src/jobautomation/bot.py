@@ -1,0 +1,276 @@
+"""Long-running Telegram bot daemon:
+1) Send any LinkedIn post link (linkedin.com/... or lnkd.in/...) -> reads it -> writes email from scratch ->
+   saves it in Gmail Drafts with the matching resume PDF attached (NEVER sends) -> replies on Telegram.
+2) Runs the daily draft batch (cold sources + Gmail job-alert remote internships) at AUTO_DRAFT_TIME (default 20:30)
+   so up to DAILY_DRAFT_CAP drafts are waiting in Gmail Drafts for night review.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+import re
+import time
+from datetime import datetime
+
+from . import http
+from .autodraft import draft_notification_text, run_auto_draft_batch
+from .models import DRAFT_PENDING_STATUSES
+from .sources import collect_paste_text
+from .sources import paste as paste_mod
+from .telegram import TelegramBot
+
+log = logging.getLogger("jobauto.bot")
+
+_LI_URL_RE = re.compile(r"https?://[^\s<>()\"']*(?:lnkd\.in|linkedin\.com)[^\s<>()\"']*", re.I)
+_TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
+
+HELP_TEXT = (
+    "🤖 JobAuto bot is ready.\n\n"
+    "• Send me any LinkedIn post link (linkedin.com or lnkd.in) — I will read the post, write an email from scratch "
+    "for it, attach the matching resume PDF (AI / Backend / DevOps / Frontend), and save it in your Gmail Drafts.\n"
+    "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
+    "• Or paste a full job post text here directly.\n"
+    "• /run — start today's daily draft batch right now (cold startups + remote internships from your Gmail alerts).\n"
+    "• /list — show your recent Gmail drafts.\n\n"
+    "Nothing is EVER sent automatically. Review in Gmail → Drafts at night and hit Send yourself."
+)
+
+
+def send_msg(bot: TelegramBot, text: str) -> None:
+    bot.api("sendMessage", chat_id=bot.chat_id, text=(text or "")[:4000], disable_web_page_preview=True)
+
+
+def extract_linkedin_url(text: str) -> str:
+    m = _LI_URL_RE.search(text or "")
+    if not m:
+        return ""
+    return m.group(0).rstrip(".,;:!?)]}>")
+
+
+def _fetch_linkedin_text(url: str, fetch_details_fn=None) -> tuple[str, str, str, list[str], str]:
+    """Returns (clean_text, final_url, note, emails, company_hint)."""
+    fn = fetch_details_fn or paste_mod.fetch_post_details
+    details, note = fn(url)
+    text = (details or {}).get("text") or ""
+    final_url = (details or {}).get("url") or url
+    emails = list((details or {}).get("emails") or [])
+    comp = (details or {}).get("company") or ""
+    if len(text) < 250 or (note or "").startswith("partial:"):
+        # Best-effort reader fallback for login-walled or thin pages
+        try:
+            r = http.get(f"https://r.jina.ai/{final_url}", timeout=25,
+                         headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and len(r.text or "") > 250 and "authwall" not in r.text.lower():
+                text = r.text[:6000]
+                note = f"{note}; reader fallback"
+        except Exception:  # noqa: BLE001
+            pass
+    return text, final_url, note, emails, comp
+
+
+def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: TelegramBot) -> str:
+    from .review import ensure_gmail_draft
+    row = db.get_lead(lead_id) if lead_id else None
+    if row is None and fallback_url:
+        row = db.find_by_source_url(fallback_url)
+    if row is not None and row["status"] in DRAFT_PENDING_STATUSES:
+        ensure_gmail_draft(row["id"], settings, db)
+        row = db.get_lead(row["id"])
+    if row is not None and row["status"] == "gmail_draft":
+        send_msg(bot, "✅ Draft saved in your Gmail Drafts (NOT sent) — matching resume PDF attached. Review & hit Send yourself.\n\n"
+                      + draft_notification_text(row, settings))
+        return "gmail_draft"
+    if status == "duplicate" or (row is not None and row["status"] == "duplicate"):
+        send_msg(bot, "ℹ️ Looks like we already contacted or drafted this company recently (company cooldown). Not creating a duplicate.")
+        return "duplicate"
+    if status == "daily_cap":
+        send_msg(bot, "ℹ️ Daily draft cap reached — try again tomorrow, or run with --force locally.")
+        return status
+    reason = (row["last_error"] if row else "") or status
+    send_msg(bot, f"⚠️ Skipped drafting this one.\nReason: {reason}\nLink: {fallback_url}\n\n"
+                  f"(Rules enforced: remote-only, no unpaid/equity-only, no scams/paid programs, non-senior fit.)")
+    return status or "skipped"
+
+
+def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: TelegramBot, *,
+                            gemini=None, enricher=None, profile=None,
+                            fetch_details_fn=None, process_lead_fn=None) -> str:
+    send_msg(bot, f"🔗 Reading your LinkedIn link and writing a custom email…\n{url}")
+    text, final_url, note, emails, comp = _fetch_linkedin_text(url, fetch_details_fn)
+    if len(text) < 120:
+        send_msg(bot, "⚠️ Couldn't read the post text publicly (LinkedIn blocked anonymous fetch).\n"
+                      "Just paste the full post text here in Telegram and I'll draft it right away.")
+        return "fetch_failed"
+
+    if extra_note.strip():
+        text = f"{text}\n\n[Instructions from Bhavesh for this email]: {extra_note.strip()}"
+
+    lead = paste_mod.build_lead_from_payload(
+        url=final_url, text=text, company=comp, candidate_emails=emails, remote_hint=False)
+    lead.source = "linkedin"
+    lead.sources = "linkedin"
+    lead.lane = "paste"
+
+    # Explicit user-requested link: allow drafts without an inline email (Gmail draft gets blank To: if none found)
+    st = copy.copy(settings)
+    st.paste_require_email = False
+    st.auto_gmail_drafts = True
+    st.send_mode = "draft"  # never auto-send from bot
+
+    if gemini is None or enricher is None or profile is None:
+        from .enrich import Enricher
+        from .gemini import GeminiClient
+        from .profile import load_profile
+        gemini = gemini or GeminiClient(st)
+        enricher = enricher or Enricher(st, db, gemini=gemini)
+        profile = profile or load_profile()
+
+    if process_lead_fn is None:
+        from .pipeline import process_lead as process_lead_fn
+    try:
+        status = process_lead_fn(lead, st, db, gemini, enricher, profile,
+                                 skip_cap=True, force=False, notify_fn=None)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Telegram link draft failed")
+        send_msg(bot, f"❌ Drafting failed with an internal error ({type(e).__name__}). Try again or paste the post text.")
+        return "error"
+    return _report_draft_result(getattr(lead, "id", None), status, lead.source_url or final_url, settings, db, bot)
+
+
+def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> str:
+    t = (text or "").strip()
+    if not t:
+        return "empty"
+    low = t.lower().split()[0].split("@")[0]
+    if low in ("/start", "/help"):
+        send_msg(bot, HELP_TEXT)
+        return "help"
+    if low == "/list":
+        rows = db.list_leads(status="gmail_draft", limit=10)
+        lines = ["Recent Gmail drafts (NOT sent — open Gmail → Drafts):"] + (
+            [f"#{r['id']} {r['company']} — {r['subject']} (track={r['resume_track']})" for r in rows] if rows else ["none yet"])
+        send_msg(bot, "\n".join(lines))
+        return "list"
+    if low == "/run":
+        send_msg(bot, "⏳ Starting your daily draft batch now (cold startups + Gmail job-alert remote internships). "
+                      "I'll message you here with each draft as soon as it's saved in Gmail Drafts…")
+        res = run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
+        send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")
+        return "run"
+
+    url = extract_linkedin_url(t)
+    if url:
+        extra = (t[:t.find(url)] + " " + t[t.find(url) + len(url):]).strip()
+        return draft_from_linkedin_url(url, extra, settings, db, bot, **deps)
+
+    if len(t) >= 40:
+        from .enrich import Enricher
+        from .gemini import GeminiClient
+        from .profile import load_profile
+        st = copy.copy(settings)
+        st.paste_require_email = False
+        st.auto_gmail_drafts = True
+        st.send_mode = "draft"
+        lead, note = collect_paste_text(t)
+        send_msg(bot, "📝 Got your pasted post — drafting an email and saving to Gmail Drafts…")
+        gemini = deps.get("gemini") or GeminiClient(st)
+        enricher = deps.get("enricher") or Enricher(st, db, gemini=gemini)
+        profile = deps.get("profile") or load_profile()
+        from .pipeline import process_lead
+        pfn = deps.get("process_lead_fn") or process_lead
+        try:
+            status = pfn(lead, st, db, gemini, enricher, profile, skip_cap=True, force=False, notify_fn=None)
+        except Exception as e:  # noqa: BLE001
+            log.exception("paste text draft failed")
+            send_msg(bot, f"❌ Drafting failed ({type(e).__name__}).")
+            return "error"
+        return _report_draft_result(getattr(lead, "id", None), status, "", settings, db, bot)
+
+    send_msg(bot, "Send a LinkedIn link (linkedin.com or lnkd.in) or paste the full post text (40+ characters).\nType /help for options.")
+    return "ignored"
+
+
+def maybe_run_scheduled_daily(settings, db, now: datetime | None = None) -> bool:
+    target = (getattr(settings, "auto_draft_time", "20:30") or "20:30").strip()
+    if not _TIME_RE.match(target):
+        return False
+    hh, mm = target.split(":")
+    target_norm = f"{int(hh):02d}:{int(mm):02d}"
+    now = now or datetime.now()
+    if now.strftime("%H:%M") < target_norm:
+        return False
+    today = now.strftime("%Y-%m-%d")
+    if db.kv_get("bot:last_daily_run", "") == today:
+        return False
+    db.kv_set("bot:last_daily_run", today)  # stamp first so restarts/crashes don't re-run same day
+    log.info("running scheduled daily auto-draft batch (trigger >= %s)", target_norm)
+    try:
+        run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
+    except Exception as e:  # noqa: BLE001
+        log.exception("scheduled daily batch failed")
+        if settings.telegram_bot_token and settings.telegram_chat_id:
+            TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id).send_text(
+                f"⚠️ Scheduled daily draft batch hit an error ({type(e).__name__}). Send /run on Telegram to retry.")
+    return True
+
+
+def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int = 25,
+            max_cycles: int | None = None) -> int:
+    bot = bot or TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id)
+    if not bot.available:
+        raise RuntimeError("Telegram bot token / chat_id missing — check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID")
+
+    saved_offset = db.kv_get("telegram_bot:offset", "")
+    offset: int | None = int(saved_offset) if saved_offset.isdigit() else None
+    if offset is None:
+        # Very first run: skip any pre-existing backlog so old messages never trigger drafts
+        try:
+            u0 = bot.get_updates(-1, timeout=0)
+            if u0:
+                offset = int(max(u["update_id"] for u in u0)) + 1
+                db.kv_set("telegram_bot:offset", str(offset))
+        except Exception:  # noqa: BLE001
+            pass
+
+    log.info("jobauto bot daemon started (offset=%s, daily batch time=%s, allowed chat=%s)",
+             offset, settings.auto_draft_time, settings.telegram_chat_id)
+    # One short startup confirmation per calendar day
+    from datetime import date
+    today_s = date.today().isoformat()
+    if db.kv_get("bot:last_start_ping", "") != today_s:
+        db.kv_set("bot:last_start_ping", today_s)
+        send_msg(bot, HELP_TEXT)
+
+    cycles = 0
+    while True:
+        if max_cycles is not None and cycles >= max_cycles:
+            return cycles
+        cycles += 1
+        try:
+            maybe_run_scheduled_daily(settings, db)
+        except Exception:  # noqa: BLE001
+            log.exception("schedule check failed")
+        try:
+            updates = bot.get_updates(offset, timeout=poll_timeout)
+        except Exception as e:  # noqa: BLE001
+            log.warning("getUpdates failed (%s) — retrying in 5s", type(e).__name__)
+            time.sleep(5)
+            continue
+        for upd in updates or []:
+            try:
+                offset = int(upd["update_id"]) + 1
+                db.kv_set("telegram_bot:offset", str(offset))
+                msg = upd.get("message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id") or "")
+                if not chat_id or chat_id != str(settings.telegram_chat_id):
+                    log.info("ignoring message from non-owner chat_id=%s", chat_id)
+                    continue
+                text = msg.get("text") or ""
+                if text:
+                    handle_text_message(text, settings, db, bot)
+            except Exception as e:  # noqa: BLE001
+                log.exception("update handling failed")
+                try:
+                    send_msg(bot, f"⚠️ Could not process that message ({type(e).__name__}). Please try again.")
+                except Exception:  # noqa: BLE001
+                    pass

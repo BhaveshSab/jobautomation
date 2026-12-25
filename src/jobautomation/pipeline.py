@@ -43,7 +43,7 @@ from .textutil import (
 log = logging.getLogger("jobauto.pipeline")
 
 JOB_LIKE = {"remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "hn-whohiring",
-            "weworkremotely", "hiredoor", "bluesky"}
+            "weworkremotely", "hiredoor", "bluesky", "gmail-alert"}
 PASTE_LIKE = {"linkedin", "wellfound", "paste"}
 
 
@@ -254,6 +254,9 @@ def validate_draft(parsed: dict) -> dict:
         raise DraftValidationError(f"subject length {len(subject)} outside 8–60")
     if re_match_re(subject):
         raise DraftValidationError("subject has Re:/Fwd:/!")
+    if subject.islower():
+        raise DraftValidationError("subject is all lowercase — use proper Title Case (capitalize first word, company, role keywords like Backend Engineering Intern)")
+    parsed["subject"] = subject
     body = parsed.get("body", "").strip()
     words = len(body.split())
     if words < 40:
@@ -541,7 +544,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         db.insert_lead(lead)
         return lead.status
 
-    target = lead.domain or lead.source_url
+    target = lead.domain or ("" if "linkedin.com" in (lead.source_url or "").lower() else lead.source_url)
     if target:
         site_text, meta = fetch_site_text_detailed(target, settings)
         lead.site_text = site_text
@@ -586,11 +589,30 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         lead.status = STATUS_ENRICHED  # nothing persisted yet for unpaid? Don't insert; caller checks return
         return "daily_cap"
 
+    draft_auto = (settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True))
+    paste_draft_relaxed = draft_auto and is_paste_like(lead.source)
     enricher.enrich(lead)
+    if paste_draft_relaxed:
+        # Explicit user-supplied post link: human reviews every draft in Gmail before hitting Send.
+        # Allow inline emails even if catch-all held or verifier credits capped — never 'invalid' ones.
+        if lead.status == STATUS_HELD_ACCEPT_ALL and lead.contact_email:
+            lead.status = STATUS_ENRICHED
+            lead.last_error = ""
+        if lead.contact_email and lead.verify_status in ("invalid", "bounced"):
+            lead.contact_email = ""
+        if not lead.contact_email:
+            from .textutil import clean_email_address
+            for cand in (lead.candidate_emails or []):
+                ce = clean_email_address(cand or "")
+                if ce and not db.email_bounced(ce):
+                    lead.contact_email = ce
+                    lead.verify_status = lead.verify_status or "unknown"
+                    lead.email_verification_status = lead.verify_status
+                    break
     if lead.status == STATUS_HELD_ACCEPT_ALL:
         _persist(db, lead)
         return lead.status
-    if not lead.contact_email or lead.verify_status not in settings.sendable_verify_statuses:
+    if not paste_draft_relaxed and (not lead.contact_email or lead.verify_status not in settings.sendable_verify_statuses):
         lead.status = STATUS_REJECTED_HARD
         lead.last_error = lead.last_error or f"email verification failed/unusable ({lead.verify_status})"
         _persist(db, lead)
@@ -617,9 +639,16 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         lead.last_error = "no GEMINI_API_KEY — enriched & parked for `jobauto draft-pending`"
 
     lid = _persist(db, lead)
-    if notify_fn and lid and lead.status in DRAFT_PENDING_STATUSES:
+    if lid and draft_auto and lead.status == STATUS_DRAFTED:
+        from .review import ensure_gmail_draft
+        ensure_gmail_draft(lid, settings, db)
+        row = db.get_lead(lid)
+        if row is not None:
+            lead.status = row["status"]
+    if notify_fn and lid and lead.status in DRAFT_PENDING_STATUSES + ("gmail_draft",):
         try:
-            notify_fn(f"📬 Draft queued: {lead.company} — {lead.subject}")
+            where = "Gmail Drafts" if lead.status == "gmail_draft" else "approval queue"
+            notify_fn(f"📬 Draft in {where}: {lead.company} — {lead.subject}")
         except Exception:  # noqa: BLE001
             pass
     return lead.status
@@ -840,6 +869,15 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             summary[STATUS_DRAFTED] += int(bp.get("drafted") or 0)
         except Exception as e:  # noqa: BLE001
             log.info("backlog drafting skipped: %s", type(e).__name__)
+
+    # Auto-save ready drafts into Gmail Drafts (with role-matched PDF attached, NEVER sent) for night review
+    summary["gmail_drafts_created"] = 0
+    if settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True):
+        from .review import ensure_gmail_draft
+        for row in db.list_leads(status=STATUS_DRAFTED, limit=max(20, settings.daily_draft_cap * 3)):
+            ok, _msg = ensure_gmail_draft(row["id"], settings, db)
+            if ok:
+                summary["gmail_drafts_created"] += 1
 
     # Persist source watermarks ONLY on non-dry-run completion and ONLY for sources that succeeded
     try:

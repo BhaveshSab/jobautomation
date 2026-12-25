@@ -120,6 +120,12 @@ class Settings:
 
     score_threshold: int = field(default_factory=lambda: _int("SCORE_THRESHOLD", 50))
     daily_draft_cap: int = field(default_factory=lambda: _int("DAILY_DRAFT_CAP", 10))
+    # When SEND_MODE=draft and AUTO_GMAIL_DRAFTS=1, finished drafts are saved straight into Gmail Drafts
+    # (with the role-matched PDF attached; To: left blank if no public email) for night review — NEVER auto-sent.
+    auto_gmail_drafts: bool = field(default_factory=lambda: _bool("AUTO_GMAIL_DRAFTS", True))
+    gmail_alert_auto_draft: bool = field(default_factory=lambda: _bool("GMAIL_ALERT_AUTO_DRAFT", True))
+    gmail_alert_max_candidates: int = field(default_factory=lambda: _int("GMAIL_ALERT_MAX_CANDIDATES", 12))
+    auto_draft_time: str = field(default_factory=lambda: os.environ.get("AUTO_DRAFT_TIME", "20:30").strip() or "20:30")
     daily_send_cap: int = field(default_factory=lambda: _int("DAILY_SEND_CAP", 10))
     funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
