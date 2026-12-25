@@ -26,6 +26,8 @@ BANNED_PHRASES = [
     "hope this email finds", "hope you're doing well", "i'm passionate", "passionate about",
     "dynamic team", "fast-paced environment", "hit the ground running", "synergy",
     "congrats on the funding", "congrats on your funding", "i was amazed", "leverage my",
+    "10-minute chat", "10-minute call", "10 minute chat", "10 minute call",
+    "utc+05:30", "utc + 5:30", "utc+5:30",
 ]
 
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I | re.M)

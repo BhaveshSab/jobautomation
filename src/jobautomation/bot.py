@@ -47,14 +47,15 @@ def extract_linkedin_url(text: str) -> str:
     return m.group(0).rstrip(".,;:!?)]}>")
 
 
-def _fetch_linkedin_text(url: str, fetch_details_fn=None) -> tuple[str, str, str, list[str], str]:
-    """Returns (clean_text, final_url, note, emails, company_hint)."""
+def _fetch_linkedin_text(url: str, fetch_details_fn=None) -> tuple[str, str, str, list[str], str, str]:
+    """Returns (clean_text, final_url, note, emails, company_hint, author_name)."""
     fn = fetch_details_fn or paste_mod.fetch_post_details
     details, note = fn(url)
     text = (details or {}).get("text") or ""
     final_url = (details or {}).get("url") or url
     emails = list((details or {}).get("emails") or [])
     comp = (details or {}).get("company") or ""
+    author_name = (details or {}).get("author_name") or ""
     if len(text) < 250 or (note or "").startswith("partial:"):
         # Best-effort reader fallback for login-walled or thin pages
         try:
@@ -65,7 +66,7 @@ def _fetch_linkedin_text(url: str, fetch_details_fn=None) -> tuple[str, str, str
                 note = f"{note}; reader fallback"
         except Exception:  # noqa: BLE001
             pass
-    return text, final_url, note, emails, comp
+    return text, final_url, note, emails, comp, author_name
 
 
 def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: TelegramBot) -> str:
@@ -96,7 +97,7 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
                             gemini=None, enricher=None, profile=None,
                             fetch_details_fn=None, process_lead_fn=None) -> str:
     send_msg(bot, f"🔗 Reading your LinkedIn link and writing a custom email…\n{url}")
-    text, final_url, note, emails, comp = _fetch_linkedin_text(url, fetch_details_fn)
+    text, final_url, note, emails, comp, author_name = _fetch_linkedin_text(url, fetch_details_fn)
     if len(text) < 120:
         send_msg(bot, "⚠️ Couldn't read the post text publicly (LinkedIn blocked anonymous fetch).\n"
                       "Just paste the full post text here in Telegram and I'll draft it right away.")
@@ -110,6 +111,13 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
     lead.source = "linkedin"
     lead.sources = "linkedin"
     lead.lane = "paste"
+    if author_name:
+        parts = author_name.split()
+        lead.contact_name = author_name
+        lead.contact_first = parts[0]
+        lead.contact_last = parts[-1] if len(parts) > 1 else ""
+    if comp.startswith("Emails:"):
+        lead.company = "Unknown company"
 
     # Explicit user-requested link: allow drafts without an inline email (Gmail draft gets blank To: if none found)
     st = copy.copy(settings)

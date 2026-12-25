@@ -289,6 +289,16 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     parsed = gemini.draft_email(prompt)
     if parsed is None:
         raise DraftValidationError("gemini returned unparseable JSON")
+    # Deterministic tidy-ups before validation: no (UTC+05:30) offsets, greeting uses poster/contact first name
+    import re as _re
+    body_clean = str(parsed.get("body") or "").strip()
+    body_clean = _re.sub(r"\s*\(\s*UTC\s*\+\s*0?5[:.]30\s*\)", "", body_clean, flags=_re.I)
+    first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
+    lines_b = body_clean.splitlines()
+    if lines_b and first_name and lines_b[0].strip().lower().startswith("hi "):
+        lines_b[0] = f"Hi {first_name},"
+        body_clean = "\n".join(lines_b)
+    parsed["body"] = body_clean
     parsed = validate_draft(parsed)
     lead.fit = parsed["fit"]
     lead.subject = parsed["subject"]

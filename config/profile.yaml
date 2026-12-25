@@ -83,8 +83,8 @@ templates: |
   Two things directly relevant:
   {{matched_project_name}}: {{matched_project_one_liner}}
   Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks.
-  Comfortable working remotely from India (UTC+05:30) alongside college. Here's my work: {{single_link}}.
-  Open to a quick 10-minute chat—or want me to send my resume PDF over?
+  Comfortable working remotely from India alongside college. You can see my code and demos at {{single_link}}.
+  My resume PDF is attached—happy to walk through any of these projects if that helps.
   Bhavesh Sabnani
 
 followup_templates: |

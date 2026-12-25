@@ -35,6 +35,25 @@ def test_validate_draft_accepts_title_case_subject():
     assert out["subject"] == GOOD["subject"] and out["resume_track"] == "backend"
 
 
+def test_draft_for_lead_normalizes_greeting_and_strips_utc(settings, db):
+    import jobautomation.pipeline as pl
+    class FakeG:
+        def draft_email(self, prompt):
+            return dict(GOOD, body="Hi there,\n\nSaw your remote role at Byte Byte Workshop (UTC+05:30) and liked the stack. "
+                                  "I built VendorBridge with row-locked ledgers and 692 checks for reliable money movement. "
+                                  "Resume PDF attached with link at https://vendor-bridge-kagnus.vercel.app.\n"
+                                  "Happy to share a walkthrough if useful.\nBhavesh Sabnani")
+    lead = Lead(company="Byte Byte Workshop", source="linkedin", contact_name="Krish Mathur", contact_first="Krish")
+    out = pl._draft_for_lead(lead, settings, db, FakeG(), {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert out.body.startswith("Hi Krish,\n")
+    assert "UTC+05:30" not in out.body and "UTC" not in out.body
+
+
+def test_validate_draft_bans_10_minute_chat():
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"] + "\n\nOpen to a quick 10-minute chat?"))
+
+
 def test_funding_prompt_uses_new_compact_template_one():
     from jobautomation.prompts import build_draft_prompt
     import yaml

@@ -171,11 +171,21 @@ def fetch_post_details(url: str) -> tuple[dict | None, str]:
             log.info("linkedin direct fetch failed: %s", type(e).__name__)
         if html and len(html) > 800 and "authwall" not in html.lower():
             emails = extract_emails(html)
+            # Poster name & company from og:title like "Full Stack Intern at Byte Byte Workshop | Krish Mathur posted on the topic | LinkedIn"
+            tm = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, re.I) or re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+            og_title = htmlmod.unescape(tm.group(1).strip()) if tm else ""
+            author_name, comp_name = "", ""
+            am = re.search(r"\|\s*([^|]+?)\s+posted on\b", og_title, re.I)
+            if am:
+                author_name = am.group(1).strip()
+            if "|" in og_title:
+                head = og_title.split("|", 1)[0].strip()
+                cm = re.search(r"\bat\s+(.+)$", head)
+                comp_name = (cm.group(1).strip() if cm else head)[:80]
             text = clean_linkedin_post_text(strip_html(html))[:5000]
-            if emails and not text.lower().startswith("emails:"):
-                text = f"Emails: {', '.join(emails)}\n{text}"
             if len(text) >= 200:
-                return {"text": text, "emails": emails, "url": resolved_url, "company": ""}, "fetched public post HTML"
+                return {"text": text, "emails": emails, "url": resolved_url,
+                        "company": comp_name, "author_name": author_name}, "fetched public post HTML"
         try:
             r = http.session().get(f"https://www.linkedin.com/oembed?url={quote(resolved_url, safe='')}",
                                    timeout=15, headers={"User-Agent": UA_BROWSER, "Accept": "application/json"})
@@ -242,7 +252,8 @@ def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str =
         ed = emails[0].split("@")[-1].lower()
         dom = ("" if is_freemail(ed) else canonical_company_domain(ed))  # freemail != company domain
 
-    first_line = text.split("\n", 1)[0][:140]
+    text_lines = [ln for ln in text.split("\n") if ln.strip() and not ln.lower().startswith("emails:")]
+    first_line = (text_lines[0] if text_lines else text.split("\n", 1)[0])[:140]
     comp_name = (company or first_line.split("|")[0].split(" - ")[0].strip()[:80] or dom or "Unknown company")
     role_title = role or "Remote internship (post)"
     lead = fresh_lead(
