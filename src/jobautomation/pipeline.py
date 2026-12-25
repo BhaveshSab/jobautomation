@@ -258,7 +258,7 @@ def validate_draft(parsed: dict) -> dict:
     words = len(body.split())
     if words < 40:
         raise DraftValidationError(f"body only {words} words")
-    if words > 220:
+    if words > 250:
         raise DraftValidationError(f"body {words} words — too long for cold mail")
     banned = contains_banned_phrase(body)
     if banned:
