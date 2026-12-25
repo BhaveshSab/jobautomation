@@ -83,8 +83,19 @@ def fetch_linkedin_jd(url: str, timeout: int = 15) -> tuple[str, bool]:
 
 
 def _title_is_intern_candidate(title: str) -> bool:
-    t = title or ""
+    t = (title or "").strip()
+    low = t.lower()
+    if low.startswith("hi bhavesh") or " is hiring for " in low or low in ("wfh internship alert!", "wfh internship alert"):
+        return False
     return bool(_INTERN_TITLE_RE.search(t)) and not bool(_SENIOR_TITLE_RE.search(t))
+
+
+def _is_specific_job_link(url: str) -> bool:
+    low = (url or "").lower()
+    if not low.startswith("http"):
+        return False
+    bad_patterns = ("/comm/jobs/search-results", "linkedin.com/jobs/search", "/jobs?q=", "delivery.unstop.buzz")
+    return not any(p in low for p in bad_patterns)
 
 
 def _kv_seen_key(dedupe_key: str) -> str:
@@ -124,6 +135,9 @@ def collect_gmail_alert_roles(settings, db: Database, max_candidates: int | None
                 stats["skipped_title"] += 1
                 continue
             app_link = row.get("application_link") or ""
+            if not _is_specific_job_link(app_link):
+                stats["skipped_title"] += 1
+                continue
             db.insert_manual_job(**row)  # keep manual-apply board informed (INSERT OR IGNORE)
             if db.kv_get(_kv_seen_key(row.get("dedupe_key", "")), "") == "1":
                 stats["skipped_seen"] += 1

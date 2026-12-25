@@ -116,6 +116,8 @@ def test_collect_gmail_alert_roles_filters_senior_closed_and_seen(settings, db, 
         _manual_row("k2", "Senior Software Engineer Intern", "SrCo", "https://in.indeed.com/viewjob?jk=abc"),
         _manual_row("k3", "Closed Intern", "ClosedCo", "https://www.linkedin.com/comm/jobs/view/333"),
         _manual_row("k4", "Already Seen Intern", "SeenCo", "https://in.indeed.com/viewjob?jk=zzz"),
+        _manual_row("k5", "Hi Bhavesh, Yournextedit is hiring for a AI Intern role.", "Yournextedit",
+                    "https://www.linkedin.com/comm/jobs/search-results/?keywords=intern"),
     ]
     monkeypatch.setattr(autodraft, "_gmail_list_ids", lambda s: ["m1"])
     monkeypatch.setattr(autodraft, "_gmail_get_full", lambda s, mid: {"id": mid})
