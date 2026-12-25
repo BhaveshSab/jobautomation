@@ -21,7 +21,10 @@ log = logging.getLogger("jobauto.sources.bluesky")
 
 UNAUTH_HOST = "https://api.bsky.app"
 AUTH_HOST = "https://bsky.social"
-DEFAULT_QUERIES = ["hiring intern remote", "remote internship software", "hiring backend python remote"]
+DEFAULT_QUERIES = [
+    "hiring intern remote", "remote internship software", "hiring backend python remote",
+    "summer internship software remote", "summer 2027 intern",
+]
 _HIRING_RE = re.compile(r"\b(hiring|intern(?:ship)?s?|we['’]re\s+hiring|open\s+role|looking\s+for)\b", re.I)
 _REMOTE_RE = re.compile(r"\b(remote|wfh|work\s+from\s+home)\b", re.I)
 _URL_RE = re.compile(r"https?://[^\s)\]<>\"']+")

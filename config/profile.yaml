@@ -144,7 +144,7 @@ routing_rules: |
      - "skip": non-software roles (pure hardware mechanical/actuator with zero software, non-software finance/ops/marketing/design-only), biotech/wet-lab, pure consumer fashion/food/D2C with no software/AI angle, real estate brokerage, non-tech agency, unclear website, OR scam/paid-program red flags.
   2. Strictly follow Bhavesh's "Skipping the fake compliment" tone: NO flattery ("Congrats on the funding!", "I was amazed by…", "I'm passionate about…"). At most, tie 1 crisp concrete product detail into {product_specific_bug_type} (and optionally 1 tight phrase inside the opening sentence).
   3. HARD RULES:
-     - Ask for a REMOTE Summer 2027 internship matching the chosen track: AI Engineering / Backend / SWE / DevOps-Cloud / Frontend Engineering (B.Tech at PEC Chandigarh).
+     - Ask for a REMOTE Summer internship matching the chosen track: AI Engineering / Backend / SWE / DevOps-Cloud / Frontend Engineering (B.Tech at PEC Chandigarh). If the post is an explicit Summer internship, name its exact stated term/year (e.g. Summer 2027); otherwise ask for a REMOTE Summer 2027 internship (or part-time remote internship alongside college).
      - Mention the remote Kagnus internship briefly (Full Stack Developer Intern, Oct–Nov 2026).
      - NEVER claim traditional ML/model training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation — not training models).
      - 80–120 words, plain text, NO markdown, NO bullet-point menus of everything — pick EXACTLY ONE primary project to lead with and at most two supporting bullets.

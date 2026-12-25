@@ -36,6 +36,15 @@ REMOTE_RE = re.compile(
     r"\b(remote|remote[- ]first|remote[- ]friendly|worldwide|work\s*[- ]\s*from\s*[- ]\s*home|wfh|"
     r"anywhere|distributed|async(?:[- ]first|chronous)?|utc\s*\+?\s*0?5:?30|gmt\s*\+?\s*0?5:?30)\b", re.I)
 INTERN_RE = re.compile(r"\b(intern(ship)?s?|summer\s+intern)\b", re.I)
+SUMMER_INTERN_RE = re.compile(
+    r"\bsummer\b[^.\n;|]{0,60}?\bintern(?:ship)?s?\b|\bintern(?:ship)?s?\b[^.\n;|]{0,40}?\bfor\s+summer\b",
+    re.I,
+)
+
+
+def is_summer_intern_text(text: str) -> bool:
+    """True when a role/post explicitly targets a Summer internship (e.g. 'Summer 2027 Intern', 'Summer Internship')."""
+    return bool(SUMMER_INTERN_RE.search(str(text or "")))
 
 STACK_KEYWORDS = [
     "nestjs", "node.js", "nodejs", "node js", "typescript", "javascript", "react", "next.js",
@@ -344,10 +353,10 @@ def looks_hybrid(text: str) -> bool:
 
 
 def india_geo_local(text: str) -> bool | None:
-    """Deterministic local check of explicit geo restrictions: False = India excluded, True = India/worldwide allowed, None = unclear.
+    """Deterministic local fallback check of explicit geo restrictions: False = India excluded, True = allowed, None = unclear.
 
-    Handles negations ("not US-only", "we don't limit to US only") conservatively and catches
-    Remote (US only), US work authorization required, timezone overlap windows that exclude UTC+05:30.
+    Timezone overlap windows (e.g. "EST ± 2 hrs", "PST overlap required") are NEVER treated as exclusions.
+    Used only as a heuristic fallback when Gemini classification has not already supplied remote_india_eligible.
     """
     s = str(text or "")
     s_clean = re.sub(r"\b(?:not|never|no)\s+(?:restricted\s+to\s+)?(?:us[- ]only|usa[- ]only)\b", "", s, flags=re.I)
@@ -364,13 +373,7 @@ def india_geo_local(text: str) -> bool | None:
         s_clean, re.I)
     eu_only = re.search(
         r"\bremote\s*\(\s*(?:eu|europe|emea|uk)\s+only\s*\)|\b(?:eu|emea|uk)\s+only\b|\beurope\s+only\b", s_clean, re.I)
-    # Timezone-window exclusions: e.g. "EST ± 2 hrs", "ET +/- 2", "PST overlap required", "CET +/- 2" (excludes UTC+5:30)
-    tz_window = re.search(
-        r"\b(?:est|et|edt|pst|pt|pdt|cst|gmt\s*-\s*[45])\s*(?:±|\+/-|\+\s*/\s*-)\s*[1-4]\s*(?:hrs?|hours?)?\b"
-        r"|\b(?:pst|est|et|pacific|eastern)\s+(?:timezone\s+)?overlap\s+(?:required|only|is\s+required)\b"
-        r"|\bcet\s*(?:±|\+/-)\s*[1-2]\s*(?:hrs?|hours?)?\b",
-        s_clean, re.I)
-    if us_only or eu_only or tz_window:
+    if us_only or eu_only:
         return False
     if india_friendly:
         return True

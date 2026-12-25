@@ -133,6 +133,8 @@ bluesky:
     - "hiring intern remote"
     - "remote internship software"
     - "hiring backend python remote"
+    - "summer internship software remote"
+    - "summer 2027 intern"
   limit: 25
   max_age_days: 45
 

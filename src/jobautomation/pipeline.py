@@ -35,7 +35,7 @@ from .sources import collect_all
 from .sources.manual_track import run_manual_track
 from .textutil import (
     canonical_company_domain, extract_emails, find_paid_evidence, hard_reject_reason,
-    india_geo_local, is_blocked_domain, looks_hybrid, looks_onsite, looks_paid,
+    india_geo_local, is_blocked_domain, is_summer_intern_text, looks_hybrid, looks_onsite, looks_paid,
     looks_remote, parse_funding_stage_local, normalize_domain, scam_or_paid_program_reason,
     stack_hits,
 )
@@ -82,6 +82,22 @@ def _parse_dt(s: str) -> datetime | None:
 
 
 # ----------------------- hard & hybrid policy gates -----------------------
+def pre_ai_violations(lead: Lead, settings) -> list[str]:
+    """Minimal PRE-AI filter (Stage 3): only unambiguous local facts that never need context to judge.
+
+    Work mode / WFH / hybrid / remote_india_eligible / pay-strength are deliberately NOT decided here —
+    Gemini classifies them on post + site text FIRST (Stage 5), and policy_violations runs on AI fields after.
+    """
+    reasons: list[str] = []
+    snippet = lead.raw_text or ""
+    if getattr(settings, "reject_unpaid", True) and hard_reject_reason(snippet):
+        reasons.append(f"explicitly unpaid / equity-only / certificate-only ({hard_reject_reason(snippet)})")
+    local_scam = scam_or_paid_program_reason(f"{snippet} {lead.funding_summary or ''} {lead.role or ''}")
+    if local_scam:
+        reasons.append(f"scam / paid-program / gig-bait red flag ({local_scam}) — never email")
+    return reasons
+
+
 def policy_violations(lead: Lead, settings, classification: dict | None = None) -> list[str]:
     """Pure rule gate (no LLM call inside) — works on local signals before site fetch OR enriched Gemini fields after."""
     reasons: list[str] = []
@@ -131,18 +147,24 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
         if getattr(settings, "require_explicit_paid_on_jobs", False) and pay != "paid" and not looks_paid(text):
             reasons.append("job pay_status not explicitly paid (REQUIRE_EXPLICIT_PAID_ON_JOBS=1)")
 
-    # 4) Remote & India geo gate (REQUIRE_REMOTE)
+    # 4) Remote & India geo gate (REQUIRE_REMOTE) — AI's work_mode / remote_india_eligible verdict is authoritative
     if getattr(settings, "require_remote", True):
+        ai_classified = bool(lead.classification_json)
         wm = (lead.work_mode or "unclear").lower()
-        if wm == "unclear":
-            if looks_onsite(text):
+        full_remote_text = f"{text} {(lead.site_text or '')[:3000]}"
+        if wm == "unclear" and not ai_classified:
+            # Local heuristic only when Gemini did NOT classify
+            if looks_onsite(text) and not looks_remote(full_remote_text):
                 wm = "onsite"
-            elif looks_hybrid(text) and not looks_remote(text):
+            elif looks_hybrid(text) and not looks_remote(full_remote_text):
                 wm = "hybrid"
-            elif lead.remote or looks_remote(text):
+            elif lead.remote or looks_remote(full_remote_text):
                 wm = "remote"
+        elif wm == "unclear" and looks_remote(full_remote_text):
+            # AI left unclear but explicit remote / WFH phrase exists in post or company site -> treat as remote
+            wm = "remote"
         rie = lead.remote_india_eligible
-        if rie is None:
+        if rie is None and not ai_classified:
             geo_local = india_geo_local(text)
             if geo_local is False:
                 rie = False
@@ -150,11 +172,11 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
         if rie is False:
             reasons.append("remote/geo restrictions exclude India (remote_india_eligible=false)")
         elif wm in ("onsite", "hybrid"):
-            reasons.append(f"work_mode is {wm} (REQUIRE_REMOTE=1; funded exemption applies only to work_mode=unclear)")
+            reasons.append(f"work_mode is {wm} (REQUIRE_REMOTE=1; AI-classified or explicit onsite/hybrid)")
         elif wm == "unclear":
             # Funded-startup cold outreach (and Show HN / product-launch cold pitches) exempt ONLY on unclear work_mode
             if not is_startup_cold_pitch(lead):
-                if not lead.remote and not looks_remote(text):
+                if not lead.remote and not looks_remote(full_remote_text):
                     reasons.append("not marked remote (work_mode unclear on non-cold-pitch lane)")
     return reasons
 
@@ -170,8 +192,13 @@ def age_violation(lead: Lead, settings, db_first_seen: str = "", now: datetime |
         ref_iso = lead.funding_pub_date or lead.pub_date
         label = "MAX_FUNDING_AGE_DAYS"
     elif is_job_board_lane(lead.source):
-        limit = int(getattr(settings, "max_job_age_days", 30) or 30)
-        label = "MAX_JOB_AGE_DAYS"
+        if is_summer_intern_text(f"{lead.role or ''} {(lead.raw_text or '')[:400]}"):
+            # Summer internship recruiting opens months ahead -> allow longer window than generic jobs
+            limit = int(getattr(settings, "max_summer_intern_age_days", 120) or 120)
+            label = "MAX_SUMMER_INTERN_AGE_DAYS"
+        else:
+            limit = int(getattr(settings, "max_job_age_days", 30) or 30)
+            label = "MAX_JOB_AGE_DAYS"
         fs = db_first_seen or lead.first_seen_at
         if lead.pub_date_is_updated or db_first_seen:
             ref_iso = fs or ref_iso
@@ -642,10 +669,10 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
                 summary["duplicate"] += 1
                 cooldown_skips += 1
                 continue
-        # Stage 3: fast unambiguous pre-filters (age + local hard rules + paste email requirement)
+        # Stage 3: minimal pre-AI filters (age + explicit unpaid + deterministic scam). AI categorizes work_mode/geo/pay FIRST.
         db_fs = lead.first_seen_at
         av = age_violation(lead, settings, db_first_seen=db_fs)
-        local_reasons = policy_violations(lead, settings)
+        local_reasons = pre_ai_violations(lead, settings)
         reasons = ([av] if av else []) + local_reasons
         if reasons:
             lead.status = STATUS_REJECTED_HARD

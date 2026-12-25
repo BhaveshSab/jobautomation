@@ -246,8 +246,8 @@ Return STRICT JSON with EXACTLY these keys:
 }}
 
 RULES — read carefully:
-1. work_mode: "remote" includes "work from home", "WFH", "fully remote", "distributed", "async-first", "anywhere", "remote-friendly". Use "unclear" ONLY when the text says nothing either way (not for explicit "in-person only" or "onsite 5 days/week").
-2. remote_india_eligible: false for "Remote (US only)", "EU only", "EMEA only", "US work authorization required", "must reside in the US", or timezone windows like "EST +/- 2 hrs" / "PST overlap required" that exclude India (UTC+05:30). true for "Remote (Worldwide)", "anywhere", "India", "IST", "UTC+05:30". null when genuinely unstated.
+1. work_mode (AI decides FIRST from context — never guess onsite from a city/office name alone): "remote" includes "work from home", "work-from-home", "WFH", "fully remote", "distributed", "async-first", "anywhere", "remote-friendly" — if "work from home" or "WFH" is offered for this role (even if an office/city is also listed as optional or for team meetups), classify work_mode as "remote". Use "onsite" ONLY when the role explicitly requires working from the office in-person without remote/WFH, and "hybrid" ONLY for a fixed mandatory split (e.g. "3 days in office, 2 days WFH" with no full-remote option). Use "unclear" ONLY when nothing is stated.
+2. remote_india_eligible: NEVER mark false merely because of a timezone overlap window or working-hours preference (e.g. "EST ± 2 hrs", "PST overlap required", "CET ± 1", "4 hours overlap with US Eastern") — timezone overlap mandates alone MUST return true (or null if unstated). Set false ONLY for explicit geographic/citizenship/legal exclusions like "Remote (US only)", "EU only", "EMEA only", "US citizens only", "US work authorization required", "must reside in the US". Set true for "work from home" roles without explicit country exclusion, "Remote (Worldwide)", "anywhere", "India", "IST", "UTC+05:30".
 3. pay_status: "paid" for competitive stipend, market comp, paid role/internship, salary ranges, Rs/INR/₹ per month, $/mo amounts. "unpaid" or "equity_only" for unpaid, equity-only, commission-only, exposure-only, certificate-only, volunteer roles. "unknown" when pay is simply not mentioned (do NOT guess unpaid for funding news or product launches that don't mention pay!). "not unpaid" is NOT unpaid.
 4. pay_evidence MUST be copied word-for-word from the text (never invent a quote). Empty string when pay_status is "unknown".
 5. funding_days_ago: only when the text itself gives a funding date/recency (e.g. "raised $2M last week" -> 7, "announced yesterday" -> 1). NEVER infer funding recency from a YC batch label (like W22/S25) or a product launch date. If no dated funding event is stated, use null. Also recognize batch-like or relative phrasing only when explicit.
@@ -295,14 +295,12 @@ TEXT:
             if not ev or not _in_text(ev, text):
                 ev = ""
 
-        # Deterministic local overrides for explicit onsite / geo restrictions
-        if looks_onsite(text):
-            wm = "onsite"
-        geo_local = india_geo_local(text)
-        if geo_local is False:
-            rie = False
-        elif rie is None and geo_local is True:
-            rie = True
+        # AI verdict on work_mode and geo is authoritative; local regex only fills missing values (never overrides AI).
+        # Local regexes previously forced wm='onsite' or rie=False even after AI categorized the role as WFH/remote.
+        if rie is None:
+            geo_local = india_geo_local(text)
+            if geo_local is not None:
+                rie = geo_local
 
         fda = out.get("funding_days_ago")
         try:

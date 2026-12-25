@@ -112,6 +112,7 @@ class Settings:
     paste_require_email: bool = field(default_factory=lambda: _bool("PASTE_REQUIRE_EMAIL", True))
     max_post_age_days: int = field(default_factory=lambda: _int("MAX_POST_AGE_DAYS", 45))
     max_job_age_days: int = field(default_factory=lambda: _int("MAX_JOB_AGE_DAYS", 30))
+    max_summer_intern_age_days: int = field(default_factory=lambda: _int("MAX_SUMMER_INTERN_AGE_DAYS", 120))
     max_funding_age_days: int = field(default_factory=lambda: _int("MAX_FUNDING_AGE_DAYS", 90))
     company_cooldown_days: int = field(default_factory=lambda: _int("COMPANY_COOLDOWN_DAYS", 90))
     lookback_days: int = field(default_factory=lambda: _int("LOOKBACK_DAYS", 7))

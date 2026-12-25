@@ -142,8 +142,10 @@ def test_himalayas_cursor_geo_titles_and_verbatim_link(monkeypatch):
 
     monkeypatch.setattr(boards, "fetch_json", fake_fetch_json)
     leads = boards.fetch_himalayas({"limit": 50, "offset": 100}, max_age_days=30)
-    assert len(leads) == 1
+    # Timezone mandates (UTC+02:00) no longer filter out at collection — AI categorizes downstream.
+    assert len(leads) == 2
     assert leads[0].application_link == "https://goodco.com/apply?src=himalayas&utm=x"
+    assert any(l.company == "EurCo" for l in leads)
     assert leads[0].pub_date_is_updated is True
     cursor_calls = [p for u, p in calls if u.endswith("/jobs/api") and p.get("cursor") == "CURSOR_PAGE_2"]
     assert len(cursor_calls) == 1

@@ -13,8 +13,8 @@ from datetime import datetime, timezone
 
 from .base import fetch_json, fetch_text, fresh_lead, parse_iso_date, utc_now_iso, within_days
 from ..textutil import (
-    canonical_company_domain, extract_emails, extract_outbound_domain, india_geo_local,
-    is_blocked_domain, is_freemail, normalize_domain, strip_html,
+    canonical_company_domain, extract_emails, extract_outbound_domain,
+    is_blocked_domain, is_freemail, is_summer_intern_text, normalize_domain, strip_html,
 )
 
 log = logging.getLogger("jobauto.sources.boards")
@@ -63,7 +63,16 @@ def _is_board_or_ats(url: str) -> bool:
 
 
 def _geo_allowed(loc_text: str) -> bool:
-    return india_geo_local(loc_text or "") is not False
+    # Geo / timezone eligibility is categorized by Gemini downstream (AI first); never pre-drop by location label here.
+    return True
+
+
+def _age_ok(j, title_var, pub: str, max_age_days: int) -> bool:
+    """Keep within normal board age window OR wider 120-day window for explicit Summer internships."""
+    if within_days(pub, max_age_days):
+        return True
+    t = str(title_var or (j.get("title") if isinstance(j, dict) else "") or "")
+    return bool(is_summer_intern_text(t)) and within_days(pub, 120)
 
 
 def _positive_number(v) -> float:
@@ -124,7 +133,7 @@ def fetch_remotive(params: dict, max_age_days: int = 21, *, db=None, url: str = 
         if excluded_board_title(title):
             continue
         pub = parse_iso_date(j.get("publication_date"))
-        if not within_days(pub, max_age_days):
+        if not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
             continue
         html_desc = j.get("description") or ""
         desc = strip_html(html_desc)
@@ -179,7 +188,7 @@ def fetch_jobicy(params: dict, max_age_days: int = 14, *, db=None, url: str = "h
         if intern_only and not is_intern:
             continue
         pub = parse_iso_date(j.get("pubDate") or j.get("jobPubDate"))
-        if not within_days(pub, max_age_days):
+        if not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
             continue
         geo = str(j.get("jobGeo") or "")
         if not _geo_allowed(geo):
@@ -234,7 +243,7 @@ def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21, *, url: str = 
         if tags and not any(t in haystack.lower() for t in tags):
             continue
         pub = parse_iso_date(j.get("date") or j.get("epoch"))
-        if not within_days(pub, max_age_days):
+        if not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
             continue
         loc = str(j.get("location") or "")
         if not _geo_allowed(loc):
@@ -278,7 +287,7 @@ def fetch_arbeitnow(pages: int = 2, max_age_days: int = 21) -> list:
             if not any(k in hay for k in ("intern", "working student", "junior", "entry", "stipend")):
                 continue
             pub = parse_iso_date(j.get("created_at"))
-            if not within_days(pub, max_age_days):
+            if not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
                 continue
             loc = str(j.get("location") or "")
             if not _geo_allowed(loc):
@@ -424,15 +433,14 @@ def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
         title = str(j.get("title") or j.get("jobTitle") or "")
         if excluded_board_title(title):
             continue
-        # Location & timezone restrictions inspected on EVERY job (hard filter before any credits)
+        # Explicit country/location exclusion filtered; timezoneRestrictions NEVER hard-dropped (AI classifies context).
         if not himalayas_location_allows_india(j.get("locationRestrictions")):
             continue
-        if not himalayas_tz_allows_india(j.get("timezoneRestrictions")):
-            continue
+        tz_restrict = j.get("timezoneRestrictions") or []
 
         # pubDate is Unix epoch of last update -> flag as updated date, track first_seen_at
         pub = parse_iso_date(j.get("pubDate") or j.get("postedAt") or j.get("createdAt"))
-        if pub and not within_days(pub, max_age_days):
+        if pub and not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
             continue
 
         desc_html = str(j.get("description") or "")
@@ -465,7 +473,7 @@ def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
                     domain = canonical_company_domain(ed) or ed
                     break
 
-        text = f"{title}. {desc}"[:3500] + (f" | Salary: {salary}" if salary else "")
+        text = f"{title}. {desc}"[:3500] + (f" | Salary: {salary}" if salary else "") + (f" | Timezone overlap preference: {tz_restrict}" if tz_restrict else "")
         lead = fresh_lead(
             company=str(j.get("companyName") or j.get("company") or ""),
             domain=domain,
@@ -535,7 +543,7 @@ def fetch_weworkremotely(cfg: dict | list | None = None, max_age_days: int = 21)
             if entry_only and not _WWR_ENTRY_RE.search(role):
                 continue
             pub = it.get("date") or ""
-            if not within_days(pub, max_age_days):
+            if not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
                 continue
             html_desc = it.get("desc") or ""
             desc = strip_html(html_desc)
@@ -646,7 +654,7 @@ def fetch_hiredoor(cfg: dict | None = None, max_age_days: int = 30) -> list:
         if not _geo_allowed(loc):
             continue
         pub = parse_iso_date(j.get("postedAt") or j.get("createdAt"))
-        if pub and not within_days(pub, max_age_days):
+        if pub and not _age_ok(locals().get("j"), locals().get("title"), pub, max_age_days):
             continue
 
         app_link = str(j.get("applicationLink") or "").strip()  # VERBATIM

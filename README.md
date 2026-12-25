@@ -17,12 +17,12 @@ WeWorkRemotely RSS · HireDoor · Bluesky       ─┘
                      │
                      ▼
 1. Canonical domain merge (across sources) ───┐
-2. Fast unambiguous pre-filters:               │ apply_manual + shortlist track (SEPARATE):
-   90d company cooldown · age limits (jobs 30d │ JSearch · Gmail label Outreach/Alerts digests
-   posts 45d funding 90d, local first_seen_at   │ (YC, Wellfound, MyInternships.in, Instahyre,
-   vs updated_at) · negation-aware unpaid/      │  Indeed India Remote alerts, PrepNPlaced) ·
-   volunteer/certificate-only · PASTE_REQUIRE_  │ PrepNPlaced weekly reminder · GitHub/Algora
-   EMAIL                                        │ bounty shortlist → stored ONLY in manual_jobs
+2. Minimal pre-AI filters (AI classifies       │ apply_manual + shortlist track (SEPARATE):
+   work_mode/geo FIRST after site fetch):       │ JSearch · Gmail label Outreach/Alerts digests
+   90d cooldown · age (jobs 30d, Summer intern  │ (YC, Wellfound, MyInternships.in, Instahyre,
+   120d, posts 45d, funding 90d) · unpaid/       │  Indeed India Remote alerts, PrepNPlaced) ·
+   volunteer · deterministic scam guard.        │ PrepNPlaced weekly reminder · GitHub/Algora
+   Timezone mandates (EST±2h etc.) NOT rejected │ bounty shortlist → stored ONLY in manual_jobs
                                                 │ → `jobauto manual-apply [--refresh] [--source X]`
                                                 │ → 0 finder/verifier/Gemini credits, NEVER
                                                 │   cold-emailed, NEVER drafted; bounties NEVER

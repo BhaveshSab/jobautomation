@@ -43,7 +43,7 @@ PRE-DRAFT LEGITIMACY CHECK (MANDATORY — DO THIS BEFORE WRITING ANY EMAIL):
 
 EXTRA HARD RULES:
 - The recipient's first name is "{first}" — greet them by it if not "there", otherwise "Hey there,".
-- If this lead came from a job/internship posting, acknowledge that specific posted role. If it is a cold startup pitch (YC, Show HN, funding news), pitch a REMOTE software internship (Summer 2027) or part-time remote internship alongside college — NEVER pretend they posted a job when they didn't, and never invent a funding round.
+- If this lead came from a job/internship posting, acknowledge that specific posted role. If it is explicitly a SUMMER internship posting (e.g. "Summer 2027 Software Engineering Intern", "Summer Intern"), apply specifically for THAT Summer internship term using the exact year/term stated in the post (default to Summer 2027 only if no year is stated). For non-summer job postings or cold startup pitches (YC, Show HN, funding news), pitch a REMOTE Summer 2027 internship or part-time remote internship alongside college — NEVER pretend they posted a job when they didn't, and never invent a funding round.
 - Never say "Congrats on the funding" or use any fake praise. Reference one concrete, specific thing the startup actually builds (from the snippet/site excerpt above) and connect it to ONE matching Bhavesh project (AssetFlow, VendorBridge, AuditLens, or Cuebolt per routing rules).
 - Choose resume_track (must be one of the 4 tailored resumes — match it to the role's primary discipline):
   - "ai": AI / LLM / agent / RAG / evals / voice / ML application roles -> lead with AuditLens / Cuebolt (AI resume).

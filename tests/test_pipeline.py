@@ -180,3 +180,75 @@ def test_invalid_email_never_drafted(settings, db, monkeypatch):
     out = pl.run_daily(settings, db)
     assert out.get("drafted", 0) == 0
     assert out.get("rejected_hard", 0) == 1
+
+
+def test_work_from_home_and_timezone_let_ai_categorize_first(settings, db, monkeypatch):
+    """Posts mentioning WFH + EST/PST timezone windows must reach Gemini (never dropped by Stage 3 pre-filter)."""
+    _mock_all(monkeypatch)
+    seen_texts = []
+
+    # Source metadata misleadingly labels the lead onsite/work_mode unclear before AI runs
+    wfh_lead = _lead(
+        raw_text=("Software Summer 2027 Intern — work from home / WFH, flexible overlap EST ± 2 hrs. "
+                  "Paid stipend $2000/month. Build NestJS and PostgreSQL systems. Apply: hiring@acme.ai"),
+        role="Summer 2027 Software Engineer Intern",
+        work_mode="unclear", remote=False, remote_india_eligible=False,
+        pay_status="unknown", stipend_signal=False, stack_hits=["nestjs", "postgresql"],
+    )
+    monkeypatch.setattr(pl, "collect_all", lambda s, d=None: [wfh_lead])
+    monkeypatch.setattr(pl, "age_violation", lambda *a, **k: "")
+
+    from jobautomation import gemini as gmod
+
+    def fake_classify(self, text, **kw):
+        seen_texts.append(text)
+        return {
+            "is_genuine": True, "confidence": 90, "work_mode": "remote", "remote_india_eligible": True,
+            "pay_status": "paid", "pay_evidence": "Paid stipend $2000/month", "is_scam_or_paid_program": False,
+            "funding_stage": "none", "funding_days_ago": None, "decision_makers": [], "role": "Software Engineer Intern",
+            "company": "Acme", "reason": "work from home explicitly stated",
+        }
+
+    monkeypatch.setattr(gmod.GeminiClient, "classify_lead", fake_classify)
+    out = pl.run_daily(settings, db)
+    assert seen_texts, "Gemini classify_lead was never called — lead was dropped before AI categorization"
+    assert "work from home" in seen_texts[0]
+    assert out.get("rejected_hard", 0) == 0, f"unexpected hard rejections: {out}"
+
+
+def test_pre_ai_violations_ignores_remote_geo_and_unknown_pay(settings):
+    l = _lead(work_mode="onsite", remote=False, remote_india_eligible=False, pay_status="unknown",
+              raw_text="Work from home role, EST +/- 2 hrs overlap. Location: Austin TX")
+    assert pl.pre_ai_violations(l, settings) == []
+    # Explicit unpaid & scam still blocked pre-AI to save tokens and protect user
+    assert pl.pre_ai_violations(_lead(raw_text="Unpaid internship, work from home"), settings)
+    assert pl.pre_ai_violations(_lead(raw_text="Earn up to 10k per month from your phone"), settings)
+
+
+def test_timezone_never_sets_india_geo_false_and_gemini_not_overridden():
+    from jobautomation.textutil import india_geo_local, is_summer_intern_text
+    from jobautomation.gemini import GeminiClient
+
+    assert india_geo_local("Remote (Worldwide), work from home, EST ± 2 hrs overlap") is not False
+    assert india_geo_local("Work from home, PST overlap required, CET ± 1 hours") is not False
+    assert is_summer_intern_text("Summer 2027 Software Engineer Intern")
+    assert is_summer_intern_text("Summer Internship — Backend")
+    assert not is_summer_intern_text("Backend Engineer Intern")
+
+    gc = GeminiClient.__new__(GeminiClient)
+    out = gc._sanitize_classification({
+        "work_mode": "remote", "remote_india_eligible": True, "pay_status": "paid",
+        "pay_evidence": "$2000/month", "is_genuine": True, "confidence": 90,
+    }, "On-site only if you want office access; otherwise work from home, EST ± 2 hrs overlap. Paid $2000/month.")
+    assert out["work_mode"] == "remote", f"local regex overrode AI work_mode: {out['work_mode']}"
+    assert out["remote_india_eligible"] is True
+
+
+def test_summer_intern_age_window(settings):
+    from datetime import datetime, timedelta, timezone
+    pub = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+    summer = _lead(role="Summer 2027 Software Engineer Intern", pub_date=pub,
+                   raw_text="Summer 2027 Software Engineer Intern — remote")
+    regular = _lead(role="Backend Engineer Intern", pub_date=pub, raw_text="Backend Engineer Intern")
+    assert pl.age_violation(summer, settings) == ""
+    assert pl.age_violation(regular, settings) != ""
