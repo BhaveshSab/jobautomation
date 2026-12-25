@@ -48,109 +48,72 @@ resume_facts: |
   HARDWARE + TELEMETRY PROJECT (add as 3rd bullet ONLY for hardware-AI, robotics, EV, energy, or IoT startups):
   - Smart energy monitor (EE minor project): ESP32 + PZEM-004T 230V AC metering, live MQTT telemetry, relay overload protection
 
+
+  PROJECT ONE-LINER LIBRARY (use these exact, verified one-liners for {{matched_project_one_liner}} — never invent metrics):
+  - AuditLens: "an MCP policy-review server (6 read-only tools) with hybrid pgvector/FTS RAG, 88.2% accuracy over 558 live rows, and 0 wrong non-refusals across 153 prompt-injection rows" (link: bhaveshsabnani.tech/auditlens; resume_track=ai)
+  - Cuebolt: "a concurrent WebRTC computer-use agent (DeepSeek + Deepgram) with 929 ms p95 time-to-first-command and intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks" (link: github.com/BhaveshSab; resume_track=ai)
+  - VendorBridge (backend): "a Node.js/Express 5 + PostgreSQL/Prisma ERP with a row-locked append-only double-entry ledger, signed Stripe webhook settlement, and 692 automated checks, shipped during my remote Kagnus internship" (link: vendor-bridge-kagnus.vercel.app; resume_track=backend)
+  - AssetFlow (backend): "a NestJS + PostgreSQL/Redis/BullMQ platform with transactional outbox, row-locked booking rules, 451 Jest/Vitest checks, and 12-job GitHub Actions CI" (link: github.com/BhaveshSab/assetflow; resume_track=backend)
+  - AssetFlow infra (devops): "a 14-service Docker Compose stack on AWS EC2 provisioned with Terraform, monitored with Prometheus/Grafana across 18 alert rules, with 14 s row-verified S3 restores and 48 s automatic deploy rollbacks" (link: github.com/BhaveshSab/assetflow; resume_track=devops)
+  - VendorBridge UI (frontend): "a 23-route React 19 + TypeScript ERP SPA with code-split routes, role-gated guards, and 76/106-check Chromium test suites, shipped over 4 weeks at Kagnus" (link: vendor-bridge-kagnus.vercel.app; resume_track=frontend)
+  - AssetFlow UI (frontend): "a React 18 + strict TypeScript app with 17 lazy-loaded views on a 146 kB first load, WAI-ARIA components, and 128 Vitest + Testing Library tests" (link: github.com/BhaveshSab/assetflow; resume_track=frontend)
+
 templates: |
-  --- TEMPLATE A: AI / Agent Startup (voice, RAG, evals, security, computer-use, workflow agents) ---
-  Subject style (under 50 chars, pick/adapt one):
-  - "Give me 1 annoying bug before any call"
-  - "Remote AI Intern | 88% RAG eval, 929ms agent"
-  - "My agent blocked 3 stray clicks mid-stream"
-  - "AI Intern | 0 wrong non-refusals (153 tests)"
-  Body pattern:
-  Hey {first_name},
-  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building low-latency AI agents and backends specifically for cases where wrong actions aren't acceptable. Looking for a remote AI engineering internship alongside college.
-  Proof over buzzwords:
-  - AuditLens: MCP server + hybrid pgvector/FTS RAG over 65 policy clauses, 88.2% accuracy (558 live rows), $0.00169/finding, and 0 wrong non-refusals across 153 prompt-injection rows (bhaveshsabnani.tech/auditlens)
-  - Cuebolt: concurrent WebRTC agent (Deepgram + DeepSeek), 929 ms p95 TTFC, 19.0% faster across 30 paired trials, and 3 queued clicks fenced mid-stream (0 stray clicks)
-  - Data/audit depth: built VendorBridge, an append-only double-entry ledger on PostgreSQL/Prisma with row locks and 692 checks (vendor-bridge-kagnus.vercel.app)
-  Resume's attached. Have a small eval gap, policy-guardrail issue, or {product_specific_bug_type} in your backlog? Send it over, happy to PR a fix first instead of asking for a 30-min call.
-  Best,
-  Bhavesh
-  bhaveshsabnani.tech | github.com/BhaveshSab
+  --- TEMPLATE 1: Recently Funded Startup (Inc42 / YourStory / Funding RSS) ---
+  Subject: {{company}} {{round}} — {{short_relevant_hook}} (e.g., Kiteflow seed — audit automation intern)
+  Hi {{first_name}},
+  Saw {{company}} raised {{round_detail}} to tackle {{specific_problem_from_site}}.
+  I'm a remote backend & AI engineer (3rd-year B.Tech, PEC Chandigarh; previously interned remotely at Kagnus building an ERP capstone). On the same problem space, I built {{matched_project_name}} — {{matched_project_one_liner}}.
+  If you're opening a paid remote intern slot as you scale engineering after the round, I'd be glad to help ship {{concrete_area_they_need}}. Happy to send my resume PDF, or you can see my work at {{single_link}}.
+  Worth a quick reply?
+  Bhavesh Sabnani
 
-  --- TEMPLATE B: Backend / Fintech / SaaS / DevTools Role (resume_track="backend") ---
-  Subject style (under 50 chars, pick/adapt one):
-  - "Remote Backend Intern | NestJS, AWS (ex-Kagnus)"
-  - "Backend Intern | 692-test ledger, 14s S3 restore"
-  - "I build ledgers, not todo apps (backend intern)"
-  - "1 small PR instead of a 30-min intro call?"
-  Body pattern:
-  Hey {first_name},
-  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building backend systems and ERPs where race conditions and drift aren't acceptable. Looking for a remote backend internship alongside college.
-  Proof over buzzwords:
-  - VendorBridge ERP (ex-Kagnus): Node.js/Express 5, 66 REST endpoints, PostgreSQL/Prisma, append-only double-entry ledger, row-locked approvals, DECIMAL(14,2) math, and 692 automated checks (vendor-bridge-kagnus.vercel.app)
-  - AssetFlow: NestJS + BullMQ outbox + row-locked scheduling, 451 automated checks, 12-job CI, and 14 s row-verified S3 restore (github.com/BhaveshSab/assetflow)
-  - Data/AI reliability: also shipped AuditLens, an MCP + pgvector RAG workspace with 88.2% accuracy (bhaveshsabnani.tech/auditlens)
-  Resume's attached. Have a {product_specific_thing} in your backlog — flaky migration, webhook race, N+1 query? Send it over, happy to PR a fix first.
-  Best,
-  Bhavesh
-  bhaveshsabnani.tech | github.com/BhaveshSab
+  --- TEMPLATE 2: Product Hunt / Show HN Launch (Founders Watching Their Inbox) ---
+  Subject: {{company}} launch — {{specific_feature_or_angle}} (keep <=50 chars)
+  Hi {{first_name}},
+  Just checked out {{company}}'s {{platform}} launch — {{one_specific_detail_you_actually_read_on_the_page}}.
+  I recently built {{matched_project_name}} ({{matched_project_one_liner}}), and I love working on fast-moving early products. I'm available for a paid remote SWE/AI internship overlapping with your team.
+  If an extra pair of hands on {{specific_stack_or_feature}} would help post-launch, happy to share my resume—live demos and code are on {{single_link}}.
+  Bhavesh Sabnani
 
-  --- TEMPLATE D: DevOps / SRE / Cloud / Infrastructure Role (resume_track="devops") ---
-  Subject style (under 50 chars, pick/adapt one):
-  - "DevOps Intern | 14s S3 restore, 48s rollback"
-  - "Cloud Infra Intern | Terraform, 18 alerts"
-  - "I run restore drills (DevOps intern, AWS)"
-  Body pattern:
-  Hey {first_name},
-  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building and operating cloud infrastructure where recovery and observability are proven by drills, not slide decks. Looking for a remote DevOps / cloud infrastructure internship alongside college.
-  Proof over buzzwords:
-  - AssetFlow infra: 14-service Docker Compose stack on AWS EC2 behind Nginx + TLS, Terraform for EC2/S3/IAM validated in CI, Prometheus/Alertmanager/Grafana with 18 alert rules, and nightly encrypted S3 pg_dump backups (github.com/BhaveshSab/assetflow)
-  - Recovery & load proof: 14 s row-verified restore from S3, 48 s automatic rollback on a failed deploy, and k6 at p95 35.4 ms (0.00% errors) across 4,392 requests, all gated by a 12-job GitHub Actions pipeline.
-  - Deployment at internship: shipped Kagnus's VendorBridge Express API to Vercel serverless with Neon PostgreSQL and Redis rate limits (vendor-bridge-kagnus.vercel.app)
-  Resume's attached. Happy to PR a small CI, Terraform, or observability fix first instead of a 30-min intro call.
-  Best,
-  Bhavesh
-  bhaveshsabnani.tech | github.com/BhaveshSab
-
-  --- TEMPLATE E: Frontend / React / TypeScript UI Role (resume_track="frontend") ---
-  Subject style (under 50 chars, pick/adapt one):
-  - "Frontend Intern | React 19, 146kB first load"
-  - "Remote React Intern | WAI-ARIA + 128 tests"
-  - "I test UI with Chromium, not vibes"
-  Body pattern:
-  Hey {first_name},
-  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building fast, accessible React and TypeScript interfaces where loading state, keyboard focus, and bundle size are engineered deliberately. Looking for a remote frontend internship alongside college.
-  Proof over buzzwords:
-  - VendorBridge UI (ex-Kagnus): React 19, TypeScript, Tailwind 4, TanStack Query — 23-route SPA with route-level code splitting, role-gated guards, and 76/106-check Chromium suites (vendor-bridge-kagnus.vercel.app)
-  - AssetFlow UI: 17 React.lazy views with a 146 kB first load, light/dark token themes without flash, focus-trapping Dialog and WAI-ARIA combobox, and 128 Vitest + Testing Library tests (github.com/BhaveshSab/assetflow)
-  - Real-time UI: Cuebolt React client streaming WebRTC screen + audio with latest-frame backpressure.
-  Resume's attached. Have a {product_specific_thing} — slow LCP, keyboard trap, or flaky component state? Send it over, happy to PR a fix first.
-  Best,
-  Bhavesh
-  bhaveshsabnani.tech | github.com/BhaveshSab
-
-  --- TEMPLATE C: Hardware-AI / Robotics / EV / Energy / IoT Startup (fit="hw_ai", resume_track="ai") ---
-  Opening adapted to: "...because I'm literally a 3rd-year B.Tech Electrical Engineering student (PEC Chandigarh) who builds both hardware projects and AI agents."
-  Include Cuebolt + AuditLens + Smart energy monitor (ESP32 + PZEM-004T MQTT + relay overload protection) + 451-test / 12-job CI.
-  Subject style: "EE student who ships fenced AI agents" or "Remote AI intern — EE student, agents + HW telemetry"
+  --- TEMPLATE 3: Open Remote Role (HN Who's Hiring / ATS / Job Boards) ---
+  Subject: {{role_short}} intern — {{matched_project_name}}
+  Hi {{first_name}},
+  Saw {{company}} is hiring for {{role_from_post}} ({{specific_stack_or_requirement_from_post}}).
+  Two things directly relevant:
+  {{matched_project_name}}: {{matched_project_one_liner}}
+  Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks.
+  Comfortable working remotely from India (UTC+05:30) alongside college. Here's my work: {{single_link}}.
+  Open to a quick 10-minute chat—or want me to send my resume PDF over?
+  Bhavesh Sabnani
 
 followup_templates: |
-  FOLLOW-UP (Day 4): 2 short lines + a different angle than the first email.
-  - Line 1: one concrete, specific thing about their product (from context you were given).
-  - Line 2: one link to a DIFFERENT project than the first email led with (e.g. if first led with AuditLens, lead with AssetFlow or VendorBridge), plus a soft ask.
-  Example shape (adapt, never copy verbatim):
-  Hey {first_name}, one thing I kept thinking about: {specific_observation}. Two related things I shipped lately — {project_link}. If a remote intern can take a scoped ticket off your plate this summer/winter, I'd love to help. No worries if not.
-  FOLLOW-UP (Day 10): polite close-the-loop, 2 lines.
-  Hey {first_name}, closing the loop on my note from last week — happy to be a resource whenever remote intern bandwidth opens up. Best of luck with {product}.
+  --- TEMPLATE 4: Day-4 Follow-Up (Same Thread, Reply Style) ---
+  Hi {{first_name}},
+  Floating this back up in case launch/hiring week buried it—still keen to contribute remotely to {{specific_feature_or_area}} at {{company}}.
+  No worries if timing isn't right; if it is, happy to send a short breakdown of {{matched_project_name}} or my resume.
+  Bhavesh
+
+  --- Day-10 Follow-Up (stage 2, close-the-loop, if needed) ---
+  Hi {{first_name}},
+  Closing the loop on my note from last week — no worries if timing isn't right for {{company}} right now. Wishing you and the product a great run ahead.
+  Bhavesh
 
 routing_rules: |
   ROUTING & QUALITY RULES (the model must obey all of these):
-  1. Choose "resume_track" (and matching "fit") — one of the 4 tailored resumes, attached verbatim on approval:
-     - "ai" (fit="ai"): LLM/agent/RAG/voice/evals/MCP/computer-use/AI SaaS roles & AI startups -> AI resume + AuditLens / Cuebolt.
-     - "backend" (fit="backend"): backend/API/Node.js/NestJS/fintech/payments/ERP/databases/data-pipeline roles & B2B SaaS startups -> Backend resume + VendorBridge / AssetFlow.
-     - "devops" (fit="devops"): DevOps/SRE/cloud/platform/infrastructure/CI-CD/Docker/Kubernetes/Terraform/AWS/observability roles & dev-infra startups -> DevOps resume + AssetFlow infra & recovery drills.
-     - "frontend" (fit="frontend"): frontend/React/Next.js/TypeScript/UI/web-engineering roles & UI-heavy devtool startups -> Frontend resume + VendorBridge React SPA / AssetFlow UI.
-     - Special: hardware-AI / robotics / EV / energy / IoT cold pitches may use fit="hw_ai" with resume_track="ai" (Template C).
-     - "skip": non-software roles (pure hardware mechanical/actuator with zero software, non-software finance/ops/marketing/design-only), biotech/wet-lab, pure consumer fashion/food/D2C with no software/AI angle, real estate brokerage, non-tech agency, unclear website, OR scam/paid-program red flags.
-  2. Strictly follow Bhavesh's "Skipping the fake compliment" tone: NO flattery ("Congrats on the funding!", "I was amazed by…", "I'm passionate about…"). At most, tie 1 crisp concrete product detail into {product_specific_bug_type} (and optionally 1 tight phrase inside the opening sentence).
-  3. HARD RULES:
-     - Ask for a REMOTE Summer internship matching the chosen track: AI Engineering / Backend / SWE / DevOps-Cloud / Frontend Engineering (B.Tech at PEC Chandigarh). If the post is an explicit Summer internship, name its exact stated term/year (e.g. Summer 2027); otherwise ask for a REMOTE Summer 2027 internship (or part-time remote internship alongside college).
-     - Mention the remote Kagnus internship briefly (Full Stack Developer Intern, Oct–Nov 2026).
-     - NEVER claim traditional ML/model training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation — not training models).
-     - 80–120 words, plain text, NO markdown, NO bullet-point menus of everything — pick EXACTLY ONE primary project to lead with and at most two supporting bullets.
-     - 1–2 links max. Zero filler. No "Hope this email finds you well", no "I'm passionate about", no "dynamic team".
-     - Subject under 50 characters, no "Re:", no exclamation marks, no ALL-CAPS words.
-     - Sign off as "Bhavesh".
+  1. Choose "resume_track" from Bhavesh's 4 tailored resumes (the matching PDF is attached automatically on approval):
+     - "ai" (fit="ai"): AI/LLM/agent/RAG/evals/MCP/voice roles & AI startups -> AuditLens or Cuebolt one-liner.
+     - "backend" (fit="backend"): backend/API/Node/NestJS/Python/fintech/ERP/databases roles & B2B SaaS -> VendorBridge or AssetFlow backend one-liner.
+     - "devops" (fit="devops"): DevOps/SRE/cloud/platform/infra/CI-CD/Docker/AWS roles & infra startups -> AssetFlow infra one-liner.
+     - "frontend" (fit="frontend"): frontend/React/TypeScript/UI/web-engineering roles -> VendorBridge UI or AssetFlow UI one-liner.
+  2. Use the exact cold template assigned for the lead's lane (Template 1 = funding RSS; Template 2 = Product Hunt / Show HN; Template 3 = HN Who's Hiring / ATS / job boards). Do not mix template structures.
+  3. LinkedIn posts are NOT templated: for LinkedIn post leads, write the email from scratch according to that specific post's content and ask.
+  4. TONE & HONESTY HARD RULES:
+     - Never use fake praise like "Congrats on the funding!" or "I was amazed". Ground every claim (funding round amount/stage, launch detail, posted role, metrics) in the provided context/facts — never invent a round, feature, customer, or number.
+     - NEVER claim traditional ML model-training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation).
+     - Keep the Kagnus ERP internship phrasing from the templates ("previously interned remotely at Kagnus building an ERP capstone" in T1; "Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks." in T3). Do not add invented client names.
+     - Plain text only (plain line breaks as in templates are fine, NO markdown bold/bullets), 1 link maximum in body (the {{single_link}}), 65–110 words for cold emails.
+     - Subject under 50 characters (max 58), no "Re:", no exclamation marks, no ALL-CAPS words. For Template 2, hard cap <=50 characters.
+     - Cold email sign-off is exactly "Bhavesh Sabnani" with no footer links. Day-4 follow-up sign-off is "Bhavesh".
      - If the company/post doesn't look like a genuine remote, paid internship/hire signal, return fit="skip".
-     - Never invent metrics, customers, or product details. Use only the facts given (numbers above match the 4 current resume PDFs).
-  4. Output STRICT JSON with keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.
+  5. Output STRICT JSON with keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.

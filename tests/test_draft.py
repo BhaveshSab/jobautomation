@@ -93,3 +93,63 @@ def test_draft_prompt_mentions_all_four_tracks():
     for tok in ("devops", "frontend", "DEVOPS_RESUME_PATH")[:2]:
         assert tok in prompt
     assert "resume_track (ai|backend|devops|frontend)" in prompt
+
+
+def test_cold_templates_route_by_lane_and_linkedin_from_scratch():
+    from jobautomation.models import Lead
+    from jobautomation.profile import load_profile
+    from jobautomation.prompts import build_draft_prompt, build_followup_prompt
+
+    prof = load_profile()
+    cases = [
+        (Lead(company="Kiteflow", domain="kite.ai", source="rss:Inc42", funded=True, role="Cold startup"),
+         "funding", "TEMPLATE 1"),
+        (Lead(company="Launchly", domain="l.io", source="launch:Product Hunt AI", role="Cold startup"),
+         "launch", "TEMPLATE 2"),
+        (Lead(company="SHNCo", domain="s.io", source="show-hn", role="Cold startup"),
+         "launch", "TEMPLATE 2"),
+        (Lead(company="BoardCo", domain="b.co", source="hiredoor", role="Backend Intern"),
+         "role", "TEMPLATE 3"),
+        (Lead(company="ATSCo", domain="a.co", source="ats:greenhouse:acme", role="Summer 2027 Frontend Intern"),
+         "role", "TEMPLATE 3"),
+        (Lead(company="HNCo", domain="h.co", source="hn-whohiring", role="SWE Intern"),
+         "role", "TEMPLATE 3"),
+    ]
+    for lead, expected_mode, expected_t in cases:
+        p = build_draft_prompt(lead, prof)
+        assert f"- Template mode for this lead: {expected_mode}" in p, (lead.source, expected_mode)
+        assert expected_t in p
+
+    # LinkedIn post: written from scratch, never templated
+    li = Lead(company="PostCo", domain="p.co", source="linkedin",
+              source_url="https://www.linkedin.com/posts/founder-hiring-123",
+              contact_name="Riya Sharma", role="Summer Backend Intern",
+              raw_text="Hiring a summer intern to build FastAPI services. DM me or comment below with a small project.")
+    p_li = build_draft_prompt(li, prof)
+    assert "Template mode for this lead: linkedin_scratch" in p_li
+    assert "WRITE THIS EMAIL FROM SCRATCH ACCORDING TO THE POST" in p_li
+    assert "DO NOT use Templates 1/2/3" in p_li
+    assert "Greeting must be exactly: 'Hi Riya,'" in p_li
+
+    # Day-4 follow-up uses Template 4
+    li.subject = "Summer Backend Intern — VendorBridge"
+    li.matched_project = "VendorBridge"
+    pf = build_followup_prompt(li, 1, prof)
+    assert "Floating this back up in case launch/hiring week buried it" in pf
+    assert "Bhavesh\n" in pf or "Bhavesh'" in pf
+
+
+def test_validate_draft_accepts_filled_template_one():
+    body = (
+        "Hi Ada,\n"
+        "Saw Kiteflow raised a seed round to tackle audit automation for finance teams.\n"
+        "I'm a remote backend & AI engineer (3rd-year B.Tech, PEC Chandigarh; previously interned remotely at Kagnus "
+        "building an ERP capstone). On the same problem space, I built AuditLens — an MCP policy-review server with "
+        "hybrid pgvector/FTS RAG, 88.2% accuracy over 558 live rows.\n"
+        "If you're opening a paid remote intern slot as you scale engineering after the round, I'd be glad to help ship "
+        "audit workflows. Happy to send my resume PDF, or you can see my work at bhaveshsabnani.tech/auditlens.\n"
+        "Worth a quick reply?\nBhavesh Sabnani"
+    )
+    out = validate_draft({"fit": "ai", "subject": "Kiteflow seed — audit automation intern", "body": body,
+                          "resume_track": "ai", "matched_project": "AuditLens"})
+    assert out["resume_track"] == "ai" and "Bhavesh Sabnani" in out["body"]
