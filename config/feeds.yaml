@@ -1,7 +1,7 @@
 # ============================================================================
 # Lane A discovery sources (COLD outreach). Edit freely — every source fails soft.
-# JSearch & Gmail job-alert digests run separately in sources/manual_track.py and
-# write ONLY to the manual_jobs table (apply_manual track — never cold-emailed).
+# JSearch, Gmail 'Outreach/Alerts' digests and GitHub/Algora bounties run separately in
+# sources/manual_track.py and write ONLY to the manual_jobs table (never cold-emailed, 0 credits).
 # ============================================================================
 
 # yc-oss static API: company directory (NOT a dated funding feed).
@@ -23,12 +23,15 @@ rss_feeds:
   - name: Inc42
     url: https://inc42.com/feed/
     kind: funding
+    # Also accept AI-startup launch/funding-adjacent news without confirmed round as funded=False cold pitch
+    allow_ai_startup_news: true
   - name: Entrackr
     url: https://entrackr.com/rss
     kind: funding
   - name: YourStory
     url: https://yourstory.com/feed
     kind: funding
+    allow_ai_startup_news: true
   - name: EU-Startups
     url: https://eu-startups.com/feed/
     kind: funding
@@ -41,11 +44,23 @@ rss_feeds:
   - name: Crunchbase News
     url: https://news.crunchbase.com/feed/
     kind: funding
+  # Product Hunt official ATOM feeds (50 items). Invalid category slugs silently fall back to the main feed —
+  # jobautomation compares item ID overlap with the base feed and skips fallback feeds automatically.
+  # producthunt.com product pages 403 non-browsers, so PH pages are never scraped for domains.
+  - name: Product Hunt
+    url: https://www.producthunt.com/feed
+    kind: launch
   - name: Product Hunt AI
     url: https://www.producthunt.com/feed?category=artificial-intelligence
+    category: artificial-intelligence
     kind: launch
   - name: Product Hunt Developer Tools
     url: https://www.producthunt.com/feed?category=developer-tools
+    category: developer-tools
+    kind: launch
+  - name: Product Hunt Open Source
+    url: https://www.producthunt.com/feed?category=open-source
+    category: open-source
     kind: launch
 
 # Remote job boards (internship-focused; senior/manager/director/executive/volunteer titles excluded)
@@ -53,6 +68,9 @@ boards:
   remotive:
     enabled: true
     url: https://remotive.com/api/remote-jobs
+    # Remotive free API is delayed 24h, >2 req/min is blocked -> <=4 calls/day persisted ledger + interval guard.
+    max_daily_calls: 4
+    min_interval_seconds: 31
     params: { search: "intern", limit: 50 }
   himalayas:
     enabled: true
@@ -72,18 +90,82 @@ boards:
   jobicy:
     enabled: true
     url: https://jobicy.com/api/v2/remote-jobs
-    params: { count: 50, tag: "internship" }
+    # Poll at most once/hour persisted in SQLite kv. Jobicy `tag=internship` still returns full-time jobs,
+    # so jobTypeSlugs/title are checked for intern. Links back to Jobicy listing preserved verbatim.
+    min_interval_minutes: 60
+    intern_only: true
+    params: { count: 100, tag: "internship" }
   remoteok:
     enabled: true
     url: https://remoteok.com/api
+    # Index 0 is a legal notice (sliced via data[1:]); salary_min=0 is NEVER treated as paid; RemoteOK link kept.
     tag_filter: ["intern", "internship", "junior", "entry", "stipend"]
   arbeitnow:
     enabled: true
+    # Keyless 300/page hourly-updated; returned `url` field used directly (no /apply 302 redirect tricks).
     url: https://www.arbeitnow.com/api/job-board-api
     pages: 2
+  weworkremotely:
+    enabled: true
+    # RSS only. Category feeds MUST have /categories/ prefix — bare /remote-...rss returns HTTP 500 on WWR.
+    # Attribution links back to WWR kept verbatim.
+    entry_only: true
+    max_items: 60
+    urls:
+      - https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss
+      - https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss
+      - https://weworkremotely.com/remote-jobs.rss
+  hiredoor:
+    enabled: true
+    # https://hiredoor.in — verified Indian fresher/internship board. Reads public /jobs/remote HTML (robots Allow: /),
+    # filters Remote + Internship + software/backend/DevOps/AI tech roles, keeps applicationLink verbatim.
+    pages: 3
+    internships_only: true
+    tech_only: true
+
+# Bluesky app.bsky.feed.searchPosts (cold hiring posts)
+# Unauth uses api.bsky.app with `until` timestamp keyset (cursor 403s unauth).
+# Optional free account app password enables authenticated bsky.social search with cursor:
+# BLUESKY_HANDLE / BLUESKY_APP_PASSWORD in .env (never logged).
+bluesky:
+  enabled: true
+  queries:
+    - "hiring intern remote"
+    - "remote internship software"
+    - "hiring backend python remote"
+  limit: 25
+  max_age_days: 45
 
 # Hacker News "Who is hiring?" (top-level comments only) + Show HN (cold product launches, NOT funding)
 hn:
   who_is_hiring: true
   show_hn: true
   show_hn_min_points: 25
+
+# GitHub + Algora bounty scout (SHORTLIST ONLY -> manual_jobs via run_manual_track, NEVER cold-emailed).
+# NOTE (verified live Dec 2026): Algora's legacy public /api/orgs/{org}/bounties endpoint is retired (404) and
+# /api/trpc/bounty.list is a stub returning []; Algora pivoted to recruiting. Open bounties are therefore
+# discovered via GitHub Issue Search (label:bounty / $ / USDC / Algora signals, TypeScript/Python/C++ stacks).
+# Humans verify open/unclaimed status & open PRs, then comment /attempt and open PRs MANUALLY.
+# Never auto-comments, never opens PRs, never cold-emails. Optional GITHUB_TOKEN in .env raises search rate limits.
+bounties:
+  enabled: true
+  max_per_query: 50
+  max_results: 30
+  max_comments: 8        # low-competition proxy; human still checks open PRs before attempting
+  max_age_days: 45
+  min_amount_usd: 50
+  queries:
+    - 'label:bounty type:issue state:open language:TypeScript'
+    - 'label:bounty type:issue state:open language:Python'
+    - 'label:bounty type:issue state:open "C++"'
+    - 'algora type:issue state:open'
+
+# Gmail digest lane (apply_manual ONLY — stored in manual_jobs, NEVER cold-emailed, 0 credits).
+# Filters Gmail label 'Outreach/Alerts' (falling back to sender domains when label doesn't exist yet).
+# Covers YC Work at a Startup, Wellfound, MyInternships.in, Instahyre, Indeed India (Remote alerts),
+# PrepNPlaced alerts and LinkedIn alerts. Incremental watermark in SQLite kv; read-only Gmail calls.
+gmail_alerts:
+  label: "Outreach/Alerts"
+  max_messages: 25
+prepnplaced_reminder: true   # weekly manual-check reminder row in manual_jobs (no public API/RSS)

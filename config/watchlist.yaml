@@ -1,8 +1,14 @@
 # ============================================================================
 # Dream-startup ATS watchlist — polled ONE SLUG PER COMPANY (duplicates skipped).
 # `domain` gives the real employer domain so Hunter/Datagma never pitch the ATS host
-# (greenhouse.io / lever.co / ashbyhq.com are NEVER treated as company domains).
+# (greenhouse.io / lever.co / ashbyhq.com / recruitee.com / smartrecruiters.com / workable.com are NEVER company domains).
+# Supported `ats` values: greenhouse, lever, ashby, recruitee, smartrecruiters, workable.
+# Notes on the bonus ATS formats (all keyless public JSON):
+#   recruitee        -> https://{slug}.recruitee.com/api/offers (NO trailing slash — /api/offers/ 404s)
+#   smartrecruiters  -> https://api.smartrecruiters.com/v1/companies/{slug}/postings (slug must be exact company identifier)
+#   workable         -> https://apply.workable.com/api/v1/widget/accounts/{slug}?details=true (1 GET)
 # updated_at bumps are guarded via local first_seen_at (created_at used when exposed).
+# Entries return 0 leads on days with no matching intern/entry roles — that is expected.
 # ============================================================================
 watchlist:
   - { name: "Anthropic",       ats: greenhouse, slug: anthropic,  domain: anthropic.com }
@@ -15,3 +21,7 @@ watchlist:
   - { name: "Linear",          ats: ashby,      slug: linear,     domain: linear.app }
   - { name: "Vercel",          ats: greenhouse, slug: vercel,     domain: vercel.com }
   - { name: "PostHog",         ats: ashby,      slug: posthog,    domain: posthog.com }
+  # Bonus ATS formats (verified live 200 board endpoints; add your own discovered startup slugs here)
+  - { name: "FutureWorks",     ats: recruitee,     slug: futureworks,    domain: futureworks.in }
+  - { name: "SmartRecruiters", ats: smartrecruiters, slug: SmartRecruiters, domain: smartrecruiters.com }
+  - { name: "PriceLabs",       ats: workable,      slug: pricelabs,      domain: pricelabs.co }

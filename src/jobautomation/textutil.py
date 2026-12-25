@@ -65,10 +65,14 @@ BLOCKED_DOMAINS = {
     "twitter.com", "x.com", "linkedin.com", "facebook.com", "instagram.com", "youtube.com",
     "medium.com", "github.com", "gitlab.com", "wikipedia.org", "google.com", "t.co",
     "wellfound.com", "angel.co", "substack.com", "bit.ly", "ycombinator.com", "workatastartup.com",
-    # Job boards (NEVER treat a job board as the employer's domain)
+    # Job boards / aggregators / alert senders (NEVER treat a job board as the employer's domain)
     "remotive.com", "jobicy.com", "remoteok.com", "arbeitnow.com", "himalayas.app",
-    "indeed.com", "glassdoor.com", "ziprecruiter.com", "monster.com", "naukri.com",
+    "weworkremotely.com", "we-work-remotely.com", "imgix.net", "hiredoor.in", "unstop.com",
+    "cutshort.io", "myinternships.in", "instahyre.com", "prepnplaced.com", "tryremote.com",
+    "algora.io", "indeed.com", "indeed.co.in", "glassdoor.com", "ziprecruiter.com", "monster.com", "naukri.com",
     "internshala.com", "simplyhired.com", "dice.com", "jobs2careers.com",
+    # Bluesky social hosts (permalink host != employer domain)
+    "bsky.app", "bsky.social",
     # ATS hosts (board host != company domain)
     "greenhouse.io", "lever.co", "ashbyhq.com", "workable.com", "smartrecruiters.com",
     "icims.com", "myworkdayjobs.com", "bamboohr.com", "recruitee.com", "jazzhr.com",

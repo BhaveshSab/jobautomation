@@ -10,18 +10,23 @@ No cloud bills, no SaaS subscriptions, no scraping logged-in sites, no auto-send
 [Cold-outreach discovery (cron/daily)]        [Lane B: you paste LinkedIn/Wellfound URL/text]
 YC active+hiring directory · HN Who-is-hiring ─┐  jobauto add-url <link> / jobauto add-text
 (top-level comments only) · Show HN launches  ─┤           (never logs in behind auth)
-Funding RSS · Product Hunt launches · ATS     ─┤
-watchlist · Remotive/Jobicy/RemoteOK/Arbeitnow ─┤
-· Himalayas (keyless, intern+UTC+05:30)       ─┘
+Funding RSS (Inc42/YourStory/TC…) · Product   ─┤
+Hunt official Atom feeds · ATS watchlist (6)  ─┤
+Remotive/Jobicy/RemoteOK/Arbeitnow/Himalayas   ─┤
+WeWorkRemotely RSS · HireDoor · Bluesky       ─┘
                      │
                      ▼
 1. Canonical domain merge (across sources) ───┐
-2. Fast unambiguous pre-filters:               │ apply_manual track (SEPARATE):
-   90d company cooldown · age limits (jobs 30d │ JSearch + Gmail job-alert digests
-   posts 45d funding 90d, local first_seen_at   │ → stored ONLY in manual_jobs table
-   vs updated_at) · negation-aware unpaid/      │ → `jobauto manual-apply`
-   volunteer/certificate-only · PASTE_REQUIRE_  │ → 0 finder/verifier credits, NEVER
-   EMAIL                                        │   cold-emailed, NEVER drafted
+2. Fast unambiguous pre-filters:               │ apply_manual + shortlist track (SEPARATE):
+   90d company cooldown · age limits (jobs 30d │ JSearch · Gmail label Outreach/Alerts digests
+   posts 45d funding 90d, local first_seen_at   │ (YC, Wellfound, MyInternships.in, Instahyre,
+   vs updated_at) · negation-aware unpaid/      │  Indeed India Remote alerts, PrepNPlaced) ·
+   volunteer/certificate-only · PASTE_REQUIRE_  │ PrepNPlaced weekly reminder · GitHub/Algora
+   EMAIL                                        │ bounty shortlist → stored ONLY in manual_jobs
+                                                │ → `jobauto manual-apply [--refresh] [--source X]`
+                                                │ → 0 finder/verifier/Gemini credits, NEVER
+                                                │   cold-emailed, NEVER drafted; bounties NEVER
+                                                │   auto-commented (/attempt) or PR'd
 3. Fetch site text for ALL survivors BEFORE any score drop
                      ▼
 4. Hybrid classifier: Gemini gemini-3.5-flash-lite ONE structured JSON prompt
@@ -57,12 +62,33 @@ watchlist · Remotive/Jobicy/RemoteOK/Arbeitnow ─┤
 ## What this does NOT do (by design)
 
 - **Never sends without your approval** — every cold email and every follow-up.
-- **Never cold-emails apply_manual jobs** — JSearch and Gmail digest alerts go to `manual_jobs` only (`jobauto manual-apply`).
-- **Never treats job boards or ATS hosts as company domains** — `remotive.com`, `himalayas.app`, `greenhouse.io`, etc. are never pitched.
+- **Never cold-emails apply_manual jobs** — JSearch, Gmail `Outreach/Alerts` digests (including Indeed India remote alerts), PrepNPlaced reminders and GitHub/Algora bounties go to `manual_jobs` only (`jobauto manual-apply`).
+- **Never auto-acts on bounties** — bounty scout is discovery/shortlist ONLY: no automated `/attempt` comments, no pull requests, no cold emails. Humans check open PRs and submit work themselves.
+- **Never scrapes Indeed or Gmail web UI, or LinkedIn/Wellfound login pages** — Indeed India (Remote) is ingested strictly via your Gmail alerts on label `Outreach/Alerts`; Gmail is read read-only via Gmail API.
+- **Never treats job boards or ATS hosts as company domains** — `remotive.com`, `jobicy.com`, `weworkremotely.com`, `hiredoor.in`, `unstop.com`, `himalayas.app`, `bsky.app`, `greenhouse.io`, `recruitee.com`, `workable.com`, `smartrecruiters.com`, etc. are never pitched.
 - **Never emails scams, MLM/pyramid chains, pay-to-apply or candidate-paid training/certificate programs, or "write/earn up to 10k per month" gig-bait** — both the Gemini classification prompt (before enrichment) and the pre-draft prompt explicitly check company legitimacy, plus a deterministic local pattern guard hard-rejects them as `rejected_hard` before spending any finder/verifier credits.
 - **Never defaults unknown contact role to `"founder"`** and never gives decision-maker points to `info@`, `hr@`, `careers@`, `jobs@`, `hello@`, etc.
 - **Never sends catch-all (`catch_all`) or MX-only (`mx_ok`) addresses by default** (`ALLOW_ACCEPT_ALL_SEND=0`, `ALLOW_MX_ONLY_SEND=0`).
 - **No LinkedIn/Wellfound login automation** — Lane B is URL/text-triggered by you, fetched anonymously (Wellfound uses JSON-LD `JobPosting`), with manual text paste fallback.
+
+## Three discovery lanes (source map)
+
+| Lane | Sources | Where items land | Credits & action |
+| --- | --- | --- | --- |
+| **1. Direct API / RSS / keyless JSON polling** (`collect_all`) | YC directory, HN Who-is-Hiring, Show HN, funding RSS (TechCrunch, Inc42 + AI-startup news, Entrackr, YourStory + AI-startup news, EU-Startups, Sifted, Tech.eu, Crunchbase), **Product Hunt official Atom feeds** (base + verified `artificial-intelligence`, `developer-tools`, `open-source` categories), **ATS watchlist** (`greenhouse`, `lever`, `ashby`, `recruitee`, `smartrecruiters`, `workable`), **Remotive**, **Jobicy**, **RemoteOK**, **Arbeitnow**, **Himalayas**, **WeWorkRemotely RSS** (`/categories/*.rss`), **HireDoor** (`hiredoor.in`), **Bluesky `searchPosts`** | Cold `leads` → hybrid Gemini classification → global sort → Hunter/Datagma + ZeroBounce waterfall → draft → your approval | Spends finder/verifier credits only after pre-filters, anti-scam guard, site fetch and score ranking; human approval before any email |
+| **2. Gmail digest alerts** (`apply_manual` — never scraped) | Gmail label **`Outreach/Alerts`** (sender-domain fallback until label exists): **YC Work at a Startup**, **Wellfound**, **MyInternships.in**, **Instahyre**, **Indeed India (Remote filter alerts)** + LinkedIn alerts + **PrepNPlaced** alert emails; plus JSearch (if key set) and **PrepNPlaced weekly manual-check reminder** | **`manual_jobs` table ONLY** (`jobauto manual-apply --source gmail`) | Read-only Gmail GET calls (never modifies labels/read state), incremental `after:` watermark, `0` finder/verifier/Gemini credits, never cold-emailed — apply manually yourself |
+| **3. Bounty shortlist (human-only action)** | **GitHub Issue Search** for open cash bounties (`label:bounty` + `$`/`USDC`/`USD`, Algora mentions, `TypeScript`/`Python`/`C++` stacks) filtered by low comment count (≤8 proxy), min bounty ($50), age ≤45d | **`manual_jobs` table ONLY** with `source = bounty:github` or `bounty:algora` (`jobauto manual-apply --source bounty`) | Optional `GITHUB_TOKEN` (public read only) raises search rate limits. **Never auto-comments `/attempt`, never opens PRs, never cold-emails.** Verify open/unclaimed status & competing PRs manually, then act manually |
+
+Live-verified late-2026 source quirks handled automatically:
+- **Product Hunt** feeds are Atom (50 items). Invalid category slugs silently fall back to the general feed — jobauto compares item-ID overlap against `producthunt.com/feed` and skips a category feed at ≥85% overlap. PH product/redirect pages 403 non-browsers, so they are **never scraped**; PH leads are `funded=False`, `funding_tier=0` cold pitches.
+- **WeWorkRemotely** category RSS URLs **must** use `/categories/...rss` (bare `/remote-...rss` returns HTTP 500). WWR listing links are kept verbatim for attribution; senior titles filtered.
+- **Jobicy** polls at most **once/hour** (persisted SQLite `kv` guard); `tag=internship` still leaks full-time roles so `jobTypeSlugs`/title must confirm intern; `0` salary is never pay evidence; Jobicy listing link preserved.
+- **Remotive** free API is 24h delayed: local `remotive_calls_YYYY-MM-DD` ledger enforces **≤4 calls/day** plus a 31s interval guard; attribution to Remotive preserved. **Arbeitnow** `url` field used directly (no `/apply` 302 tricks).
+- **RemoteOK** slices off the `data[0]` legal notice and never treats `salary_min=0` as paid; RemoteOK link preserved.
+- **Bluesky:** unauthenticated `api.bsky.app` page 1 works (200) but `cursor` returns **403** → jobauto paginates unauth with **`until` timestamp keyset**. Set `BLUESKY_HANDLE` + `BLUESKY_APP_PASSWORD` (free account app password) for authenticated `bsky.social` session search with normal `cursor` paging. Secrets are never logged.
+- **HireDoor** (`https://hiredoor.in`): `robots.txt` disallows `/api/`, so jobauto reads the allowed public `/jobs/remote?page=N` HTML and extracts its embedded Next.js RSC job JSON, filtering Remote + Internship + software/backend/DevOps/AI tech roles. Company domain comes from `companyWebsite` (never `hiredoor.in`/`unstop.com`), `applicationLink` kept verbatim.
+- **Algora reality check (Dec 2026):** legacy unauth `/api/orgs/{org}/bounties` is retired (404) and Algora's public site pivoted to engineering recruiting — so open cash bounties are discovered via GitHub Issue Search (which surfaces Algora-funded issues too) instead of broken endpoints.
+- **Bonus ATS endpoints:** Recruitee uses `https://{slug}.recruitee.com/api/offers` (**no trailing slash** — trailing slash 404s); SmartRecruiters needs the exact company identifier (`api.smartrecruiters.com/v1/companies/{slug}/postings`, detail fetch capped to intern matches); Workable uses one GET `apply.workable.com/api/v1/widget/accounts/{slug}?details=true` (v3 POST fallback).
 
 ## Quickstart
 
@@ -82,7 +108,8 @@ jobauto run                   # global pipeline: sort -> enrich -> verify -> dra
 jobauto review                # approve / skip / regenerate (Telegram or terminal)
 jobauto followups             # Day-4/10 follow-ups (checks replies/bounces/OOO first; fail-closed)
 jobauto check-replies         # immediate reply/bounce scan (also syncs manually-sent Gmail drafts)
-jobauto manual-apply          # view JSearch / Gmail digest / Himalayas verbatim application links
+jobauto manual-apply          # view Gmail Outreach/Alerts digests, JSearch, PrepNPlaced & bounty shortlist
+jobauto manual-apply --refresh --source bounty   # pull fresh shortlist/manual items on demand, filter by source
 jobauto stats                 # granular status counts + Hunter, Datagma & ZeroBounce monthly ledgers
 ```
 
@@ -104,7 +131,7 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 | `jobauto add-text [--file f]` | Inject raw post text (de-obfuscates `name [at] company [dot] com` automatically) |
 | `jobauto review [--terminal] [--no-watch]` | Your approval gate (cards show `email_provider`, `email_verifier` and `email_verification_status`) |
 | `jobauto release-held <id> [--allow-catchall]` | Review a `held_accept_all` lead and draft it for approval |
-| `jobauto manual-apply [--limit N]` | List `apply_manual` jobs + verbatim Himalayas `applicationLink`s with attribution |
+| `jobauto manual-apply [--limit N] [--refresh] [--source s]` | List manual-only items grouped into Gmail digests, JSearch/PrepNPlaced reminders, shortlist-only bounties, plus cold leads' verbatim `application_link`s with attribution. `--refresh` fetches now (0 credits) |
 | `jobauto regen <id> [--note "shorter"]` | Regenerate a draft with optional instruction |
 | `jobauto set-email <id> <email>` | Manually set/verify an email (MX-first verification) |
 | `jobauto draft-pending` | Draft previously enriched leads that were parked (0 enrichment credits) |
@@ -132,7 +159,7 @@ Schema upgrades are **idempotent**: opening an existing `jobautomation.db` adds 
 | Secondary email finder | Datagma `/v6/findEmail` | `DATAGMA_MONTHLY_CAP=90` cushion under Free 100/mo; `datagma_YYYY-MM` ledger; verified=+1, Most Probable/catch-all=0 & held; never calls `/v2/guessformat` |
 | Primary email verifier (inline / non-Finder emails) | ZeroBounce `/v2/validate` | `ZEROBOUNCE_MONTHLY_CAP=95` cushion under Free 100/mo; POST form body (key never in URL); `unknown` costs 0 credits and is not sendable |
 | Fallback email verifier | Hunter Email Verifier | 0.5 credit (`hunter_verify_YYYY-MM`), ONLY when ZeroBounce disabled/capped or errors; free MX/A checked first (`mx_only` label, blocked from auto-send when `ALLOW_MX_ONLY_SEND=0`) |
-| Boards, YC, HN, RSS, ATS | Public APIs / RSS | Free & keyless (Himalayas works keyless) |
+| Boards, YC, HN, RSS, ATS (6), HireDoor, WWR, Bluesky | Public APIs / RSS / public HTML | Free & keyless (Himalayas & unauth Bluesky work keyless; optional Bluesky app password & `GITHUB_TOKEN` read-only token only raise limits) |
 | Sending | Gmail API (your account) | Human-tapped only, ≤10/day |
 
 ## Tests

@@ -60,7 +60,7 @@ def _float(name: str, default: float) -> float:
 _SECRET_ENV_KEYS = (
     "GEMINI_API_KEY", "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
-    "JSEARCH_API_KEY", "RAPIDAPI_KEY",
+    "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
 _URL_SECRET_QS = re.compile(r"([?&](?:api_key|apikey|apiid|key|token|access_token|auth_key)=)([^&\s]+)", re.I)
 _AI_KEY = re.compile(r"AIza[A-Za-z0-9_\-]{20,}")
@@ -100,6 +100,9 @@ class Settings:
     jina_api_key: str = field(default_factory=lambda: os.environ.get("JINA_API_KEY", "").strip())
     jsearch_api_key: str = field(default_factory=lambda: os.environ.get("JSEARCH_API_KEY", os.environ.get("RAPIDAPI_KEY", "")).strip())
     himalayas_api_key: str = field(default_factory=lambda: os.environ.get("HIMALAYAS_API_KEY", "").strip())
+    bluesky_handle: str = field(default_factory=lambda: os.environ.get("BLUESKY_HANDLE", "").strip())
+    bluesky_app_password: str = field(default_factory=lambda: os.environ.get("BLUESKY_APP_PASSWORD", "").strip())
+    github_token: str = field(default_factory=lambda: os.environ.get("GITHUB_TOKEN", "").strip())
 
     # Hard & hybrid policy knobs
     reject_unpaid: bool = field(default_factory=lambda: _bool("REJECT_UNPAID", True))

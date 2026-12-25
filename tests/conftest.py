@@ -14,6 +14,7 @@ def _offline_and_clean_env(monkeypatch):
         "GEMINI_API_KEY", "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
         "APOLLO_API_KEY", "PROSPEO_API_KEY", "JINA_API_KEY", "JSEARCH_API_KEY",
         "RAPIDAPI_KEY", "HIMALAYAS_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+        "BLUESKY_HANDLE", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("GEMINI_MIN_INTERVAL_SECONDS", "0")

@@ -285,28 +285,74 @@ def cmd_release_held(args):
 
 
 def cmd_manual_apply(args):
-    """Show apply_manual jobs (JSearch, Gmail digests, Himalayas applicationLinks) — NEVER cold-emailed."""
+    """Show manual-only track items: Gmail Outreach/Alerts digests, JSearch, PrepNPlaced, GitHub/Algora bounties.
+
+    NEVER cold-emailed, 0 Hunter/Datagma/ZeroBounce credits. Bounties are shortlist-only for manual human action.
+    """
     settings = load_settings()
     db = _db(settings)
-    rows = db.list_manual_jobs(limit=args.limit)
+    if getattr(args, "refresh", False):
+        from .sources.manual_track import run_manual_track
+        counts = run_manual_track(settings, db)
+        print(f"Refreshed manual_jobs (0 finder/verifier/Gemini credits, never cold-emailed): {counts}\n")
+
+    fetch_lim = 500 if getattr(args, "source", "") else args.limit
+    rows_all = db.list_manual_jobs(limit=fetch_lim)
+    src_filter = (getattr(args, "source", "") or "").lower().strip()
+    if src_filter:
+        rows_all = [r for r in rows_all if src_filter in (r["source"] or "").lower()]
+    rows_all = rows_all[: args.limit]
     h_rows = db.conn.execute(
         "SELECT id, company, role, source, source_url, application_link, pub_date FROM leads "
         "WHERE application_link != '' AND lane = 'cold' ORDER BY id DESC LIMIT ?", (args.limit,)).fetchall()
-    print("=== Manual-apply track (apply_manual) — 0 Hunter/Datagma/ZeroBounce credits, never cold-emailed ===")
-    if not rows and not h_rows:
-        print("No manual-apply items yet. Set JSEARCH_API_KEY (optional) or run a pipeline run to populate "
-              "manual_jobs and Himalayas applicationLink entries.")
+
+    print("=== Manual-only track (apply_manual / shortlist) — 0 finder/verifier credits, NEVER cold-emailed ===")
+    print("Tip: `jobauto manual-apply --refresh` pulls new Gmail alerts + bounties on demand; `--source bounty` filters.")
+    if not rows_all and not h_rows:
+        print("No manual-apply items yet. Run `jobauto manual-apply --refresh` (works without any API keys for bounties & "
+              "PrepNPlaced reminder), set JSEARCH_API_KEY, or run `jobauto gmail-auth` + label 'Outreach/Alerts'.")
         return 0
-    for r in rows:
-        print(f"[{r['source']}] {r['title']} — {r['company']}")
-        if r["application_link"]:
-            print(f"   apply (verbatim): {r['application_link']}")
-        if r["source_url"]:
-            print(f"   source: {r['source_url']}")
-    if h_rows:
-        print("\n=== Cold leads with external application links (attribution preserved) ===")
+
+    bounties = [r for r in rows_all if (r["source"] or "").startswith("bounty:")]
+    digests = [r for r in rows_all if (r["source"] or "").startswith("gmail-")]
+    others = [r for r in rows_all if r not in bounties and r not in digests]
+
+    def _print_rows(title, items, footer_note=""):
+        if not items:
+            return
+        print(f"\n--- {title} ({len(items)}) ---")
+        if footer_note:
+            print(f"    {footer_note}")
+        for r in items:
+            print(f"[{r['source']}] {r['title']}" + (f" — {r['company']}" if r["company"] else ""))
+            if r["application_link"]:
+                print(f"   link: {r['application_link']}")
+            if r["source_url"] and r["source_url"] != r["application_link"]:
+                print(f"   context/email: {r['source_url']}")
+
+    _print_rows(
+        "Gmail digest lane (Outreach/Alerts label: YC Work at a Startup, Wellfound, MyInternships.in, Instahyre, "
+        "Indeed India Remote, PrepNPlaced, LinkedIn alerts)", digests,
+        "Parsed from Gmail read-only. Apply yourself on the company/board page; never scraped, never cold-emailed.")
+    _print_rows("JSearch & weekly manual reminders (PrepNPlaced etc.)", others)
+    _print_rows(
+        "SHORTLIST-ONLY BOUNTY SCOUT (GitHub / Algora signals)", bounties,
+        "SHORTLIST ONLY: 0 automated /attempt comments, PRs or cold emails. Manually confirm issue open & unclaimed, "
+        "check open PRs/competition, then comment /attempt and open your PR yourself.")
+
+    if h_rows and not src_filter:
+        labels = {
+            "himalayas": "Himalayas (attribute Himalayas listing)",
+            "hiredoor": "HireDoor (applicationLink verbatim)",
+            "jobicy": "Jobicy listing (credit/link back to Jobicy)",
+            "weworkremotely": "WeWorkRemotely listing (WWR attribution link)",
+            "remoteok": "RemoteOK listing (RemoteOK attribution link)",
+            "remotive": "Remotive listing (Remotive attribution link)",
+            "arbeitnow": "Arbeitnow listing (url verbatim)",
+        }
+        print("\n=== Cold leads with external application links (also open to manual application) ===")
         for r in h_rows:
-            label = "via Himalayas — attribute Himalayas when applying" if r["source"] == "himalayas" else f"via {r['source']}"
+            label = labels.get(r["source"], f"via {r['source']}")
             print(f"#{r['id']} {r['company']} — {r['role']} ({label})")
             print(f"   apply (verbatim): {r['application_link']}")
     return 0
@@ -328,6 +374,16 @@ def cmd_stats(args):
     print(f"  zerobounce_{month_key()} credits: {db.zerobounce_credits_used_this_month()}/{settings.zerobounce_monthly_cap} "
           f"(unknown = 0, non-unknown = 1)")
     print(f"  manual_jobs (apply_manual pool): {db.conn.execute('SELECT COUNT(*) c FROM manual_jobs').fetchone()['c']}")
+    for r in db.conn.execute("SELECT source, COUNT(*) c FROM manual_jobs GROUP BY source ORDER BY c DESC LIMIT 10").fetchall():
+        print(f"     manual_jobs[{r['source'] or '?'}]: {r['c']}")
+    try:
+        from datetime import datetime as _dt, timezone as _tz
+        day_key = f"remotive_calls_{_dt.now(_tz.utc).date().isoformat()}"
+        print(f"  board rate guards: remotive_calls_today={db.kv_get(day_key, '0')}/4 | "
+              f"jobicy_last_poll={db.kv_get('board:last_poll:jobicy', '') or 'never'} | "
+              f"bounty_last_poll={db.kv_get('bounty:last_poll', '') or 'never'}")
+    except Exception:  # noqa: BLE001
+        pass
     print(f"  accept-all policy: ALLOW_ACCEPT_ALL_SEND={int(settings.allow_accept_all_send)} (held_accept_all pool: {len(db.list_leads(status='held_accept_all', limit=1000))})")
     print(f"  send mode: {settings.send_mode}  | db: {settings.db_path}")
     return 0
@@ -437,7 +493,21 @@ def cmd_doctor(args):
               f"— local zerobounce_{month_key()}: {zb_local}/{settings.zerobounce_monthly_cap}")
 
     print(f"  [-] Himalayas source: works KEYLESS (HIMALAYAS_API_KEY {'set (optional)' if settings.himalayas_api_key else 'not set — fine, keyless used'})")
+    print(f"  [-] Bluesky source: {'authenticated bsky.social cursor search (BLUESKY_HANDLE + BLUESKY_APP_PASSWORD set)' if (settings.bluesky_handle and settings.bluesky_app_password) else 'unauth api.bsky.app page-1/until keyset mode (cursor avoided to prevent 403; optional BLUESKY_HANDLE + BLUESKY_APP_PASSWORD in .env for auth mode)'}")
+    print(f"  [-] Direct RSS/board lane: PH feeds (category slug verified vs base feed), Inc42, YourStory, Jobicy (1h guard), Remotive (<=4/day ledger), RemoteOK, Arbeitnow, WeWorkRemotely (/categories/*.rss), HireDoor (/jobs/remote HTML) — all KEYLESS")
+    print(f"  [-] Bounty shortlist (GitHub + Algora signals -> manual_jobs ONLY, never /attempt auto-comments or PRs): GITHUB_TOKEN {'set' if settings.github_token else 'not set (keyless GitHub search ~10 req/min; <=4 queries/run + interval guard)'}")
     print(f"  [-] JSearch (apply_manual manual-apply track only, never cold-emailed): JSEARCH_API_KEY {'set' if settings.jsearch_api_key else 'not set (optional)'}")
+
+    gtok = Path(os.path.expanduser(settings.gmail_token))
+    if gtok.exists():
+        try:
+            from . import gmail as _gm
+            from .sources.manual_track import _resolve_gmail_label_id
+            tok = _gm._access_token(settings)
+            lid = _resolve_gmail_label_id({"Authorization": f"Bearer {tok}"})
+            print(f"  [{'✓' if lid else '!'}] Gmail label 'Outreach/Alerts' {'exists — digests read via labelIds filter (read-only)' if lid else 'NOT FOUND — sender-domain fallback used; create Gmail label + filters (docs/MANUAL_STEPS.md)'}")
+        except Exception:  # noqa: BLE001
+            pass
 
     check("TELEGRAM_BOT_TOKEN & CHAT_ID set (optional, for phone approvals)",
           bool(settings.telegram_bot_token and settings.telegram_chat_id),
@@ -535,8 +605,10 @@ def main(argv=None):
     p.add_argument("--allow-catchall", action="store_true", help="explicitly allow sending to this catch-all on approval (per-lead override)")
     p.set_defaults(func=cmd_release_held)
 
-    p = sub.add_parser("manual-apply", help="list apply_manual track jobs (JSearch, Gmail digest, Himalayas verbatim links) — never cold-emailed")
+    p = sub.add_parser("manual-apply", help="list manual-only jobs (Gmail Outreach/Alerts digests, JSearch, PrepNPlaced, GitHub/Algora bounties) — never cold-emailed")
     p.add_argument("--limit", type=int, default=40)
+    p.add_argument("--refresh", action="store_true", help="fetch new manual-track items now (Gmail alerts + bounties + reminders; 0 finder/verifier/Gemini credits)")
+    p.add_argument("--source", default="", help="filter manual_jobs by source substring, e.g. bounty, gmail-indeed, jsearch")
     p.set_defaults(func=cmd_manual_apply)
 
     p = sub.add_parser("stats", help="counts, daily caps, Hunter credit usage")

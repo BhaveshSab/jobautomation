@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from ..config import REPO_ROOT
-from . import ats, boards, hn, rss, yc
+from . import ats, bluesky, boards, hn, rss, yc
 
 log = logging.getLogger("jobauto.sources")
 CONFIG_DIR = REPO_ROOT / "config"
@@ -110,7 +110,15 @@ def collect_all(settings, db=None) -> list:
     for k, ok in rss_ok.items():
         health[k] = ok
 
-    stage("boards", lambda: boards.fetch_boards(feeds_cfg.get("boards", {}), max_job_age))
+    def _boards_call():
+        try:
+            return boards.fetch_boards(feeds_cfg.get("boards", {}), max_job_age, db=db)
+        except TypeError:
+            return boards.fetch_boards(feeds_cfg.get("boards", {}), max_job_age)
+    stage("boards", _boards_call)
+    bs_cfg = feeds_cfg.get("bluesky", {}) or {}
+    if bs_cfg.get("enabled", True):
+        stage("bluesky", lambda: bluesky.fetch_bluesky(settings, bs_cfg, db=db, max_age_days=max_post_age))
     stage("ats-watchlist", lambda: ats.fetch_watchlist(watchlist_cfg.get("watchlist", [])))
 
     last_health = health

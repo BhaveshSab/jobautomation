@@ -54,6 +54,21 @@ Datagma runs only when Hunter Finder misses, hits its monthly cap, or has no key
 - **Prospeo:** optional adapter — leave `PROSPEO_API_KEY` blank (unused on Free tier; `PROSPEO_VERIFY_URL` is harmless).
 - **JSearch (`JSEARCH_API_KEY`, RapidAPI):** optional. If set, JSearch runs strictly in the **`apply_manual` track** → stored in `manual_jobs`, viewable via `jobauto manual-apply`. **Never** cold-emailed and uses **0** finder/verifier credits.
 
+## 5b. (Optional) New source-lane keys & tweakables — all work KEYLESS without them  [~3 min]
+Every new source below already works without any API key (`jobauto run --dry-run` tests them live with 0 credits):
+- **Direct cold-polling lane (keyless, auto-enabled in `config/feeds.yaml`):** Product Hunt official Atom feeds (`artificial-intelligence`, `developer-tools`, `open-source` — invalid slugs auto-detected & skipped; PH product pages never scraped), Inc42 & YourStory (funding + non-funded AI-startup news cold signals), WeWorkRemotely RSS (`/categories/*.rss` verified URLs), HireDoor (`hiredoor.in` public HTML), Jobicy (≤1 poll/hour), Remotive (≤4 polls/day), RemoteOK, Arbeitnow, Himalayas, and ATS watchlist (6 formats: `greenhouse`, `lever`, `ashby`, `recruitee`, `smartrecruiters`, `workable`). Edit `config/feeds.yaml` and `config/watchlist.yaml` to tune or disable any block (`enabled: false`).
+- **Bluesky:** default unauth search works keyless on `api.bsky.app` using `until` timestamp keyset (it never sends `cursor` unauth, which returns 403).
+  - For more reliable rate limits & normal cursor paging, create a **free** Bluesky account → Settings → **App passwords** (`https://bsky.app/settings/app-passwords`) → create app password → `.env`:
+    ```
+    BLUESKY_HANDLE=yourhandle.bsky.social
+    BLUESKY_APP_PASSWORD=xxxx-xxxx-xxxx-xxxx
+    ```
+  - These two values are masked in secret redaction and never logged. Both fields in `.env` are optional.
+- **Bounty shortlist (GitHub + Algora signals — human-only action):** keyless GitHub Issue Search runs ≤4 queries per run (15-min interval guard between runs) and writes to `manual_jobs` ONLY. Optional `GITHUB_TOKEN` in `.env` (a fine-grained/classic token with **NO write permissions** — public read only) raises GitHub search limits from ~10 to 30 req/min.
+  - **Important Algora note (verified Dec 2026):** Algora pivoted to engineering recruiting; its old public `/api/orgs/{org}/bounties` endpoints now 404 and its org pages show completed historical awards. So bounties (including Algora-funded ones) are found via GitHub Issue Search instead.
+  - **Human-only:** jobauto NEVER posts `/attempt` comments, NEVER opens PRs and NEVER cold-emails bounty orgs. Open `jobauto manual-apply --source bounty`, manually confirm the issue is still open & unclaimed, inspect open/competing PRs, then comment and submit your PR yourself.
+- **PrepNPlaced:** has no public API/RSS. A weekly reminder row is added automatically to `manual_jobs` so you check PrepNPlaced manually once a week (disable via `prepnplaced_reminder: false` in `config/feeds.yaml`). If you enable email alerts on PrepNPlaced, you can also ingest them via Gmail `Outreach/Alerts` (below).
+
 ## 6. Telegram approval bot (your phone approval gate)  [~5 min]
 1. In Telegram, message **@BotFather** → `/newbot` → copy token → `.env`: `TELEGRAM_BOT_TOKEN=...`
 2. Send **any message** (e.g. "hi") to your new bot in Telegram first (bots can't message you first).
@@ -71,6 +86,37 @@ Datagma runs only when Hunter Finder misses, hits its monthly cap, or has no key
 6. **Direct send mode (`SEND_MODE=send`):** approving sends via Gmail API immediately — only to `valid` verified addresses (unless catch-all explicitly released) and only up to `DAILY_SEND_CAP=10`/day.
 7. **Follow-ups are fail-closed:** without a valid Gmail token, `jobauto followups` **skips queueing** follow-ups (`unchecked` in output) rather than risk bumping someone who already replied or bounced. Always run `jobauto gmail-auth` before relying on automated follow-ups.
 
+## 7b. Gmail digest lane — label `Outreach/Alerts` (manual application ONLY, never scraped)  [~10 min one-time]
+This lane reads job-alert emails you already receive, extracts individual openings + apply links into `manual_jobs`, and never cold-emails them or spends finder/verifier/Gemini credits. **Indeed India is NEVER scraped** — it enters only through your own Gmail alerts.
+
+1. **Run `jobauto gmail-auth` first** (Step 7 above — scopes include `gmail.readonly`).
+2. **Create the label `Outreach/Alerts` in Gmail** (web UI → left sidebar → `More` → `Create new label`):
+   - Name it `Outreach` and, if you want it nested, create a sublabel `Alerts` under `Outreach` (Gmail's API name for that nested label is `Outreach/Alerts`, which matches automatically). A top-level label literally named `Outreach/Alerts` also matches.
+3. **Subscribe to alerts on each service's official website** (do this manually in your browser — these services have no public keyless feed):
+   - **YC Work at a Startup:** https://www.workatastartup.com → build profile / create job alert subscriptions for remote internships.
+   - **Wellfound:** https://wellfound.com → Saved searches / email alerts for remote software internships (compensation > $0 / paid).
+   - **MyInternships.in:** https://myinternships.in → subscribe to their email alerts/newsletter if offered for your preferred stack.
+   - **Instahyre:** https://instahyre.com → candidate profile job alerts (matches sent to your inbox).
+   - **Indeed India (Remote filter) — HIGH VOLUME for small Indian product startups:** https://in.indeed.com → search e.g. `software intern` / `python developer intern` / `node react intern` / `AI intern` with **Remote** filter selected → click **Get new jobs for this search by email** (alerts arrive from `@indeed.com` / `alerts@indeed.com`). Create 2–3 stack variations.
+   - **PrepNPlaced (optional email alerts):** turn on alert emails if their UI offers them (otherwise rely on the automatic weekly reminder row in `manual_jobs`).
+4. **Add Gmail filters to auto-label `Outreach/Alerts`** (Gmail ⚙️ → See all settings → Filters and Blocked Addresses → Create a new filter):
+   - Filter `from:` field with:
+     ```
+     from:(ycombinator.com OR workatastartup.com OR wellfound.com OR myinternships.in OR instahyre.com OR prepnplaced.com)
+     ```
+     → Create filter → check **Apply the label: Outreach/Alerts** (and optionally **Skip the Inbox (Archive it)** so alerts don't clutter your inbox) → Create filter (also tick **Also apply filter to matching conversations**).
+   - Second filter for **Indeed remote alerts** (`from:indeed.com` — includes `alerts@indeed.com`): same steps → apply label `Outreach/Alerts`.
+   - Optional LinkedIn job alerts (`from:linkedin.com` / `jobalerts-noreply@linkedin.com`) can also be labeled `Outreach/Alerts` (when label exists, **all** unread/new label messages are parsed, not just those senders).
+5. **Run & view:**
+   - Automatic on every `jobauto run` (non-dry-run), or on demand:
+     ```bash
+     jobauto manual-apply --refresh                 # pulls new Gmail digests + GitHub bounties + reminders now
+     jobauto manual-apply --source gmail            # view only Gmail alert rows
+     jobauto manual-apply --source gmail-indeed     # view only Indeed India remote alert jobs
+     ```
+   - What happens under the hood: code resolves label `Outreach/Alerts` via `GET /labels`, lists only that label's new messages (`labelIds` + incremental `after:` watermark in SQLite `kv`), makes **read-only** `GET` requests (never marks read, never modifies labels), dedupes jobs (`jk` for Indeed; tracking-stripped URL hash for others), and stores them in `manual_jobs` with verbatim apply links. You apply manually in your browser.
+   - `jobauto doctor` prints a `[✓]` when `Outreach/Alerts` exists on your Gmail account (or `[!]` with a reminder when the sender-domain fallback is active).
+
 ## 8. Resumes (PDFs are not in the repo)  [~1 min]
 Copy your two PDFs into `./resumes/` (or set `AI_RESUME_PATH` / `BACKEND_RESUME_PATH` in `.env` to full paths):
 - `ai-resume.pdf` (leads with AuditLens + Cuebolt)
@@ -79,7 +125,7 @@ Copy your two PDFs into `./resumes/` (or set `AI_RESUME_PATH` / `BACKEND_RESUME_
 Keep numbers in `config/profile.yaml` and your PDFs in sync. Cards and approval results warn you if the chosen resume PDF is missing on disk.
 
 ## 9. Watchlist & policies  [~5 min]
-- `config/watchlist.yaml` now includes verified company `domain:` fields for the 10 seed boards and deduplicates one slug per company. Edit/add your dream startups (`ats`, `slug`, `name`, `domain`). Slugs returning 404 warn and skip cleanly.
+- `config/watchlist.yaml` now includes verified company `domain:` fields for the seed boards and deduplicates one slug per company. Supported `ats` values: `greenhouse`, `lever`, `ashby`, `recruitee` (slug = subdomain without `.recruitee.com`), `smartrecruiters` (slug = exact company identifier such as `SmartRecruiters` or `BoschGroup`), `workable` (slug = account subdomain/slug). Edit/add your dream startups (`ats`, `slug`, `name`, `domain`). Slugs returning 404 warn and skip cleanly.
 - Review new `.env` policy knobs if you want stricter rules:
   - `REQUIRE_EXPLICIT_PAID_ON_JOBS=0` → set `1` to require explicit pay on job boards/ATS.
   - `PASTE_REQUIRE_STIPEND=0` → set `1` to require paid/stipend evidence on pasted LinkedIn/Wellfound posts (default uses Gemini `pay_status`, which already catches `"competitive stipend"`, `"₹25k/mo"`, etc.).

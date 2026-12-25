@@ -8,7 +8,10 @@ import logging
 import os
 import re
 
-from .base import fetch_json, fresh_lead, parse_iso_date, within_days
+import json
+from datetime import datetime, timezone
+
+from .base import fetch_json, fetch_text, fresh_lead, parse_iso_date, utc_now_iso, within_days
 from ..textutil import (
     canonical_company_domain, extract_emails, extract_outbound_domain, india_geo_local,
     is_blocked_domain, is_freemail, normalize_domain, strip_html,
@@ -63,8 +66,57 @@ def _geo_allowed(loc_text: str) -> bool:
     return india_geo_local(loc_text or "") is not False
 
 
-def fetch_remotive(params: dict, max_age_days: int = 21) -> list:
-    data = fetch_json("https://remotive.com/api/remote-jobs", params=params)
+def _positive_number(v) -> float:
+    try:
+        return float(str(v).replace(",", "").replace("$", "").strip() or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _poll_allowed(db, key: str, min_interval_seconds: float) -> bool:
+    """Persisted per-board poll cooldown (SQLite kv). No-op when db is None (pure/unit calls)."""
+    if db is None or min_interval_seconds <= 0:
+        return True
+    last = db.kv_get(f"board:last_poll:{key}", "")
+    if not last:
+        return True
+    try:
+        dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() >= float(min_interval_seconds)
+    except ValueError:
+        return True
+
+
+def _mark_polled(db, key: str) -> None:
+    if db is not None:
+        db.kv_set(f"board:last_poll:{key}", utc_now_iso())
+
+
+def fetch_remotive(params: dict, max_age_days: int = 21, *, db=None, url: str = "https://remotive.com/api/remote-jobs",
+                   max_daily_calls: int = 4, min_interval_seconds: float = 31) -> list:
+    """Remotive free API: delayed 24h, >2 req/min blocked -> <=4 calls/day local ledger + interval guard.
+
+    Attribution: source_url/application_link keep the Remotive listing URL and raw_text credits Remotive.
+    """
+    daily_key = f"remotive_calls_{datetime.now(timezone.utc).date().isoformat()}"
+    if db is not None:
+        try:
+            used = int(float(db.kv_get(daily_key, "0") or 0))
+        except ValueError:
+            used = 0
+        if used >= max(1, int(max_daily_calls or 4)):
+            log.info("remotive daily poll cap reached (%d/%d) — skipping until tomorrow", used, max_daily_calls)
+            return []
+    if not _poll_allowed(db, "remotive", min_interval_seconds):
+        log.info("remotive interval guard: polled < %.0fs ago — skipping this run", min_interval_seconds)
+        return []
+
+    if db is not None:
+        db.kv_incr(daily_key, 1)
+    _mark_polled(db, "remotive")
+    data = fetch_json(url or "https://remotive.com/api/remote-jobs", params=params)
     jobs = (data or {}).get("jobs", []) if isinstance(data, dict) else []
     out = []
     for j in jobs:
@@ -81,14 +133,15 @@ def fetch_remotive(params: dict, max_age_days: int = 21) -> list:
         geo_ok = _geo_allowed(loc)
         if not geo_ok:
             continue
-        text = f"{title}. {desc} | Location: {loc}"[:4000]
+        listing_url = j.get("url") or "https://remotive.com/remote-jobs"
+        text = f"{title}. {desc} | Location: {loc} | Source: Remotive listing ({listing_url})"[:4000]
         d = _company_domain(j.get("company_url") or "", html_desc, "", desc)
         emails = extract_emails(desc)
         out.append(fresh_lead(
             company=j.get("company_name") or "",
             domain=d,
             source="remotive",
-            source_url=j.get("url") or "",
+            source_url=listing_url,
             application_link=j.get("url") or "",
             role=title,
             raw_text=text,
@@ -101,13 +154,29 @@ def fetch_remotive(params: dict, max_age_days: int = 21) -> list:
     return out
 
 
-def fetch_jobicy(params: dict, max_age_days: int = 14) -> list:
-    data = fetch_json("https://jobicy.com/api/v2/remote-jobs", params=params)
+def fetch_jobicy(params: dict, max_age_days: int = 14, *, db=None, url: str = "https://jobicy.com/api/v2/remote-jobs",
+                 min_interval_minutes: float = 60, intern_only: bool = True) -> list:
+    """Jobicy keyless API: poll at most once/hour (persisted kv guard), internship-filtered, Jobicy link kept.
+
+    tag=internship on Jobicy still returns full-time roles live — jobTypeSlugs/jobType or title must confirm intern.
+    """
+    if not _poll_allowed(db, "jobicy", float(min_interval_minutes or 60) * 60.0):
+        log.info("jobicy 1-hour poll guard active — skipping HTTP request this run")
+        return []
+    _mark_polled(db, "jobicy")
+    data = fetch_json(url or "https://jobicy.com/api/v2/remote-jobs", params=params)
     jobs = (data or {}).get("jobs", []) if isinstance(data, dict) else []
     out = []
     for j in jobs:
         title = j.get("jobTitle") or ""
         if excluded_board_title(title) or str(j.get("jobLevel") or "").lower() in ("senior", "director", "executive", "vp"):
+            continue
+        jtypes = j.get("jobTypeSlugs") or j.get("jobType") or []
+        if isinstance(jtypes, str):
+            jtypes = [jtypes]
+        type_text = " ".join(str(t).lower() for t in jtypes)
+        is_intern = ("intern" in type_text) or bool(re.search(r"\bintern(?:ship)?\b", title, re.I))
+        if intern_only and not is_intern:
             continue
         pub = parse_iso_date(j.get("pubDate") or j.get("jobPubDate"))
         if not within_days(pub, max_age_days):
@@ -117,14 +186,22 @@ def fetch_jobicy(params: dict, max_age_days: int = 14) -> list:
             continue
         html_desc = j.get("jobDescription") or j.get("jobExcerpt") or ""
         desc = strip_html(html_desc)
-        salary = str(j.get("annualSalaryMin") or j.get("salary") or "")
-        text = f"{title}. {desc} | Geo: {geo} | Salary: {salary}"[:4000]
+        salary_min = _positive_number(j.get("annualSalaryMin") or j.get("salaryMin"))
+        salary_max = _positive_number(j.get("annualSalaryMax") or j.get("salaryMax"))
+        cur = str(j.get("salaryCurrency") or "").strip()
+        salary_txt = ""
+        if salary_min > 0 or salary_max > 0:
+            lo, hi = (f"{salary_min:,.0f}" if salary_min else ""), (f"{salary_max:,.0f}" if salary_max else "")
+            salary_txt = f"{cur} {lo}-{hi} per year".replace(" -", " ").strip()
+        listing_url = j.get("url") or ""
+        salary_part = f" | Salary: {salary_txt}" if salary_txt else ""  # never render $0 salary as pay evidence
+        text = (f"{title}. {desc} | Geo: {geo}{salary_part} | Source: Jobicy listing ({listing_url})")[:4000]
         emails = extract_emails(desc)
         out.append(fresh_lead(
             company=j.get("companyName") or "",
             domain=_company_domain(j.get("companyUrl") or "", html_desc, "", desc),
             source="jobicy",
-            source_url=j.get("url") or "",
+            source_url=listing_url,
             application_link=j.get("url") or "",
             role=title,
             raw_text=text,
@@ -132,20 +209,22 @@ def fetch_jobicy(params: dict, max_age_days: int = 14) -> list:
             remote=True,
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
-            stipend_signal=bool(salary.strip("0$ ").strip()),
-            intern=True if re.search(r"intern", title, re.I) else False,
+            stipend_signal=bool(salary_txt),
+            intern=True if is_intern else False,
         ))
     return out
 
 
-def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21) -> list:
-    data = fetch_json("https://remoteok.com/api", timeout=30)
+def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21, *, url: str = "https://remoteok.com/api") -> list:
+    """RemoteOK API: index 0 is a legal notice -> slice data[1:]; salary_min=0 is NOT paid evidence."""
+    data = fetch_json(url or "https://remoteok.com/api", timeout=30)
     if not isinstance(data, list):
         return []
+    items = data[1:] if (data and isinstance(data[0], dict) and (data[0].get("legal") or "last_updated" in data[0])) else data
     tags = {t.lower() for t in (tag_filter or [])}
     out = []
-    for j in data:
-        if not isinstance(j, dict) or j.get("legal"):  # skip the legal notice element
+    for j in items:
+        if not isinstance(j, dict) or j.get("legal"):  # skip the legal notice element defensively too
             continue
         job_tags = {str(t).lower() for t in (j.get("tags") or [])}
         title = (j.get("position") or j.get("role") or "")
@@ -162,21 +241,22 @@ def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21) -> list:
             continue
         html_desc = j.get("description") or ""
         desc = strip_html(html_desc)
-        salary_min = j.get("salary_min") or 0
+        salary_min = _positive_number(j.get("salary_min"))
+        listing_url = j.get("url") or ""
         emails = extract_emails(desc)
         out.append(fresh_lead(
             company=j.get("company") or "",
             domain=_company_domain("", html_desc, "", desc),
             source="remoteok",
-            source_url=j.get("url") or j.get("apply_url") or "",
-            application_link=j.get("apply_url") or j.get("url") or "",
+            source_url=listing_url or (j.get("apply_url") or ""),
+            application_link=j.get("apply_url") or listing_url or "",
             role=title,
-            raw_text=f"{title}. {desc} | Location: {loc} | Tags: {' '.join(sorted(job_tags))}"[:4000],
+            raw_text=f"{title}. {desc} | Location: {loc} | Tags: {' '.join(sorted(job_tags))} | Source: RemoteOK listing ({listing_url})"[:4000],
             pub_date=pub,
             remote=True,
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
-            stipend_signal=bool(salary_min and str(salary_min) != "0") or ("stipend" in haystack.lower()),
+            stipend_signal=bool(salary_min > 0) or ("stipend" in haystack.lower()),
         ))
     return out
 
@@ -409,26 +489,248 @@ def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
     return out
 
 
-def fetch_boards(cfg: dict, max_age_days: int | None = None) -> list:
+# ---------------- WeWorkRemotely (RSS only) ----------------
+DEFAULT_WWR_FEEDS = [
+    "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+    "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
+    "https://weworkremotely.com/remote-jobs.rss",
+]
+_WWR_ENTRY_RE = re.compile(r"\b(intern(?:ship)?s?|junior|jr\.?|entry[- ]level|graduate|fresher)\b", re.I)
+
+
+def fetch_weworkremotely(cfg: dict | list | None = None, max_age_days: int = 21) -> list:
+    """WeWorkRemotely RSS poller with WWR attribution links kept verbatim.
+
+    NOTE: category feeds MUST live under /categories/...rss (bare /remote-...rss returns HTTP 500 on WWR).
+    """
+    from .rss import _items  # reuse sanitized RSS/Atom parser
+
+    if isinstance(cfg, list):
+        urls, entry_only, max_items = cfg, True, 60
+    else:
+        cfg = cfg or {}
+        urls = cfg.get("urls") or DEFAULT_WWR_FEEDS
+        entry_only = bool(cfg.get("entry_only", True))
+        max_items = int(cfg.get("max_items", 60) or 60)
+
+    out, seen = [], set()
+    for feed_url in urls:
+        xml = fetch_text(str(feed_url), timeout=30)
+        if not xml:
+            continue
+        taken = 0
+        for it in _items(xml):
+            if taken >= max_items:
+                break
+            link = (it.get("link") or "").strip()  # WWR attribution link — keep verbatim (UTMs & all)
+            raw_title = (it.get("title") or "").strip()
+            if not link or not raw_title or link in seen:
+                continue
+            if ": " in raw_title:
+                company, role = (x.strip() for x in raw_title.split(": ", 1))
+            else:
+                company, role = "", raw_title
+            if excluded_board_title(role):
+                continue
+            if entry_only and not _WWR_ENTRY_RE.search(role):
+                continue
+            pub = it.get("date") or ""
+            if not within_days(pub, max_age_days):
+                continue
+            html_desc = it.get("desc") or ""
+            desc = strip_html(html_desc)
+            if not _geo_allowed(desc[:1800]):
+                continue
+            # Company URL block in WWR description (<strong>URL:</strong> <a href="...">) preferred
+            d = ""
+            m = re.search(r"URL:\s*(?:</strong>|</b>)?\s*<a[^>]+href=[\"']([^\"']+)[\"']", html_desc, re.I)
+            if m:
+                d = _domain_from(m.group(1))
+            if not d:
+                d = _company_domain("", html_desc, "", desc)
+            if d and "weworkremotely" in d:
+                d = ""
+            seen.add(link)
+            taken += 1
+            out.append(fresh_lead(
+                company=company,
+                domain=d,
+                source="weworkremotely",
+                source_url=link,
+                application_link=link,  # attribution link back to WeWorkRemotely
+                role=role,
+                raw_text=f"{role}. {desc[:3000]} | Source: WeWorkRemotely listing ({link})"[:4000],
+                pub_date=pub,
+                remote=True,
+                stipend_signal=bool(re.search(r"(?:\$|₹|EUR|USD)\s?\d[\d,]{2,}", desc[:2000], re.I)),
+                intern=bool(re.search(r"intern", role, re.I)),
+            ))
+    return out
+
+
+# ---------------- HireDoor (India internships, public HTML RSC payload) ----------------
+_HIREDOR_TECH_RE = re.compile(
+    r"\b(software|sde|engineer(?:ing)?|backend|back-end|frontend|front-end|full\s*stack|fullstack|devops|sre|"
+    r"cloud|ai\b|ml\b|machine\s+learning|artificial\s+intelligence|data\s+(?:science|analyst|engineer|analytics)|"
+    r"python|node|react|java|typescript|javascript|c\+\+|golang|\bgo\b|cyber|security|qa\b|testing|rag|llm)\b", re.I)
+
+
+def _extract_hiredoor_items(html: str) -> list[dict]:
+    """Extract job objects embedded in Next.js RSC script strings on public /jobs/remote HTML (robots Allow: /)."""
+    if not html:
+        return []
+    unesc = html.replace('\\"', '"').replace("\\n", " ")
+    items, seen = [], set()
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r'\{\s*"id"\s*:\s*"[0-9a-fA-F-]{36}"', unesc):
+        try:
+            obj, _ = decoder.raw_decode(unesc[m.start():])
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("title") and obj.get("id") and obj["id"] not in seen:
+            seen.add(obj["id"])
+            items.append(obj)
+    return items
+
+
+def fetch_hiredoor(cfg: dict | None = None, max_age_days: int = 30) -> list:
+    """HireDoor (hiredoor.in) remote internships with explicit stipends/apply links.
+
+    Uses public /jobs/remote HTML (allowed by robots.txt; /api/ is Disallow in robots.txt and not used).
+    Never treats hiredoor.in / unstop.com / ATS hosts as company domains. Preserves applicationLink verbatim.
+    """
+    cfg = cfg or {}
+    base = str(cfg.get("base_url") or "https://hiredoor.in").rstrip("/")
+    pages = max(1, min(int(cfg.get("pages", 3) or 3), 5))
+    internships_only = bool(cfg.get("internships_only", True))
+    tech_only = bool(cfg.get("tech_only", True))
+
+    raw, seen_ids = [], set()
+    for page in range(1, pages + 1):
+        html = fetch_text(f"{base}/jobs/remote", params={"page": page}, timeout=25)
+        if not html:
+            break
+        items = _extract_hiredoor_items(html)
+        new_n = 0
+        for j in items:
+            if j["id"] in seen_ids:
+                continue
+            seen_ids.add(j["id"])
+            raw.append(j)
+            new_n += 1
+        if not items or new_n == 0:
+            break
+
+    out = []
+    for j in raw:
+        title = str(j.get("title") or "").strip()
+        if excluded_board_title(title):
+            continue
+        if str(j.get("status") or "active").lower() not in ("active", "open", "published"):
+            continue
+        is_intern = ("intern" in str(j.get("jobType") or "").lower()) or bool(re.search(r"\bintern", title, re.I))
+        if internships_only and not is_intern:
+            continue
+        is_remote = bool(j.get("remote")) or str(j.get("workMode") or "").strip().lower() == "remote"
+        if not is_remote:
+            continue
+        india_elig = j.get("indiaEligibility")
+        if india_elig is False or str(india_elig).strip().lower() in ("false", "ineligible", "no"):
+            continue
+        if tech_only:
+            skills_str = " ".join(str(s) for s in (j.get("skills") or []) if s)
+            hay = f"{title} {j.get('category') or ''} {skills_str} {j.get('vertical') or ''}".lower()
+            if str(j.get("vertical") or "").lower() != "tech" and not _HIREDOR_TECH_RE.search(hay):
+                continue
+        loc = str(j.get("location") or "Remote")
+        if not _geo_allowed(loc):
+            continue
+        pub = parse_iso_date(j.get("postedAt") or j.get("createdAt"))
+        if pub and not within_days(pub, max_age_days):
+            continue
+
+        app_link = str(j.get("applicationLink") or "").strip()  # VERBATIM
+        slug = str(j.get("slug") or "").strip()
+        listing_url = f"{base}/jobs/{slug}" if slug else app_link
+        domain = _domain_from(str(j.get("companyWebsite") or ""))
+        if not domain and app_link:
+            app_host = normalize_domain(app_link)
+            if app_host and app_host != normalize_domain(base):
+                domain = _domain_from(app_link) if not _is_board_or_ats(app_link) else ""
+        about = str(j.get("companyAbout") or "")
+        emails = extract_emails(about)
+
+        salary_text = ""
+        pay_min = _positive_number(j.get("payMin"))
+        pay_max = _positive_number(j.get("payMax"))
+        sal_raw = str(j.get("salary") or "").strip()
+        if pay_min > 0 or pay_max > 0:
+            cur = str(j.get("payCurrency") or "").strip()
+            period = str(j.get("payPeriod") or "").strip()
+            salary_text = f"{cur} {pay_min:,.0f}-{pay_max:,.0f} {period}".replace("-0", "").replace("  ", " ").strip()
+        elif sal_raw and sal_raw.lower() not in ("not disclosed", "n/a", "na", "0") and re.search(r"\d", sal_raw):
+            salary_text = sal_raw
+
+        skills_str = ", ".join(str(s) for s in (j.get("skills") or [])[:8] if s)
+        salary_part = f" | Stipend/Salary: {salary_text}" if salary_text else " | Stipend: not disclosed"
+        text = (f"{title} at {j.get('company') or ''}. Internship, Remote. Location: {loc}. Skills: {skills_str}.{salary_part}"
+                + (f" | About: {strip_html(about)[:600]}" if about else ""))[:4000]
+        out.append(fresh_lead(
+            company=str(j.get("company") or ""),
+            domain=domain,
+            source="hiredoor",
+            source_url=listing_url,
+            application_link=app_link or listing_url,
+            role=title,
+            raw_text=text,
+            pub_date=pub,
+            remote=True,
+            contact_email=emails[0] if emails else "",
+            candidate_emails=emails[:5],
+            stipend_signal=bool(salary_text),
+            intern=True if is_intern else False,
+            lane="cold",
+        ))
+    return out
+
+
+def fetch_boards(cfg: dict, max_age_days: int | None = None, db=None) -> list:
+    cfg = cfg or {}
     out = []
     age = max_age_days or 30
 
     def run(name, fn):
         try:
             leads = fn()
-            log.info("board %-10s -> %d leads", name, len(leads))
+            log.info("board %-14s -> %d leads", name, len(leads))
             out.extend(leads)
         except Exception as e:  # noqa: BLE001
             log.warning("board %s failed: %s (continuing)", name, type(e).__name__)
 
     if cfg.get("remotive", {}).get("enabled", True):
-        run("remotive", lambda: fetch_remotive(cfg.get("remotive", {}).get("params", {"search": "intern", "limit": 50}), age))
+        rcfg = cfg.get("remotive", {})
+        run("remotive", lambda: fetch_remotive(
+            rcfg.get("params", {"search": "intern", "limit": 50}), age, db=db,
+            url=rcfg.get("url") or "https://remotive.com/api/remote-jobs",
+            max_daily_calls=int(rcfg.get("max_daily_calls", 4) or 4),
+            min_interval_seconds=float(rcfg.get("min_interval_seconds", 31) if rcfg.get("min_interval_seconds") is not None else 31)))
     if cfg.get("jobicy", {}).get("enabled", True):
-        run("jobicy", lambda: fetch_jobicy(cfg.get("jobicy", {}).get("params", {"count": 50, "tag": "internship"}), min(age, 14)))
+        jcfg = cfg.get("jobicy", {})
+        run("jobicy", lambda: fetch_jobicy(
+            jcfg.get("params", {"count": 50, "tag": "internship"}), min(age, 14), db=db,
+            url=jcfg.get("url") or "https://jobicy.com/api/v2/remote-jobs",
+            min_interval_minutes=float(jcfg.get("min_interval_minutes", 60) or 60),
+            intern_only=bool(jcfg.get("intern_only", True))))
     if cfg.get("remoteok", {}).get("enabled", True):
-        run("remoteok", lambda: fetch_remoteok(cfg.get("remoteok", {}).get("tag_filter", ["intern", "stipend"]), age))
+        rkcfg = cfg.get("remoteok", {})
+        run("remoteok", lambda: fetch_remoteok(
+            rkcfg.get("tag_filter", ["intern", "stipend"]), age, url=rkcfg.get("url") or "https://remoteok.com/api"))
     if cfg.get("arbeitnow", {}).get("enabled", True):
         run("arbeitnow", lambda: fetch_arbeitnow(cfg.get("arbeitnow", {}).get("pages", 2), age))
     if cfg.get("himalayas", {}).get("enabled", True):
         run("himalayas", lambda: fetch_himalayas(cfg.get("himalayas", {}).get("params"), age))
+    if cfg.get("weworkremotely", {}).get("enabled", True):
+        run("weworkremotely", lambda: fetch_weworkremotely(cfg.get("weworkremotely", {}), min(age, 45)))
+    if cfg.get("hiredoor", {}).get("enabled", True):
+        run("hiredoor", lambda: fetch_hiredoor(cfg.get("hiredoor", {}), age))
     return out

@@ -42,7 +42,8 @@ from .textutil import (
 
 log = logging.getLogger("jobauto.pipeline")
 
-JOB_LIKE = {"remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "hn-whohiring"}
+JOB_LIKE = {"remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "hn-whohiring",
+            "weworkremotely", "hiredoor", "bluesky"}
 PASTE_LIKE = {"linkedin", "wellfound", "paste"}
 
 
@@ -844,6 +845,8 @@ def _update_watermarks(settings, db: Database, health: dict) -> None:
         db.set_watermark("boards", now_iso)
     if health.get("ats-watchlist", True):
         db.set_watermark("ats-watchlist", now_iso)
+    if health.get("bluesky"):
+        db.set_watermark("bluesky", now_iso)
     for key, ok in (health or {}).items():
         if ok and (key.startswith("rss:") or key.startswith("launch:")):
             db.set_watermark(key, now_iso)
