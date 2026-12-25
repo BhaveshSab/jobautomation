@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jobautomation"
+version = "1.0.0"
+description = "Personal $0-cost outreach automation: finds remote, paid internship/job leads across YC, HN, remote boards, funded startups, ATS watchlists and LinkedIn/Wellfound posts; drafts hyper-personalised emails with Gemini free tier; human-approves every send."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "requests>=2.31",
+    "dnspython>=2.4",
+    "PyYAML>=6.0",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+jobauto = "jobautomation.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

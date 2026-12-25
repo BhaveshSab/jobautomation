@@ -1,0 +1,8 @@
+services:
+  jobauto:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data          # SQLite lives here (gitignored)
+      - ./resumes:/app/resumes:ro # your resume PDFs, read-only
+    working_dir: /app

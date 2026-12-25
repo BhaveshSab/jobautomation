@@ -1,0 +1,7 @@
+.git
+.venv
+__pycache__
+*.db
+.env
+resumes/*.pdf
+tests
