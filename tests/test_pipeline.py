@@ -123,6 +123,7 @@ def test_daily_cap_respected(settings, db, monkeypatch):
 
 
 def test_low_score_dropped_after_site_fetch(settings, db, monkeypatch):
+    settings.score_threshold = 70  # pin scenario threshold explicitly (default is now 50)
     _mock_all(monkeypatch)
     site_fetches = []
     monkeypatch.setattr(pl, "fetch_site_text_detailed",
