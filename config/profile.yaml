@@ -60,12 +60,12 @@ resume_facts: |
 
 templates: |
   --- TEMPLATE 1: Recently Funded Startup (Inc42 / YourStory / Funding RSS) ---
-  Subject: {{company}} {{round}} — {{short_relevant_hook}} (e.g., Kiteflow seed — audit automation intern)
+  Subject: {{company}} {{round}} — {{short_relevant_hook}} (proper Title Case, e.g. WealthQ Seed — Backend Engineering Intern)
   Hi {{first_name}},
-  Saw {{company}} raised {{round_detail}} to tackle {{specific_problem_from_site}}.
-  I'm a remote backend & AI engineer (3rd-year B.Tech, PEC Chandigarh; previously interned remotely at Kagnus building an ERP capstone). On the same problem space, I built {{matched_project_name}} — {{matched_project_one_liner}}.
-  If you're opening a paid remote intern slot as you scale engineering after the round, I'd be glad to help ship {{concrete_area_they_need}}. Happy to send my resume PDF, or you can see my work at {{single_link}}.
-  Worth a quick reply?
+  Saw {{company}}'s {{round_amount}} round led by {{lead_investor}} to {{specific_problem_or_mission_from_site}}.
+  I'm a 3rd-year EE student at PEC Chandigarh (previously a remote backend intern at Kagnus). For similar {{relevant_problem_quality}}, I built {{matched_project_name}}—{{matched_project_one_liner}}.
+  If you're opening a paid remote intern slot as engineering scales, I'd love to help ship {{concrete_area_they_need}}. Live build: {{single_link_full_https}}
+  Open to a quick chat—or want me to send my resume PDF over?
   Bhavesh Sabnani
 
   --- TEMPLATE 2: Product Hunt / Show HN Launch (Founders Watching Their Inbox) ---
@@ -112,7 +112,7 @@ routing_rules: |
      - Never use fake praise like "Congrats on the funding!" or "I was amazed". Ground every claim (funding round amount/stage, launch detail, posted role, metrics) in the provided context/facts — never invent a round, feature, customer, or number.
      - NEVER claim traditional ML model-training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation).
      - Keep the Kagnus ERP internship phrasing from the templates ("previously interned remotely at Kagnus building an ERP capstone" in T1; "Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks." in T3). Do not add invented client names.
-     - Plain text only (plain line breaks as in templates are fine, NO markdown bold/bullets), 1 link maximum in body (the {{single_link}}), 115–170 words for cold emails across 10–14 short lines (blank lines between short paragraphs). First line after the greeting must hook the reader with a specific, concrete detail from their round/product/post tied to a real metric of Bhavesh's work — never generic praise or filler.
+     - Plain text only (plain line breaks as in templates are fine, NO markdown bold/bullets), 1 link maximum in body (the {{single_link}}). Template 1 (funded startups) MUST stay compact (~80–115 words, exact single-newline 6-line layout of Template 1 — do NOT stretch it to 10–14 lines). Templates 2/3 and LinkedIn posts use 115–170 words across 10–14 short lines (blank lines between short paragraphs). First line after the greeting must hook with the specific round/product/post detail — never generic praise or filler.
      - Subject under 50 characters (max 58), in proper Title Case / natural capitalization: ALWAYS capitalize the first letter, company name, project names, and role keywords (e.g. "Backend Engineering Intern", "Seed") — NEVER write an all-lowercase subject. No "Re:", no exclamation marks, no ALL-CAPS words. For Template 2, hard cap <=50 characters.
      - Cold email sign-off is exactly "Bhavesh Sabnani" with no footer links. Day-4 follow-up sign-off is "Bhavesh".
      - If the company/post doesn't look like a genuine remote, paid internship/hire signal, return fit="skip".

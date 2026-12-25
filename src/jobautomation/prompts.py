@@ -61,9 +61,24 @@ def build_draft_prompt(lead, profile: dict) -> str:
         mode_block = _LINKEDIN_RULES
     elif mode == "funding":
         mode_block = (
-            "Use TEMPLATE 1 (Recently Funded Startup) strictly — this lead is a dated funding announcement "
-            "(Inc42 / YourStory / funding RSS). Ground the round detail ONLY in the Funding / why-now facts above "
-            "(never invent an amount or stage not stated; use the stated round/stage summary)."
+            "Use TEMPLATE 1 (Recently Funded Startup) strictly — this lead is a dated funding announcement. "
+            "Mirror this exact structure and tone verbatim (single line breaks between the 6 lines, NO extra paragraphs, "
+            "NO blank-line stretching):\n"
+            "Hi <first>,\n"
+            "Saw <Company>'s <round amount, e.g. Rs 22 crore> round led by <lead investor> to <specific mission/problem from facts>.\n"
+            "I'm a 3rd-year EE student at PEC Chandigarh (previously a remote backend intern at Kagnus). For similar <relevant problem quality>, "
+            "I built <Project>—<verified one-liner with real metrics>.\n"
+            "If you're opening a paid remote intern slot as engineering scales, I'd love to help ship <2–3 concrete things relevant to them>. "
+            "Live build: <full https:// link of matched project>\n"
+            "Open to a quick chat—or want me to send my resume PDF over?\n"
+            "Bhavesh Sabnani\n"
+            "Rules: Ground round amount, investor, and mission ONLY in the facts above (never invent amounts or investors; if lead investor "
+            "is not stated, drop 'led by ...' naturally: 'Saw <Company>'s <round> to <mission>.'). Use the em-dash '—' with NO spaces in "
+            "'<Project>—<one-liner>' and 'chat—or', and use em-dash '—' (or hyphen) cleanly without awkward spacing. "
+            "Output 'Live build: https://...' EXACTLY as above (use 'Code: https://github.com/...' only if linking a GitHub repo instead of a live site) "
+            "and the EXACT CTA 'Open to a quick chat—or want me to send my resume PDF over?' verbatim (even though a PDF is also attached). "
+            "Body must be 80–115 words. For non-backend roles/tracks (ai/devops/frontend), you may adapt '(previously a remote backend intern at Kagnus)' "
+            "to '(previously a remote intern at Kagnus)' and 'backend intern' accordingly, keeping the exact layout."
         )
     elif mode == "launch":
         mode_block = (
@@ -85,6 +100,18 @@ def build_draft_prompt(lead, profile: dict) -> str:
             "structure: matched project one-liner, availability for a paid remote SWE/AI internship (Summer 2027), single link."
         )
 
+    if mode == "funding":
+        length_and_cta_rules = (
+            "- LENGTH & HOOK FOR TEMPLATE 1: 80–115 words total, exact 6 single-newline lines shown in the template mode block above. "
+            "Line 2 ('Saw ...') is the hook — specific round amount + lead investor + mission in one tight sentence, no filler."
+        )
+    else:
+        length_and_cta_rules = (
+            "- RESUME ATTACHMENT NOTE: the role-matched resume PDF is ALREADY ATTACHED to this email. Where a template says 'Happy to send my resume PDF' or 'want me to send my resume PDF over?', keep the natural template spirit but phrase it so it also makes sense with the PDF attached (e.g. 'I've attached my resume PDF, and you can see my work at <link>').\n"
+            "- LENGTH, LINE BREAKS & HOOK (IMPORTANT): Body MUST be 115–170 words, formatted as 10–14 short, punchy lines separated by newlines (use a blank line between short 1–2 line paragraphs so it breathes on mobile and desktop — never one dense wall of text). Plain text only, no markdown asterisks or bullets.\n"
+            "- HOOK HARD RULE: the very first line right after the greeting must hook the reader immediately — combine a concrete, non-generic detail from their launch / post / role with the most relevant outcome Bhavesh has built (using a real metric from facts above). Then expand the template's middle section with 3–5 concrete, high-signal lines (what Bhavesh already built that maps to their exact problem, 2–3 specific things he could ship for them in the first 2–4 weeks, and why his UTC+05:30 remote overlap + college schedule works). Never pad with filler, fake praise, or generic self-descriptions; every line must carry new information. Keep the template's overall arc and close with a crisp, low-friction question before the sign-off."
+        )
+
     common_rules = f"""
 PRE-DRAFT LEGITIMACY CHECK (MANDATORY — DO THIS BEFORE WRITING ANY EMAIL):
 - First, silently verify from the snippet and company site excerpt above that this company is a real software/product startup and the opportunity is a genuine role — NOT a scam, MLM/pyramid/referral-chain scheme, pay-to-apply scheme, candidate-paid training/course/certificate program disguised as an internship, unpaid internship, or gig-bait promising things like "write up to 10k per month", "earn up to ₹X/month from your phone", typing/ad-click tasks, or crypto deposit-to-earn tasks.
@@ -99,11 +126,9 @@ FILLING PLACEHOLDERS & HARD RULES:
   - "devops": DevOps / SRE / cloud / platform / infra / CI-CD roles or dev-infra startups -> AssetFlow infra one-liner.
   - "frontend": frontend / React / TypeScript UI roles or UI devtool startups -> VendorBridge UI or AssetFlow UI one-liner.
   Use ONLY facts and metrics from the profile facts / one-liner library above — NEVER invent metrics, customers, or numbers. NEVER claim traditional ML model-training experience.
-- Use ONE real link matching the project you lead with (bhaveshsabnani.tech/auditlens for AuditLens, vendor-bridge-kagnus.vercel.app for VendorBridge, github.com/BhaveshSab/assetflow for AssetFlow, github.com/BhaveshSab for Cuebolt/general) wherever the template calls for a single link. Put NO other links or site footers in the email — just that one link plus the sign-off. Sign off EXACTLY as 'Bhavesh Sabnani' (no extra links after it).
-- RESUME ATTACHMENT NOTE: the role-matched resume PDF is ALREADY ATTACHED to this email. Where a template says 'Happy to send my resume PDF' or 'want me to send my resume PDF over?', keep the natural template spirit but phrase it so it also makes sense with the PDF attached (e.g. 'I've attached my resume PDF, and you can see my work at <link>').
+- Use ONE real link matching the project you lead with (https://bhaveshsabnani.tech/auditlens for AuditLens, https://vendor-bridge-kagnus.vercel.app for VendorBridge, https://github.com/BhaveshSab/assetflow for AssetFlow, https://github.com/BhaveshSab for Cuebolt/general) wherever the template calls for a single link (full https:// URL). Put NO other links or site footers in the email — just that one link plus the sign-off. Sign off EXACTLY as 'Bhavesh Sabnani' (no extra links after it).
+{length_and_cta_rules}
 - Subject under 50 characters (absolute max 58), written in proper Title Case / natural capitalization — ALWAYS capitalize the first letter of the subject, the company name, project names, and role keywords (e.g. 'Backend Engineering Intern', 'SWE Intern', 'AI Intern', 'Seed'). NEVER output an all-lowercase subject like 'wealthq seed — backend engineering intern'. Good examples: 'WealthQ Seed — Backend Intern', 'Full Stack AI Intern — AuditLens'. No 'Re:' prefix, no exclamation marks, no ALL-CAPS words.
-- LENGTH, LINE BREAKS & HOOK (IMPORTANT): Body MUST be 115–170 words, formatted as 10–14 short, punchy lines separated by newlines (use a blank line between short 1–2 line paragraphs so it breathes on mobile and desktop — never one dense wall of text). Plain text only, no markdown asterisks or bullets.
-- HOOK HARD RULE: the very first line right after the greeting must hook the reader immediately — combine a concrete, non-generic detail from their funding news / launch / post with the most relevant outcome Bhavesh has built (using a real metric from facts above). Then expand the template's middle section with 3–5 concrete, high-signal lines (what Bhavesh already built that maps to their exact problem, 2–3 specific things he could ship for them in the first 2–4 weeks, and why his UTC+05:30 remote overlap + college schedule works). Never pad with filler, fake praise, or generic self-descriptions; every line must carry new information. Keep the template's overall arc and close with a crisp, low-friction question before the sign-off.
 - Output "fit": match the chosen track ("ai", "backend", "devops", or "frontend"), or "skip" if legitimacy check failed or non-software/non-fit.
 - Output STRICT JSON with exactly these keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.
 """

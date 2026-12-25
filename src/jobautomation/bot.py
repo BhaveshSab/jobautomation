@@ -257,20 +257,25 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
             time.sleep(5)
             continue
         for upd in updates or []:
+            offset = int(upd["update_id"]) + 1
             try:
-                offset = int(upd["update_id"]) + 1
-                db.kv_set("telegram_bot:offset", str(offset))
                 msg = upd.get("message") or {}
                 chat_id = str((msg.get("chat") or {}).get("id") or "")
                 if not chat_id or chat_id != str(settings.telegram_chat_id):
                     log.info("ignoring message from non-owner chat_id=%s", chat_id)
-                    continue
-                text = msg.get("text") or ""
-                if text:
-                    handle_text_message(text, settings, db, bot)
+                else:
+                    text = msg.get("text") or ""
+                    if text:
+                        handle_text_message(text, settings, db, bot)
             except Exception as e:  # noqa: BLE001
                 log.exception("update handling failed")
                 try:
                     send_msg(bot, f"⚠️ Could not process that message ({type(e).__name__}). Please try again.")
+                except Exception:  # noqa: BLE001
+                    pass
+            finally:
+                # Persist offset AFTER processing so a crash mid-draft never silently drops the user's link
+                try:
+                    db.kv_set("telegram_bot:offset", str(offset))
                 except Exception:  # noqa: BLE001
                     pass

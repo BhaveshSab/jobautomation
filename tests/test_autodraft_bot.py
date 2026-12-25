@@ -35,6 +35,20 @@ def test_validate_draft_accepts_title_case_subject():
     assert out["subject"] == GOOD["subject"] and out["resume_track"] == "backend"
 
 
+def test_funding_prompt_uses_new_compact_template_one():
+    from jobautomation.prompts import build_draft_prompt
+    import yaml
+    prof = yaml.safe_load(open("config/profile.yaml", encoding="utf-8"))
+    lead = Lead(company="WealthQ", source="rss:Entrackr", funded=True, funding_stage="seed",
+                funding_summary="WealthQ raises Rs 22 Cr led by Chiratae Ventures", role="Remote intern")
+    p = build_draft_prompt(lead, prof)
+    assert "Open to a quick chat—or want me to send my resume PDF over?" in p
+    assert "Live build:" in p and "80–115 words" in p
+    assert "Body MUST be 115–170 words" not in p  # compact layout overrides generic long rule
+    role_p = build_draft_prompt(Lead(company="RoleCo", source="remotive", role="Backend Intern"), prof)
+    assert "Body MUST be 115–170 words" in role_p
+
+
 # --------------------- 2) Gmail MIME + ensure_gmail_draft (never sends) ---------------------
 def test_mime_omits_to_header_when_blank():
     msg = gm._build_mime("", "Subject here", "Body\nBhavesh", None)
