@@ -1,0 +1,111 @@
+# ============================================================================
+# Bhavesh Sabnani — candidate profile used by the drafting engine.
+# Numbers match the Dec 25 versions (the newer resume facts). If your PDFs
+# change, UPDATE THIS FILE so the email matches the attachment.
+# ============================================================================
+candidate:
+  name: "Bhavesh Sabnani"
+  sign_off: "Bhavesh"
+  college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (graduating May 2028, GPA 7.69/10)"
+  prior_internship: "Full Stack Developer Intern at Kagnus Engineering Network (remote, Oct-Nov 2026)"
+  links:
+    - "bhaveshsabnani.tech"
+    - "github.com/BhaveshSab"
+    - "vendor-bridge-kagnus.vercel.app"
+    - "bhaveshsabnani.tech/auditlens"
+  certifications:
+    - "Microsoft Certified SQL AI Developer (DP-800)"
+    - "Redis Associate Developer"
+    - "Oracle Agentic AI Foundations Associate"
+    - "NPTEL Modern C++ Elite (Top 5% of 26,183)"
+    - "250+ LeetCode (C++)"
+
+resume_facts: |
+  CANDIDATE PROFILE:
+  - Name: Bhavesh Sabnani (sign off as "Bhavesh")
+  - College: 3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (graduating May 2028, GPA 7.69/10)
+  - Prior Internship: Full Stack Developer Intern at Kagnus Engineering Network (remote, Oct-Nov 2026)
+  - Certifications: Microsoft Certified SQL AI Developer (DP-800), Redis Associate Developer, Oracle Agentic AI Foundations Associate, NPTEL Modern C++ Elite (Top 5% of 26,183), 250+ LeetCode (C++)
+  - Links: bhaveshsabnani.tech | github.com/BhaveshSab | vendor-bridge-kagnus.vercel.app | bhaveshsabnani.tech/auditlens
+
+  AI / AGENT PROJECTS (pick for AI, LLM, voice, guardrail, eval, or agent startups):
+  - AuditLens: MCP server (6 read-only tools) + hybrid PostgreSQL FTS/pgvector RAG over 65 policy clauses, refusal gate, claim-level verbatim citations, 88.2% accuracy (558 live rows), $0.00169/finding, 0 wrong non-refusals across 153 prompt-injection rows (bhaveshsabnani.tech/auditlens)
+  - Cuebolt: concurrent WebRTC agent (Deepgram + DeepSeek) with intent/UI fencing, 929 ms p95 TTFC, 19.0% faster across 30 paired trials, and 3 queued clicks fenced mid-stream (0 stray clicks)
+
+  BACKEND / ERP / INFRA PROJECTS (pick for SaaS, fintech, B2B, data, sync, devtool, or backend startups):
+  - VendorBridge ERP (Kagnus remote internship): Node.js/Express 5, React 19/TypeScript, 51 REST endpoints, append-only double-entry AP ledger on PostgreSQL/Prisma, fixed-point DECIMAL(14,2) half-up rounding, SELECT ... FOR UPDATE row locks, idempotent PO generation, fail-open Redis rate limiting, 692 automated checks (vendor-bridge-kagnus.vercel.app)
+  - AssetFlow: NestJS, PostgreSQL, Prisma, Redis, BullMQ transactional outbox, Docker Compose, Nginx, Prometheus/Grafana (18 alert rules), AWS EC2 + nightly pg_dump to S3 with 14 s row-verified restore, 451 automated checks, 12-job CI (github.com/BhaveshSab/assetflow)
+
+  HARDWARE + TELEMETRY PROJECT (add as 3rd bullet for hardware-AI, robotics, EV, energy, or IoT startups):
+  - Smart energy monitor (EE minor project): ESP32 + PZEM-004T 230V AC metering, live MQTT telemetry, relay overload protection
+
+templates: |
+  --- TEMPLATE A: AI / Agent Startup (voice, RAG, evals, security, computer-use, workflow agents) ---
+  Subject style (under 50 chars, pick/adapt one):
+  - "Give me 1 annoying bug before any call"
+  - "Remote AI Intern | 88% RAG eval, 929ms agent"
+  - "My agent blocked 3 stray clicks mid-stream"
+  - "AI Intern | 0 wrong non-refusals (153 tests)"
+  Body pattern:
+  Hey {first_name},
+  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building low-latency AI agents and backends specifically for cases where wrong actions aren't acceptable. Looking for a remote AI engineering internship alongside college.
+  Proof over buzzwords:
+  - AuditLens: MCP server + hybrid pgvector/FTS RAG over 65 policy clauses, 88.2% accuracy (558 live rows), $0.00169/finding, and 0 wrong non-refusals across 153 prompt-injection rows (bhaveshsabnani.tech/auditlens)
+  - Cuebolt: concurrent WebRTC agent (Deepgram + DeepSeek), 929 ms p95 TTFC, 19.0% faster across 30 paired trials, and 3 queued clicks fenced mid-stream (0 stray clicks)
+  - Data/audit depth: built VendorBridge, an append-only double-entry ledger on PostgreSQL/Prisma with row locks and 692 checks (vendor-bridge-kagnus.vercel.app)
+  Resume's attached. Have a small eval gap, policy-guardrail issue, or {product_specific_bug_type} in your backlog? Send it over, happy to PR a fix first instead of asking for a 30-min call.
+  Best,
+  Bhavesh
+  bhaveshsabnani.tech | github.com/BhaveshSab
+
+  --- TEMPLATE B: Backend / Fintech / SaaS / DevTools Startup ---
+  Subject style (under 50 chars, pick/adapt one):
+  - "Remote Backend Intern | NestJS, AWS (ex-Kagnus)"
+  - "Backend Intern | 692-test ledger, 14s S3 restore"
+  - "I build ledgers, not todo apps (backend intern)"
+  - "1 small PR instead of a 30-min intro call?"
+  Body pattern:
+  Hey {first_name},
+  Skipping the fake compliment about your website, you've read enough of those today. I'm Bhavesh (3rd-year B.Tech, PEC Chandigarh), building backend systems and ERPs where race conditions and drift aren't acceptable. Looking for a remote backend internship alongside college.
+  Proof over buzzwords:
+  - VendorBridge ERP (ex-Kagnus): Node.js/Express 5, PostgreSQL/Prisma, append-only double-entry ledger, row-locked approvals, DECIMAL(14,2) math, and 692 automated checks (vendor-bridge-kagnus.vercel.app)
+  - AssetFlow: NestJS + BullMQ outbox + AWS EC2/Docker/Nginx/Prometheus, 451 automated checks, 12-job CI, and 14 s row-verified S3 restore (github.com/BhaveshSab/assetflow)
+  - AI reliability: also shipped AuditLens, an MCP + pgvector RAG workspace with 88.2% accuracy and $0.00169/finding (bhaveshsabnani.tech/auditlens)
+  Resume's attached. Have a {product_specific_thing} in your backlog — flaky migration, missing eval, webhook race? Send it over, happy to PR a fix first.
+  Best,
+  Bhavesh
+  bhaveshsabnani.tech | github.com/BhaveshSab
+
+  --- TEMPLATE C: Hardware-AI / Robotics / EV / Energy / IoT Startup ---
+  Opening adapted to: "...because I'm literally a 3rd-year B.Tech Electrical Engineering student (PEC Chandigarh) who builds both hardware projects and AI agents."
+  Include Cuebolt + AuditLens + Smart energy monitor (ESP32 + PZEM-004T MQTT + relay overload protection) + 451-test / 12-job CI.
+  Subject style: "EE student who ships fenced AI agents" or "Remote AI intern — EE student, agents + HW telemetry"
+
+followup_templates: |
+  FOLLOW-UP (Day 4): 2 short lines + a different angle than the first email.
+  - Line 1: one concrete, specific thing about their product (from context you were given).
+  - Line 2: one link to a DIFFERENT project than the first email led with (e.g. if first led with AuditLens, lead with AssetFlow or VendorBridge), plus a soft ask.
+  Example shape (adapt, never copy verbatim):
+  Hey {first_name}, one thing I kept thinking about: {specific_observation}. Two related things I shipped lately — {project_link}. If a remote intern can take a scoped ticket off your plate this summer/winter, I'd love to help. No worries if not.
+  FOLLOW-UP (Day 10): polite close-the-loop, 2 lines.
+  Hey {first_name}, closing the loop on my note from last week — happy to be a resource whenever remote intern bandwidth opens up. Best of luck with {product}.
+
+routing_rules: |
+  ROUTING & QUALITY RULES (the model must obey all of these):
+  1. Choose "fit":
+     - "ai": LLM/agent/RAG/voice/evals/security/computer-use/AI SaaS startups
+     - "backend": B2B SaaS, fintech, payments, ERP, devtools, API/infra, data sync startups
+     - "hw_ai": robotics, EV, energy, IoT, hardware-plus-AI startups
+     - "skip": biotech/wet-lab, pure consumer fashion/food/D2C with no software/AI angle, real estate brokerage, non-tech agency, pure mechanical/actuator startup with zero software/IoT/AI overlap, OR unclear website.
+  2. Strictly follow Bhavesh's "Skipping the fake compliment" tone: NO flattery ("Congrats on the funding!", "I was amazed by…", "I'm passionate about…"). At most, tie 1 crisp concrete product detail into {product_specific_bug_type} (and optionally 1 tight phrase inside the opening sentence).
+  3. HARD RULES:
+     - Ask for a REMOTE Summer 2027 SWE / Backend / AI Engineering internship (B.Tech at PEC Chandigarh).
+     - Mention the remote Kagnus ERP internship briefly when backend/fit.
+     - NEVER claim traditional ML/model training experience.
+     - 90–120 words, plain text, NO markdown, NO bullet-point menus of everything — pick EXACTLY ONE primary project to lead with and at most two supporting bullets.
+     - 1–2 links max. Zero filler. No "Hope this email finds you well", no "I'm passionate about", no "dynamic team".
+     - Subject under 50 characters, no "Re:", no exclamation marks, no ALL-CAPS words.
+     - Sign off as "Bhavesh".
+     - If the company/post doesn't look like a genuine remote, paid internship/hire signal, return fit="skip".
+     - Never invent metrics, customers, or product details. Use only the facts given.
+  4. Output STRICT JSON with keys: fit, subject, body, matched_project, resume_track (ai|backend), one_line_hook, reason.
