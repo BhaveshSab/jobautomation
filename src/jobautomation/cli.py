@@ -65,7 +65,8 @@ def cmd_auto_drafts(args):
     settings = load_settings()
     db = _db(settings)
     from .autodraft import run_auto_draft_batch
-    res = run_auto_draft_batch(settings, db, run_cold=not args.skip_cold, send_notifications=not args.no_telegram)
+    res = run_auto_draft_batch(settings, db, run_cold=not args.skip_cold, send_notifications=not args.no_telegram,
+                               cold_limit=getattr(args, "limit", None))
     print("\n=== auto-drafts summary ===")
     print(f"new Gmail drafts created: {res.get('gmail_drafts_created', 0)}")
     print(f"gmail_alert: {res.get('gmail_alert', {})}")
@@ -675,6 +676,7 @@ def main(argv=None):
     p = sub.add_parser("auto-drafts", help="run daily auto-draft batch now -> saves Gmail drafts (never sends) + Telegram cards")
     p.add_argument("--skip-cold", action="store_true", help="skip cold web sources and only draft from Gmail remote-intern job alerts")
     p.add_argument("--no-telegram", action="store_true", help="do not send Telegram notifications for this batch")
+    p.add_argument("--limit", type=int, default=None, help="max cold candidates to process this run (default MAX_CANDIDATES_PER_RUN)")
     p.set_defaults(func=cmd_auto_drafts)
 
     p = sub.add_parser("draft-pending", help="draft any verified leads parked without a draft (e.g. missing key earlier)")

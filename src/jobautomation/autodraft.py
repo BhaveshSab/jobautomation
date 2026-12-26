@@ -401,10 +401,11 @@ def draft_notification_text(row, settings) -> str:
 
 
 def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
-                         send_notifications: bool = True) -> dict:
+                         send_notifications: bool = True, cold_limit: int | None = None) -> dict:
     """Run the daily batch: cold pipeline drafts + Gmail alert intern drafts, saved to Gmail Drafts.
 
-    Total new Gmail drafts per run are capped by DAILY_DRAFT_CAP (default 10) counting drafts already made today.
+    Total new Gmail drafts per run are capped by DAILY_DRAFT_CAP (default 10 = 5 startups x 2 people;
+    LinkedIn-post drafts never count). `cold_limit` caps how many cold candidates are processed this run.
     Nothing is ever sent — user reviews in Gmail -> Drafts at night and hits Send themselves.
     """
     if settings.send_mode != "draft":
@@ -416,7 +417,7 @@ def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
     if run_cold:
         from .pipeline import run_daily
         try:
-            out["cold_summary"] = run_daily(settings, db, notify_fn=None)
+            out["cold_summary"] = run_daily(settings, db, limit=cold_limit, notify_fn=None)
         except Exception as e:  # noqa: BLE001
             log.warning("cold run_daily failed: %s", type(e).__name__)
             out["cold_summary"] = {"error": type(e).__name__}

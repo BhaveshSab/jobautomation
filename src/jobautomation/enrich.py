@@ -1314,6 +1314,9 @@ class TombaClient:
         self.settings = settings
         self.db = db
         self.disabled = False
+        # Run-level breaker for persistent HTTP 429 (rate limit is not a dead key: disabled stays False)
+        self.rate_limited = False
+        self._rate_limit_giveups = 0
         self.cap = max(0, int(getattr(settings, "tomba_daily_cap", 2) if getattr(settings, "tomba_daily_cap", 2) is not None else 2))
         self.timeout = max(180, int(getattr(settings, "tomba_timeout_seconds", 180) or 180))
         self.last_error = ""
@@ -1323,6 +1326,8 @@ class TombaClient:
             return "no_key"
         if self.disabled:
             return "disabled"
+        if self.rate_limited:
+            return "throttled_429"
         if self.cap_reached():
             return "daily_cap"
         return ""
@@ -1333,7 +1338,7 @@ class TombaClient:
 
     @property
     def available(self) -> bool:
-        return bool(self.key and self.secret) and not self.disabled and not self.cap_reached()
+        return bool(self.key and self.secret) and not self.disabled and not self.rate_limited and not self.cap_reached()
 
     def cap_reached(self) -> bool:
         return self.db.tomba_daily_used() >= self.cap
@@ -1386,6 +1391,12 @@ class TombaClient:
                     time.sleep(delay)
                     continue
                 log.warning("Tomba still rate-limited after retries — skipping for this lead")
+                self._rate_limit_giveups += 1
+                if self._rate_limit_giveups >= 2:
+                    # Persistent 429: stop paying 3x Retry-After sleeps on every later lead this run
+                    self.rate_limited = True
+                    log.warning("Tomba persistently rate-limited (HTTP 429) — skipping Tomba for the rest of this run "
+                                "(failing through to the next finder)")
                 return None
             if self._is_expired_key(r):
                 self.disabled = True

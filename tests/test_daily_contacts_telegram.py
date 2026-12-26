@@ -296,3 +296,75 @@ def test_followup_telegram_receipt_is_compact_one_liner(settings, db, monkeypatc
     assert out["sent"] == 1
     assert notes == ["Follow-up Day-4 sent to the - Acme, Ada Lovelace (founder), https://acme.ai"]
     assert "SECRET ORIGINAL BODY" not in notes[0] and "Hi Ada, quick follow-up" not in notes[0]
+
+
+# --------------------- 5) Candidate priority, Tomba 429 breaker, cold_limit ---------------------
+def test_candidate_priority_puts_fresh_funding_and_hiring_posts_before_yc():
+    rss = _lead(company="Funded", domain="funded.ai", source="rss:Entrackr", funded=True)
+    job = _lead(company="JobCo", domain="jobco.ai", source="remotive")
+    launch = _lead(company="Launch", domain="launch.ai", source="launch:Product Hunt", funded=False)
+    yc = _lead(company="YcCo", domain="ycco.ai", source="yc", funded=True)
+    order = sorted([yc, launch, job, rss], key=pl.candidate_priority, reverse=True)
+    assert [l.company for l in order] == ["Funded", "JobCo", "Launch", "YcCo"]
+
+
+def test_run_daily_limit_processes_funded_rss_before_yc(settings, db, monkeypatch):
+    _mock_all(monkeypatch)
+    settings.max_candidates_per_run = 1
+    yc = _lead(company="YcCo", domain="ycco.ai", source="yc", funded=True,
+               contact_email="founder@ycco.ai", contact_name="Ada Lovelace", contact_first="Ada")
+    rss = _lead(company="FundedCo", domain="fundedco.ai", source="rss:Entrackr", funded=True, funding_stage="seed",
+                funding_summary="FundedCo raises $5M seed", contact_email="founder@fundedco.ai",
+                contact_name="Ada Lovelace", contact_first="Ada", contact_role="founder")
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [yc, rss])
+    out = pl.run_daily(settings, db)
+    rows = db.conn.execute("SELECT company, status FROM leads WHERE subject != ''").fetchall()
+    assert [(r["company"], r["status"]) for r in rows] == [("FundedCo", "drafted")]
+    assert out["drafted"] == 1
+
+
+def test_tomba_persistent_429_trips_run_level_breaker(settings, db, monkeypatch):
+    from jobautomation.enrich import TombaClient
+    settings.tomba_api_key = "tomba-key-123456"
+    settings.tomba_secret_key = "tomba-secret-123456"
+    settings.tomba_daily_cap = 2
+    settings.tomba_timeout_seconds = 180
+
+    class R:
+        status_code = 429
+        headers = {"Retry-After": "1"}
+        text = ""
+
+        def json(self):
+            return {}
+
+    calls = {"n": 0}
+
+    def fake_get(url, **kw):
+        calls["n"] += 1
+        return R()
+
+    monkeypatch.setattr(em.http, "get", fake_get)
+    tc = TombaClient(settings, db)
+    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None  # give-up #1 (3 calls + 2 sleeps)
+    assert tc.available is True and tc.disabled is False and tc.rate_limited is False
+    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None  # give-up #2 -> run-level breaker
+    assert tc.rate_limited is True and tc.available is False and tc.disabled is False
+    assert tc.skip_reason() == "throttled_429"
+    n = calls["n"]
+    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None
+    assert calls["n"] == n  # no more HTTP calls or Retry-After sleeps for the rest of the run
+    assert db.tomba_daily_used() == 0
+
+
+def test_auto_draft_batch_forwards_cold_limit(settings, db, monkeypatch):
+    settings.gmail_alert_auto_draft = False
+    seen = {}
+
+    def fake_run_daily(s, d, **kw):
+        seen.update(kw)
+        return {"drafted": 0}
+
+    monkeypatch.setattr(pl, "run_daily", fake_run_daily)
+    ad.run_auto_draft_batch(settings, db, run_cold=True, send_notifications=False, cold_limit=20)
+    assert seen.get("limit") == 20

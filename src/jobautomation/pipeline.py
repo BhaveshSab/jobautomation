@@ -613,6 +613,19 @@ def _signal_ts(lead: Lead) -> float:
     return dt.timestamp() if dt else 0.0
 
 
+def candidate_priority(lead: Lead) -> tuple:
+    """Pre-classification priority (higher = processed first within MAX_CANDIDATES_PER_RUN).
+
+    Fresh funding news and real hiring posts are processed first; YC directory rows (no hiring or
+    funding-news signal, usually low score) come last so they cannot crowd out funded startups.
+    """
+    s = (lead.source or "").strip().lower()
+    fresh_funding = 1 if (is_funding_rss(lead) and lead.funded) else 0
+    hiring_post = 1 if (is_job_like(s) and not is_paste_like(s)) else 0
+    return (0 if s == "yc" else 1, fresh_funding, hiring_post,
+            1 if is_startup_cold_pitch(lead) else 0, int(lead.funded or 0), 1 if lead.intern else 0)
+
+
 def sort_leads_globally(leads: list[Lead]) -> list[Lead]:
     """Global sort BEFORE paid calls: (funding_tier DESC, score DESC, signal_date DESC)."""
     return sorted(leads, key=lambda l: (int(l.funding_tier or 0), int(l.score or 0), _signal_ts(l)), reverse=True)
@@ -885,9 +898,9 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             continue
         to_process.append((lead, retry_id))
 
-    # Rough pre-batch order so `--limit` and MAX_CANDIDATES_PER_RUN consider promising leads first
-    to_process.sort(key=lambda pair: (1 if is_startup_cold_pitch(pair[0]) else 0, int(pair[0].funded or 0),
-                                      1 if pair[0].intern else 0), reverse=True)
+    # Rough pre-batch order so `--limit` and MAX_CANDIDATES_PER_RUN consider promising leads first:
+    # fresh funding news + real hiring posts first, YC directory rows last.
+    to_process.sort(key=lambda pair: candidate_priority(pair[0]), reverse=True)
     max_batch = limit if limit is not None else int(getattr(settings, "max_candidates_per_run", 80) or 80)
     capped_for_run = max(0, len(to_process) - max(0, max_batch)) if max_batch > 0 else len(to_process)
     to_process = to_process[:max(0, max_batch)] if max_batch > 0 else []
