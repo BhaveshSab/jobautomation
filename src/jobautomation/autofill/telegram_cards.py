@@ -11,12 +11,32 @@ from ..db import utcnow
 log = logging.getLogger("jobauto.autofill.cards")
 
 
+def _compact_warn(w: str, cap: int = 110) -> str:
+    w = " ".join(str(w or "").split())
+    return w if len(w) <= cap else w[: cap - 1].rstrip() + "…"
+
+
+def lint_summary(result) -> str:
+    """Compact QA-lint line: 'X filled, Y flagged for review [Q: code message; ...]'."""
+    filled = int(getattr(result, "filled", 0) or 0)
+    flagged = int(getattr(result, "needs_review", 0) or 0)
+    warns = [str(w) for w in (getattr(result, "qa_lint_warnings", None) or []) if str(w).strip()]
+    # surface unresolved/flagged issues first; "[REWRITE] fixed ..." notes are informational
+    warns.sort(key=lambda w: 1 if "[REWRITE]" in w else 0)
+    line = f"{filled} filled, {flagged} flagged for review"
+    if warns:
+        shown = "; ".join(_compact_warn(w) for w in warns[:2])
+        more = f" (+{len(warns) - 2} more)" if len(warns) > 2 else ""
+        line += f" [{shown}{more}]"
+    return line
+
+
 def send_result_card(bot, result) -> int | None:
     """Summary card after a /fill run (or worker run) with a Mark Applied button."""
     labels = ", ".join((result.needs_human_labels or [])[:6])
     lines = [
         "✅ Ready for Review — NOT Submitted" if result.status == "ready_for_review" else f"Autofill: {result.status}",
-        f"{result.filled} filled · {result.needs_review} need your input",
+        lint_summary(result),
     ]
     if labels:
         lines.append("Needs you: " + labels)

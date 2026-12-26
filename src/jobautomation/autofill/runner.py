@@ -300,6 +300,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
     landing_res = landing.run_landing(page, cfg, jd_excerpt_out=jd_holder)
     job_id = landing_res.job_id
     jd_excerpt = jd_holder[0] if jd_holder else ""
+    job_title = landing_res.job_title or ""
     if landing_res.status == "paused_human":
         _db_update(db, run_id, status="paused_human", job_id=job_id,
                    landing_rounds=landing_res.rounds, error=landing_res.note[:300])
@@ -313,6 +314,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             jd_excerpt = jd_holder[0] if jd_holder else jd_excerpt
             landing_res = landing_res2
             job_id = landing_res.job_id or job_id
+            job_title = landing_res.job_title or job_title
 
     if landing_res.status != "form":
         status = "paused_human" if landing_res.status == "paused_human" else "failed"
@@ -336,7 +338,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
 
     from .domain import domain_allowed, host_of
     steps_limit = int(max_steps or cfg.max_steps or 25)
-    ctx = qa_writer.FormContext()
+    ctx = qa_writer.FormContext(job_title=job_title)
     dry_run_report: list[dict] = []
     qa_warnings: list[str] = []
 
@@ -376,7 +378,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             field_index = {f.ja_id: f for f in perception.fields}
             actions, ctx_, step_warnings = mapper.map_perception(
                 perception, profile, client=client, jd_excerpt=jd_excerpt,
-                resume_path=resume, ctx=ctx)
+                resume_path=resume, ctx=ctx, job_title=job_title)
             qa_warnings.extend(step_warnings)
 
             if dry_run:

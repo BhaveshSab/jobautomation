@@ -217,7 +217,7 @@ _OVERLAY_JS = r"""
     '[data-ja-attention="1"]{outline:2.5px solid #e11d48 !important;outline-offset:1px !important;}';
   document.head.appendChild(style);
   document.querySelectorAll('[data-ja-attention="1"]').forEach(el => {
-    el.setAttribute('title', 'Needs your input — see the Ready for Review badge');
+    if (!el.getAttribute('title')) el.setAttribute('title', 'Needs your input — see the Ready for Review badge');
   });
   const badge = document.createElement('div');
   badge.setAttribute('data-ja-overlay', 'badge');
@@ -251,7 +251,10 @@ _TAG_JS = r"""
     return null;
   };
   const el = q(document);
-  if (el) el.setAttribute(args.attr, '1');
+  if (el) {
+    el.setAttribute(args.attr, '1');
+    if (args.title) el.setAttribute('title', args.title);
+  }
   return !!el;
 }
 """
@@ -264,9 +267,13 @@ def tag_results(page, results) -> None:
     attn = [jid for jid, r in results.items() if not r.get("ok")]
     for attr, ids in (("data-ja-filled", fills), ("data-ja-attention", attn)):
         for ja_id in ids:
+            reason = ""
+            if attr == "data-ja-attention":
+                r = results.get(ja_id) or {}
+                reason = str(r.get("detail") or r.get("reason") or "")[:240]
             for fr in page.frames:
                 try:
-                    fr.evaluate(_TAG_JS, {"ja_id": ja_id, "attr": attr})
+                    fr.evaluate(_TAG_JS, {"ja_id": ja_id, "attr": attr, "title": reason})
                 except Exception:
                     pass
 

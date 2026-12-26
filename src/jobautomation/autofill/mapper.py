@@ -465,11 +465,24 @@ def _pass2_run(client, fields: list[Field], jd_excerpt: str, facts_hint: str) ->
 
 # ---------- entry point ----------
 
+def _qa_tag(label: str) -> str:
+    lab = re.sub(r"\s+", " ", (label or "").strip())
+    return (lab[:28] + "…") if len(lab) > 29 else lab
+
+
 def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt: str,
                    resume_path: str, ctx: qa_writer.FormContext | None = None,
-                   dry_run: bool = False) -> tuple[list[FieldAction], qa_writer.FormContext, list[str]]:
-    """Returns (actions, ctx, warnings). EEO/sensitive values never reach the LLM."""
+                   dry_run: bool = False,
+                   job_title: str = "") -> tuple[list[FieldAction], qa_writer.FormContext, list[str]]:
+    """Returns (actions, ctx, warnings). EEO/sensitive values never reach the LLM.
+
+    job_title is the exact posting title scraped from the landing page (keeps "Intern") and is
+    threaded into every open-ended answer so role titles are never inflated.
+    """
     ctx = ctx or qa_writer.FormContext()
+    if job_title:
+        ctx.job_title = job_title
+    job_title = job_title or ctx.job_title or ""
     af = _af(profile)
     facts = qa_writer.load_facts(profile)
     warnings: list[str] = []
@@ -485,10 +498,15 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
         # open-ended questions -> qa_writer
         if qa_writer.is_open_ended(f.label, f.rows, f.maxlength):
             res = qa_writer.write_answer(client, f.label, facts=facts, jd_excerpt=jd_excerpt,
-                                         ctx=ctx, maxlength=f.maxlength, rows=f.rows)
-            warnings.extend(res.get("warnings") or [])
+                                         ctx=ctx, maxlength=f.maxlength, rows=f.rows,
+                                         job_title=job_title)
+            qtag = _qa_tag(f.label)
+            res_warnings = list(res.get("warnings") or [])
+            for w in res_warnings:
+                warnings.append(f"{qtag}: {w}" if qtag else w)
             if res.get("needs_human"):
-                out.append(_skip(f.ja_id, (res.get("warnings") or ["open-ended question needs you"])[0]))
+                reason = (res_warnings or ["open-ended question needs you"])[0]
+                out.append(_skip(f.ja_id, (f"{qtag}: {reason}" if qtag else reason)[:220]))
             else:
                 typ = (f.type or "").lower()
                 act = "fill" if typ in ("textarea", "input", "contenteditable") else "fill"

@@ -908,8 +908,11 @@ def cmd_fill(args):
         print(f"  ⚑ {a.get('label') or a.get('ja_id')}: {a.get('reason', '')}")
     for w in res.page_errors[:5]:
         print(f"  ! form says: {w}")
-    for w in (res.qa_lint_warnings or [])[:8]:
-        print(f"  ! qa-lint: {w}")
+    if res.qa_lint_warnings:
+        from .autofill.telegram_cards import lint_summary
+        print(f"  ! qa-lint: {lint_summary(res)}")
+        for w in res.qa_lint_warnings[:6]:
+            print(f"      - {w}")
     if res.note:
         print(f"  {res.note}")
     print(f"  run id: {res.run_id} (autofill_runs table; status tracked there)")

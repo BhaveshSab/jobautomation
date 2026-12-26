@@ -38,6 +38,7 @@ class LandingResult:
     note: str = ""
     jd_excerpt: str = ""
     job_id: str = ""
+    job_title: str = ""     # exact posting title scraped from the landing page (keeps "Intern")
 
 
 def extract_job_tokens(url: str) -> list[str]:
@@ -74,6 +75,33 @@ def domain_of(url: str) -> str:
         return urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
     except Exception:
         return ""
+
+
+def capture_job_title(page, cap: int = 140) -> str:
+    """Exact posting title from the landing page (h1 first, then <title>), e.g. 'AI Full-Stack Engineer Intern'."""
+    cand = ""
+    for sel in ("h1", "[data-testid*='job-title']", "[class*='job-title']", "h2"):
+        try:
+            t = page.inner_text(sel, timeout=1200) or ""
+            t = re.sub(r"\s+", " ", t).strip()
+            if 3 <= len(t) <= cap:
+                cand = t
+                break
+        except Exception:
+            continue
+    if not cand:
+        try:
+            t = re.sub(r"\s+", " ", page.title() or "").strip()
+            # "AI Full-Stack Engineer Intern | FPA AI" -> keep the role part only
+            for sep in (" | ", " - ", " – ", " — ", " :: "):
+                if sep in t:
+                    t = t.split(sep)[0].strip()
+                    break
+            if 3 <= len(t) <= cap:
+                cand = t
+        except Exception:
+            pass
+    return cand[:cap]
 
 
 def capture_jd_excerpt(page, cap: int = 3000) -> str:
@@ -260,6 +288,19 @@ def _has_landing_trigger(page) -> bool:
 
 
 def run_landing(page, cfg, jd_excerpt_out: list | None = None) -> LandingResult:
+    """Drive from JD page -> real application form. Mutates nothing outside the page.
+
+    Also captures the exact posting title (job_title) before any navigation, so open-ended
+    answers can preserve "Intern" instead of inflating the role title.
+    """
+    job_title = capture_job_title(page)
+    res = _run_landing_core(page, cfg, jd_excerpt_out=jd_excerpt_out)
+    if job_title and not res.job_title:
+        res.job_title = job_title
+    return res
+
+
+def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingResult:
     """Drive from JD page -> real application form. Mutates nothing outside the page."""
     url = page.url or ""
     initial_domain = domain_of(url)
