@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Acme — Software Engineering Intern</title></head>
+<body>
+<main>
+<h1>Software Engineering Intern — Acme Robotics</h1>
+<form action="/submit" method="post" id="appForm">
+  <label for="full_name">Full Name *</label>
+  <input id="full_name" name="full_name" required>
+
+  <label for="email">Email Address *</label>
+  <input id="email" name="email" type="email" required>
+
+  <label for="phone">Phone Number</label>
+  <input id="phone" name="phone" type="tel">
+
+  <label for="city">City</label>
+  <input id="city" name="city">
+
+  <label for="country">Country</label>
+  <select id="country" name="country">
+    <option value="">Select…</option>
+    <option value="India">India</option>
+    <option value="United States">United States</option>
+    <option value="Singapore">Singapore</option>
+  </select>
+
+  <label for="university">University / College *</label>
+  <input id="university" name="university" required>
+
+  <label for="degree">Degree</label>
+  <input id="degree" name="degree">
+
+  <label for="major">Major / Field of Study</label>
+  <input id="major" name="major">
+
+  <label for="grad_year">Graduation Year</label>
+  <input id="grad_year" name="grad_year">
+
+  <label for="gpa">GPA / CGPA</label>
+  <input id="gpa" name="gpa">
+
+  <label for="desired_salary">Desired stipend (per month)</label>
+  <input id="desired_salary" name="desired_salary">
+
+  <label for="gender">Gender (optional)</label>
+  <select id="gender" name="gender">
+    <option value="">Prefer not to say</option>
+    <option value="Male">Male</option>
+    <option value="Female">Female</option>
+  </select>
+
+  <fieldset><legend>Are you authorized to work in India? *</legend>
+    <label><input type="radio" name="auth_india" value="Yes"> Yes</label>
+    <label><input type="radio" name="auth_india" value="No"> No</label>
+  </fieldset>
+
+  <label for="resume_file">Upload your resume (PDF)</label>
+  <input id="resume_file" name="resume" type="file" accept=".pdf,application/pdf">
+
+  <label for="why">Why are you interested in this role?</label>
+  <textarea id="why" name="why" rows="4" maxlength="800"></textarea>
+
+  <label><input type="checkbox" id="nda" name="nda" required> I agree to the NDA and Terms of Service *</label>
+
+  <button type="submit" id="submitBtn">Submit Application</button>
+</form>
+</main>
+</body></html>

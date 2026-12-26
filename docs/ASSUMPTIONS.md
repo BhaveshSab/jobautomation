@@ -107,3 +107,11 @@
     - **LinkedIn posts (`source == "linkedin"` or `linkedin.com` in `source_url`) use `linkedin_scratch` mode**: Gemini writes the email from scratch according to that specific post's ask/stack/deliverables (never reuses Template 1/2/3 openings, never claims funding rounds or PH launches). Pre-draft legitimacy / anti-scam / unpaid checks still apply and return `fit="skip"` when flagged.
     - Day-4 follow-up (`which=1`) uses Template 4 verbatim structure (same-thread plain subject, sign-off `Bhavesh`); Day-10 close-the-loop kept for stage 2. Cold emails sign off `Bhavesh Sabnani` with one link (`{{single_link}}`).
     - Resume PDFs are still attached automatically on approval (`resume_track` ai|backend|devops|frontend), even though Templates 1 and 3 offer to send the resume PDF — kept so tailored CVs go out with approved drafts.
+
+## Autofill (`jobauto fill`) design assumptions
+1. **No auto-submit, ever.** The final submission button is never clicked by automation (code-level classifier + injected JS guard across all frames; released only after the review overlay is injected and control passes to you).
+2. **Verified facts only.** `config/profile.yaml → autofill:` is the single source of truth; missing facts (GPA, sponsorship, compensation, EEO) are left BLANK and flagged — never fabricated. Open-ended answers rotate through the `project_proof_bank` and are lint-checked (banned clichés, zero em-dashes, word tiers, cross-field anti-repetition, truth gate: unverified numbers → blank).
+3. **ATS landing flows** click only job-ID-matched Apply buttons (`_R-<id>`, `gh_jid`, UUIDs); Workday's modal uses "Apply Manually" only; Similar-jobs cards are never clicked; legal/NDA/consent checkboxes are never auto-accepted.
+4. **Login/2FA/CAPTCHA = human.** The engine pauses (`paused_human`), focuses the window, notifies you, and resumes after you complete the step yourself.
+5. **Page text is untrusted.** Prompt-injection instructions embedded in forms/JDs are never followed; navigation stays in-domain (+ declared embedded-form iframes).
+6. Browser profile lives in `./data/browser_profile/` (persistent cookies/SSO, gitignored); the window is never closed automatically (`keep_open`); `AUTOFILL_CDP_URL` can attach to a Chrome started with `--remote-debugging-port=9222` instead of launching.

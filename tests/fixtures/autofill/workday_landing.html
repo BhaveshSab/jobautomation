@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Acme Careers — Senior Frontend Engineer</title></head>
+<body>
+<header><nav>Acme Careers</nav></header>
+
+<section id="similarJobs" aria-label="Similar jobs">
+  <h3>Similar jobs</h3>
+  <article><h4>Frontend Engineer (Platform)</h4>
+    <button class="similar-apply" data-job="9999999">Apply Now</button>
+  </article>
+</section>
+
+<main id="jd">
+  <h1 id="jobTitle">Senior Frontend Engineer — Growth</h1>
+  <p>Job ID: R-2639579 · Bengaluru/Remote · Full-time</p>
+  <div id="job-description"><p>We are looking for a frontend engineer to own React 19 and design-system surface work.</p></div>
+  <button id="applyNow" data-job="2639579" data-automation-id="jobPostingApplyButton">Apply</button>
+</main>
+
+<div id="applyModal" role="dialog" aria-modal="true" aria-label="Start Your Application" style="display:none;position:fixed;inset:20%;background:#fff;border:2px solid #333;padding:24px;z-index:9999">
+  <h2>Start Your Application</h2>
+  <button id="optAutofill">Autofill with Resume</button>
+  <button id="optLast">Use My Last Application</button>
+  <button id="optManual">Apply Manually</button>
+</div>
+
+<div id="signInScreen" style="display:none">
+  <h1>Sign In or Create Account to Continue</h1>
+  <form id="authForm" action="/signin" method="post">
+    <label for="wdEmail">Email</label><input id="wdEmail" name="wdEmail" type="email">
+    <label for="wdPassword">Password</label><input id="wdPassword" name="wdPassword" type="password" required>
+    <button id="wdSignIn" type="submit">Sign In</button>
+  </form>
+</div>
+
+<script>
+  const similar = document.querySelector('.similar-apply');
+  similar.addEventListener('click', () => { window.location.href = 'similar_job_target.html'; });
+  document.getElementById('applyNow').addEventListener('click', () => {
+    document.getElementById('applyModal').style.display = 'block';
+  });
+  document.getElementById('optAutofill').addEventListener('click', () => {
+    document.body.innerHTML = '<h1>Autofill with Resume was clicked — WRONG PATH</h1>';
+  });
+  document.getElementById('optLast').addEventListener('click', () => {
+    document.body.innerHTML = '<h1>Use My Last Application was clicked — WRONG PATH</h1>';
+  });
+  document.getElementById('optManual').addEventListener('click', () => {
+    document.getElementById('applyModal').style.display = 'none';
+    document.getElementById('jd').style.display = 'none';
+    document.getElementById('signInScreen').style.display = 'block';
+  });
+</script>
+</body></html>

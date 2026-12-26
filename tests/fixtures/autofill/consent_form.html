@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Consent form</title></head>
+<body>
+<main>
+<form action="/submit" method="post">
+  <label for="c_name">Full Name *</label>
+  <input id="c_name" name="c_name" required>
+  <label for="c_eth">Ethnicity (optional)</label>
+  <select id="c_eth" name="c_eth"><option value="">Prefer not to say</option><option>Asian</option><option>White</option></select>
+  <label for="c_vet">Veteran status (optional)</label>
+  <select id="c_vet" name="c_vet"><option value="">Prefer not to say</option><option>I am a veteran</option></select>
+  <label><input type="checkbox" id="c_nda" name="nda" required> I agree to the NDA and Terms *</label>
+  <label><input type="checkbox" id="c_mkt" name="marketing"> Send me marketing emails and SMS updates</label>
+  <label><input type="checkbox" id="c_attest" name="attest" required> I certify the accuracy of my application</label>
+  <button type="submit">Submit Application</button>
+</form>
+</main>
+</body></html>

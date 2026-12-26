@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Conditional reveal</title></head>
+<body>
+<main>
+<form action="/submit" method="post">
+  <fieldset><legend>Are you currently authorized to work in India? *</legend>
+    <label><input type="radio" name="auth_india" value="Yes" id="yesRadio"> Yes</label>
+    <label><input type="radio" name="auth_india" value="No"> No</label>
+  </fieldset>
+
+  <div id="workAuthDetail" style="display:none">
+    <label for="shipped">Describe one production system you shipped</label>
+    <textarea id="shipped" name="shipped" rows="4" maxlength="800"></textarea>
+  </div>
+
+  <button type="submit">Submit Application</button>
+</form>
+</main>
+<script>
+  document.getElementById('yesRadio').addEventListener('change', function () {
+    document.getElementById('workAuthDetail').style.display = this.checked ? 'block' : 'none';
+  });
+</script>
+</body></html>

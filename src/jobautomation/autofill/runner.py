@@ -1,0 +1,492 @@
+"""Run orchestrator: open -> landing -> perceive/map/qa/act/verify -> overlay -> handoff.
+
+NEVER submits anything. The browser is left open; the guard is released only
+AFTER the review overlay is injected and control passes to the human.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import urllib.parse
+import re
+from dataclasses import dataclass, field
+
+from ..db import utcnow
+from . import actor, detect, landing, mapper, perceiver, qa_writer, verifier
+from .env import AutofillConfig
+
+log = logging.getLogger("jobauto.autofill.runner")
+
+
+@dataclass
+class RunResult:
+    run_id: int | None
+    url: str
+    domain: str
+    job_id: str
+    status: str                    # landing|filling|paused_human|ready_for_review|submitted|failed|dry_run
+    filled: int = 0
+    needs_review: int = 0
+    attention: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    dry_run_actions: list = field(default_factory=list)
+    page_errors: list = field(default_factory=list)
+    jd_excerpt: str = ""
+    landing_rounds: int = 0
+    note: str = ""
+    qa_lint_warnings: list = field(default_factory=list)
+    error: str = ""
+    browser_session: object = None  # set for tests/debug; None when close_browser=True
+
+    @property
+    def needs_human_labels(self) -> list[str]:
+        return [a.get("label") or a.get("ja_id") for a in self.attention]
+
+
+
+def _valid_url(url: str) -> tuple[bool, str]:
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        if u.scheme not in ("http", "https"):
+            return False, "only http(s) URLs are supported"
+        if not u.netloc or "." not in u.netloc:
+            return False, "URL has no host"
+        return True, ""
+    except Exception:
+        return False, "unparseable URL"
+
+
+def _domain(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
+    except Exception:
+        return ""
+
+
+def _db_insert(db, url: str, domain: str) -> int | None:
+    if db is None:
+        return None
+    try:
+        cur = db.conn.execute(
+            "INSERT INTO autofill_runs(url, domain, status, created_at, updated_at) VALUES (?,?,?,?,?)",
+            (url, domain, "landing", utcnow(), utcnow()))
+        db.conn.commit()
+        return cur.lastrowid
+    except Exception as e:  # noqa: BLE001
+        log.warning("autofill_runs insert failed: %s", e)
+        return None
+
+
+def _db_update(db, run_id: int | None, **fields) -> None:
+    if db is None or run_id is None:
+        return
+    try:
+        sets = ", ".join(f"{k}=?" for k in fields) + ", updated_at=?"
+        vals = list(fields.values()) + [utcnow(), run_id]
+        db.conn.execute(f"UPDATE autofill_runs SET {sets} WHERE id=?", vals)
+        db.conn.commit()
+    except Exception as e:  # noqa: BLE001
+        log.warning("autofill_runs update failed: %s", e)
+
+
+def _find_safe_nav(page):
+    """Locate a visible safe wizard-navigation button (never a final submit)."""
+    import re as _re
+    from .guard import classify_button
+    forward = _re.compile(r"(next|continue|proceed|step\s*\d+|save\s*(&|and)\s*continue)", _re.I)
+    try:
+        cands = page.locator("button, input[type=button], input[type=submit], [role=button], a[role=button]")
+        n = min(cands.count(), 60)
+        for i in range(n):
+            el = cands.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                t = ((el.inner_text(timeout=250) or "") + " " + (el.get_attribute("aria-label") or "") + " " +
+                     (el.get_attribute("value") or "")).strip()
+                if not forward.search(t):
+                    continue                     # never auto-click Back/Previous/OK
+                bt = el.get_attribute("type") or ""
+                fa = el.get_attribute("formaction") or ""
+                if classify_button(t, button_type=bt, formaction=fa, in_form=True, mode="form") == "safe_nav":
+                    return el, t[:60]
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None, ""
+
+
+def _has_final_submit_visible(page) -> bool:
+    from .guard import classify_button
+    try:
+        cands = page.locator("button, input[type=submit], [role=button], a[role=button]")
+        n = min(cands.count(), 60)
+        for i in range(n):
+            el = cands.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+                t = ((el.inner_text(timeout=250) or "") + " " + (el.get_attribute("aria-label") or "") + " " +
+                     (el.get_attribute("value") or "")).strip()
+                bt = el.get_attribute("type") or ""
+                fa = el.get_attribute("formaction") or ""
+                if classify_button(t, button_type=bt, formaction=fa, in_form=True, mode="form") == "final_submit":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _required_blockers(perception, results) -> list[str]:
+    """Required fields with no successful action this round."""
+    blockers = []
+    for f in perception.fields:
+        if not f.required:
+            continue
+        rep = results.get(f.ja_id)
+        if rep and rep.get("ok"):
+            continue
+        cur = (f.current_value or "").strip()
+        if cur:
+            continue
+        blockers.append(f.ja_id)
+    return blockers
+
+
+def _wait_human(prompt: str) -> None:
+    """Interactive pause — only reached in a TTY; otherwise returns immediately (caller re-checks)."""
+    try:
+        if sys.stdin and sys.stdin.isatty():
+            print(prompt)
+            input()
+    except Exception:
+        pass
+
+
+def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | None = None,
+             client=None, db=None, notify=None, dry_run: bool = False,
+             resume_path: str = "", wait_human: bool = True,
+             screenshot: bool = False, max_steps: int | None = None,
+             run_id: int | None = None, close_browser: bool = False) -> RunResult:
+    cfg = cfg or AutofillConfig.from_env()
+    ok, why = _valid_url(url)
+    domain = _domain(url)
+    if not ok:
+        return RunResult(None, url, domain, "", "failed", note=why, error=why)
+    if not cfg.enabled:
+        return RunResult(None, url, domain, "", "failed",
+                         note="AUTOFILL_ENABLED=false — autofill is disabled", error="disabled")
+
+    from ..profile import load_profile
+    profile = profile if profile is not None else load_profile()
+    if client is None:
+        try:
+            from ..gemini import GeminiClient
+            from ..config import load_settings
+            client = GeminiClient(load_settings())
+        except Exception as e:  # noqa: BLE001
+            log.warning("Gemini client unavailable: %s", e)
+            client = None
+
+    resume = resume_path or cfg.resume_path or str(((profile or {}).get("autofill") or {}).get("links_and_assets", {}).get("resume_pdf", "") or "")
+    from ..config import resolve_path
+    resume = str(resolve_path(resume)) if resume else ""
+    import os
+    if resume and not os.path.exists(resume):
+        log.warning("resume path does not exist: %s — uploads will be skipped", resume)
+        resume = ""
+
+    jd_holder: list[str] = []
+    warnings: list[str] = []
+
+    if run_id is None:
+        run_id = _db_insert(db, url, domain)
+    elif db is not None:
+        _db_update(db, run_id, status="landing", error="")
+
+    from . import browser
+    try:
+        sess = browser.open_session(cfg)
+    except Exception as e:  # noqa: BLE001
+        _db_update(db, run_id, status="failed", error=str(e)[:300])
+        if notify:
+            notify(f"⚠️ Autofill could not start a browser: {e}")
+        return RunResult(run_id, url, domain, "", "failed", error=str(e), note="browser launch failed", warnings=[str(e)])
+
+    def _finish(res: RunResult) -> RunResult:
+        if close_browser:
+            browser.close_session(sess)
+        else:
+            res.browser_session = sess
+        return res
+
+    try:
+        if notify:
+            notify(f"🌐 Opened {domain} — scanning for the apply flow…")
+        page = sess.page
+        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(1200)
+    except Exception as e:  # noqa: BLE001
+        _db_update(db, run_id, status="failed", error=str(e)[:300])
+        if notify:
+            notify(f"⚠️ Autofill could not open {url}: {e}")
+        return _finish(RunResult(run_id, url, domain, "", "failed",
+                         error=str(e), note="navigation failed (browser left open)", warnings=[str(e)]))
+
+    # ---------- landing phase ----------
+    sess.set_guard("landing")
+    landing_res = landing.run_landing(page, cfg, jd_excerpt_out=jd_holder)
+    job_id = landing_res.job_id
+    jd_excerpt = jd_holder[0] if jd_holder else ""
+    if landing_res.status == "paused_human":
+        _db_update(db, run_id, status="paused_human", job_id=job_id,
+                   landing_rounds=landing_res.rounds, error=landing_res.note[:300])
+        sess.bring_to_front()
+        if notify:
+            notify(f"⏸️ Bhavesh, I paused at the sign-in/2FA screen for {domain} — log in (or solve the challenge) and press Enter in the terminal. I never type credentials.")
+        if wait_human:
+            _wait_human("\n>>> Sign in / complete the challenge in the browser window, then press Enter to continue…")
+            # re-scan after resume
+            landing_res2 = landing.run_landing(page, cfg, jd_excerpt_out=jd_holder)
+            jd_excerpt = jd_holder[0] if jd_holder else jd_excerpt
+            landing_res = landing_res2
+            job_id = landing_res.job_id or job_id
+
+    if landing_res.status != "form":
+        status = "paused_human" if landing_res.status == "paused_human" else "failed"
+        _db_update(db, run_id, status=status, job_id=job_id, landing_rounds=landing_res.rounds,
+                   error=landing_res.note[:300])
+        sess.bring_to_front()
+        msg = (f"⏸️ Paused for you on {domain}: {landing_res.note} (browser is open — take it from here)"
+               if status == "paused_human" else f"⚠️ Autofill stopped on {domain}: {landing_res.note}")
+        if notify:
+            notify(msg)
+        return _finish(RunResult(run_id, url, domain, job_id, status, jd_excerpt=jd_excerpt,
+                         landing_rounds=landing_res.rounds, note=landing_res.note,
+                         warnings=[landing_res.note]))
+
+    if notify:
+        notify(f"📝 Reached the application form (landing: {landing_res.rounds} step(s)) — filling the known fields…")
+
+    # ---------- form phase (bounded loop, interactive resume after human steps) ----------
+    sess.set_guard("form")
+    _db_update(db, run_id, status="filling", job_id=job_id, landing_rounds=landing_res.rounds)
+
+    from .domain import domain_allowed, host_of
+    steps_limit = int(max_steps or cfg.max_steps or 25)
+    ctx = qa_writer.FormContext()
+    dry_run_report: list[dict] = []
+    qa_warnings: list[str] = []
+
+    def _labels_for(ids, index) -> list[str]:
+        out = []
+        for i in ids:
+            f = index.get(i)
+            lab = (f.label if f else "") or i
+            lab = re.sub(r"\s+", " ", lab).strip()[:60]
+            if lab:
+                out.append(lab)
+        return out
+
+    def form_phase() -> dict:
+        """One bounded perceive->map->act->verify campaign. Returns totals + stop reason."""
+        nonlocal page
+        total = 0
+        attention: list[dict] = []
+        page_errors: list[str] = []
+        blocker_labels: list[str] = []
+        status = "ready_for_review"
+        for _step in range(1, steps_limit + 1):
+            page = sess.context.pages[-1] if sess.context.pages else page
+            sess.page = page
+
+            if not domain_allowed(page.url or "", domain):
+                return {"status": "failed", "filled": total, "attention": attention,
+                        "page_errors": page_errors, "blocker_labels": [],
+                        "note": f"stopped: the page left the application domain ({host_of(page.url or '') or 'unknown'})"}
+            blocker = detect.detect_blocker(page)
+            if blocker:
+                return {"status": "paused_human", "filled": total, "attention": attention,
+                        "page_errors": page_errors, "blocker_labels": [], "blocker": blocker,
+                        "note": f"{blocker} appeared mid-form"}
+
+            perception = perceiver.perceive(page)
+            field_index = {f.ja_id: f for f in perception.fields}
+            actions, ctx_, step_warnings = mapper.map_perception(
+                perception, profile, client=client, jd_excerpt=jd_excerpt,
+                resume_path=resume, ctx=ctx)
+            qa_warnings.extend(step_warnings)
+
+            if dry_run:
+                return {"status": "dry_run", "filled": 0, "attention": [], "page_errors": [],
+                        "blocker_labels": [], "actions": [a.to_dict() for a in actions]}
+
+            results = actor.perform_actions(page, actions)
+            verifier.tag_results(page, results)
+            ver = verifier.verify_actions(page, perception.fields, actions, results)
+            total += int(ver.get("filled") or 0)
+            attention.extend(ver.get("attention") or [])
+            page_errors.extend(ver.get("page_errors") or [])
+
+            if _has_final_submit_visible(page):
+                return {"status": "ready_for_review", "filled": total, "attention": attention,
+                        "page_errors": page_errors, "blocker_labels": []}
+            blockers = _required_blockers(perception, results)
+            blocker_labels = _labels_for(blockers, field_index)
+            advanced = False
+            if not blockers and not ver.get("attention") and ver.get("new_visible_fields", 0) == 0:
+                nav_el, nav_label = _find_safe_nav(page)
+                if nav_el is not None:
+                    try:
+                        nav_el.scroll_into_view_if_needed(timeout=1500)
+                        nav_el.click(timeout=3000)
+                        page.wait_for_timeout(1500)
+                        advanced = True
+                        log.info("advanced wizard via %r", nav_label)
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("safe-nav click failed: %s", e)
+            if advanced:
+                continue
+            if ver.get("new_visible_fields", 0) > 0:
+                continue   # conditional reveal — re-scan
+            return {"status": "ready_for_review" if not blocker_labels else "paused_human",
+                    "filled": total, "attention": attention, "page_errors": page_errors,
+                    "blocker_labels": blocker_labels}
+        warnings.append(f"hit max steps ({steps_limit}) — stopped with browser open for your review")
+        return {"status": "ready_for_review", "filled": total, "attention": attention,
+                "page_errors": page_errors, "blocker_labels": []}
+
+    phase = form_phase()
+    total_filled = int(phase["filled"])
+    all_attention = list(phase["attention"])
+    page_errors = list(phase["page_errors"])
+    status = phase["status"]
+    blocker_labels = list(phase.get("blocker_labels") or [])
+    phase_note = phase.get("note", "")
+
+    if dry_run and status == "dry_run":
+        dry_run_report = phase.get("actions") or []
+        _db_update(db, run_id, status="dry_run", filled_count=0, needs_review_count=0,
+                   qa_lint_warnings=json.dumps(qa_warnings[:30]))
+        return _finish(RunResult(run_id, url, domain, job_id, "dry_run", jd_excerpt=jd_excerpt,
+                                 landing_rounds=landing_res.rounds,
+                                 note="dry run — map computed, nothing typed",
+                                 qa_lint_warnings=qa_warnings,
+                                 dry_run_actions=dry_run_report,
+                                 warnings=[]))
+
+    # ---------- interactive resume: human completes a step, Enter re-scans ----------
+    resume_attempts = 0
+    while (status == "paused_human" and resume_attempts < 3
+           and wait_human and sys.stdin is not None and sys.stdin.isatty()):
+        resume_attempts += 1
+        sess.bring_to_front()
+        reason = (f"required field(s): {', '.join(blocker_labels)}" if blocker_labels else phase.get("blocker", "a checkpoint"))
+        if notify:
+            notify(f"⏸️ {domain} needs you ({reason}). Complete it in the window, then press Enter to re-scan.")
+        _wait_human("\n>>> Complete the highlighted step in the browser window, then press Enter to re-scan…")
+        try:
+            sess.set_guard("form")
+        except Exception:
+            pass
+        phase = form_phase()
+        total_filled += int(phase["filled"])
+        merged = all_attention + list(phase["attention"])
+        seen, deduped = set(), []
+        for a in merged:                       # dedupe by label across resume passes
+            key = (a.get("label") or a.get("ja_id") or "").lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(a)
+        all_attention = deduped
+        page_errors += list(phase["page_errors"])
+        status = phase["status"]
+        blocker_labels = list(phase.get("blocker_labels") or [])
+        phase_note = phase.get("note", "")
+
+    # ---------- overlay + handoff ----------
+    needs_review = len(all_attention)
+    if status == "paused_human":
+        note = f"paused — {phase_note or ('required field(s): ' + ', '.join(blocker_labels) if blocker_labels else 'a human step is required')}"
+        if notify:
+            notify(f"⏸️ Paused on {domain} — browser is open. {note}")
+        _db_update(db, run_id, status="paused_human", filled_count=total_filled,
+                   needs_review_count=needs_review, job_id=job_id,
+                   qa_lint_warnings=json.dumps(qa_warnings[:30])[:2000],
+                   error=note[:300])
+        sess.bring_to_front()
+        try:
+            sess.set_guard("released")      # human needs the window fully usable (login POST included)
+        except Exception:
+            pass
+        return _finish(RunResult(run_id, url, domain, job_id, "paused_human", filled=total_filled,
+                                 needs_review=needs_review, attention=all_attention,
+                                 page_errors=page_errors[:8], jd_excerpt=jd_excerpt,
+                                 landing_rounds=landing_res.rounds,
+                                 qa_lint_warnings=qa_warnings[:30],
+                                 note=note, error=note))
+
+    if status == "failed":
+        _db_update(db, run_id, status="failed", filled_count=total_filled,
+                   needs_review_count=needs_review, job_id=job_id,
+                   error=(phase_note or "stopped for safety")[:300])
+        if notify:
+            notify(f"🛑 {domain}: {phase_note or 'stopped for safety'}. Browser is open — nothing was submitted.")
+        sess.bring_to_front()
+        try:
+            sess.set_guard("released")
+        except Exception:
+            pass
+        return _finish(RunResult(run_id, url, domain, job_id, "failed", filled=total_filled,
+                                 needs_review=needs_review, attention=all_attention,
+                                 page_errors=page_errors[:8], jd_excerpt=jd_excerpt,
+                                 landing_rounds=landing_res.rounds,
+                                 qa_lint_warnings=qa_warnings[:30],
+                                 note=phase_note or "stopped for safety",
+                                 error=phase_note or "stopped for safety"))
+
+    try:
+        verifier.inject_overlay(page, total_filled, needs_review)
+    except Exception as e:  # noqa: BLE001
+        log.warning("overlay pass failed: %s", e)
+
+    try:
+        if screenshot:
+            from pathlib import Path
+            shot_dir = resolve_path("./data/autofill_runs")
+            Path(shot_dir).mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(Path(shot_dir) / f"run-{run_id or 0}.png"), full_page=False)
+    except Exception as e:  # noqa: BLE001
+        log.warning("screenshot failed: %s", e)
+
+    # handoff: release the guard only now — the human takes over the final submit
+    try:
+        sess.set_guard("released")
+    except Exception:
+        pass
+    sess.bring_to_front()
+
+    _db_update(db, run_id, status=status, filled_count=total_filled,
+               needs_review_count=needs_review, job_id=job_id,
+               qa_lint_warnings=json.dumps(qa_warnings[:30])[:2000],
+               error="")
+
+    needs_labels = ", ".join((a.get("label") or a.get("ja_id") or "")[:40] for a in all_attention[:8])
+    summary = (f"Ready for Review — NOT Submitted. {total_filled} filled, "
+               f"{needs_review} need your input on {domain}" +
+               (f" ({needs_labels})" if needs_labels else "") +
+               f". Browser is open at {url}")
+    if notify:
+        notify(f"✅ {summary}")
+
+    return _finish(RunResult(run_id, url, domain, job_id, status, filled=total_filled,
+                     needs_review=needs_review, attention=all_attention,
+                     page_errors=page_errors[:8], jd_excerpt=jd_excerpt,
+                     landing_rounds=landing_res.rounds,
+                     qa_lint_warnings=qa_warnings[:30],
+                     note=summary))

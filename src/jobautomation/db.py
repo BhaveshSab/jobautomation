@@ -98,6 +98,20 @@ CREATE TABLE IF NOT EXISTS leads (
 CREATE INDEX IF NOT EXISTS ix_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS ix_leads_domain ON leads(domain);
 
+CREATE TABLE IF NOT EXISTS autofill_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  url TEXT NOT NULL DEFAULT '',
+  domain TEXT NOT NULL DEFAULT '',
+  job_id TEXT NOT NULL DEFAULT '',
+  landing_rounds INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'landing',
+  filled_count INTEGER NOT NULL DEFAULT 0,
+  needs_review_count INTEGER NOT NULL DEFAULT 0,
+  qa_lint_warnings TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Embedded application</title></head>
+<body>
+<main>
+<h1>Apply — Embedded</h1>
+<form action="/submit" method="post">
+  <label for="parent_name">Full Name *</label>
+  <input id="parent_name" name="parent_name" required>
+  <div id="shadowHost"></div>
+  <button type="submit">Submit Application</button>
+</form>
+</main>
+<iframe id="atsFrame" title="ATS frame" style="width:640px;height:320px;border:0"></iframe>
+<script>
+  // open shadow root with an email field (layout-agnostic walker must see it)
+  const host = document.getElementById('shadowHost');
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = `
+    <label for="shadow_email">Email Address</label>
+    <input id="shadow_email" name="shadow_email" type="email" placeholder="you@example.com">`;
+</script>
+<script>
+  // cross-origin iframe: different port => different origin
+  const params = new URL(location.href).searchParams;
+  const port = params.get('childport');
+  if (port) document.getElementById('atsFrame').src = `http://127.0.0.1:${port}/iframe_child.html`;
+</script>
+</body></html>

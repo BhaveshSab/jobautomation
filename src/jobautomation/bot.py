@@ -32,12 +32,17 @@ HELP_TEXT = (
     "• Or paste a full job post text here directly.\n"
     "• /run — start today's daily draft batch right now (5 startups × 2 people = up to 10 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
     "• /today — today's list: which companies I wrote to and the one-line reason I picked each.\n"
-    "• /list — show your recent Gmail drafts.\n\n"
+    "• /list — show your recent Gmail drafts.\n"
+    "• /fill <application-url> — I open the form in a visible browser, fill everything I know, and STOP before submit. You review and submit yourself. (Takes a minute; I'll message progress.)\n\n"
     "Telegram only gets one-line receipts like 'Sent to the - [company, founder, website link]' — never the full email text.\n"
     "Initial emails are NEVER auto-sent: review in Gmail → Drafts at night and hit Send yourself.\n"
     "Follow-ups (Day 4 and Day 10 after the real send, configurable via FOLLOWUP_DAY_1 / FOLLOWUP_DAY_2) ARE sent automatically "
     "in-thread (30-50 words, after checking for replies/bounces/OOO). You get a one-line Telegram receipt for each."
 )
+
+
+def send_msg_fn(bot: TelegramBot):
+    return lambda text: send_msg(bot, text)
 
 
 def send_msg(bot: TelegramBot, text: str) -> None:
@@ -174,6 +179,23 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")
         return "run"
 
+    if low == "/fill" or low.startswith("/fill "):
+        parts = t.split(maxsplit=1)
+        url = parts[1].strip() if len(parts) > 1 else ""
+        if not url.startswith(("http://", "https://")):
+            send_msg(bot, "Usage: /fill <application-url> — e.g. /fill https://boards.greenhouse.io/acme/jobs/12345")
+            return "fill"
+        send_msg(bot, f"🤖 Opening {url[:120]} in a browser now — I'll fill what I know and STOP before submit. Watch for the review badge.")
+        try:
+            from .autofill.runner import run_fill
+            from .autofill.telegram_cards import send_result_card
+            result = run_fill(url, db=db, notify=send_msg_fn(bot), wait_human=False)
+            send_result_card(bot, result)
+        except Exception as e:  # noqa: BLE001
+            log.exception("/fill failed")
+            send_msg(bot, f"❌ Autofill hit an error ({type(e).__name__}). Browser may still be open — take a look.")
+        return "fill"
+
     url = extract_linkedin_url(t)
     if url:
         extra = (t[:t.find(url)] + " " + t[t.find(url) + len(url):]).strip()
@@ -203,6 +225,57 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         return _report_draft_result(getattr(lead, "id", None), status, "", settings, db, bot)
 
     send_msg(bot, "Send a LinkedIn link (linkedin.com or lnkd.in) or paste the full post text (40+ characters).\nType /help for options.")
+    return "ignored"
+
+
+def handle_callback_query(cq: dict, settings, db, bot: TelegramBot, msg_id=None) -> str:
+    """Route `ja:<verb>:<run_id>` inline-keyboard callbacks (owner-chat only; caller checks)."""
+    data = str(cq.get("data") or "")
+    try:
+        kind, verb, ident = data.split(":", 2)
+        run_id = int(ident)
+    except Exception:
+        bot.answer(cq.get("id", ""), "unrecognized button")
+        return "ignored"
+    if kind != "ja":
+        bot.answer(cq.get("id", ""), "unrecognized button")
+        return "ignored"
+    if verb == "mark":
+        from .autofill.telegram_cards import mark_applied
+        ok = mark_applied(db, run_id)
+        bot.answer(cq.get("id", ""), "Marked Applied ✓" if ok else "Could not update the run")
+        if ok and msg_id:
+            try:
+                bot.edit(msg_id, f"✅ Applied (run #{run_id}) — status updated in SQLite.")
+            except Exception:  # noqa: BLE001
+                pass
+        return "mark_applied"
+    if verb == "fill":
+        try:
+            row = db.conn.execute("SELECT url FROM autofill_runs WHERE id=?", (run_id,)).fetchone()
+        except Exception:  # noqa: BLE001
+            row = None
+        url = (row["url"] if row else "") or ""
+        if not url.startswith(("http://", "https://")):
+            bot.answer(cq.get("id", ""), "That apply link is missing — paste the URL with /fill <url>")
+            return "fill_missing"
+        bot.answer(cq.get("id", ""), "Opening the form now — watch for the review badge…")
+        try:
+            from .autofill.runner import run_fill
+            from .autofill.telegram_cards import send_result_card
+            result = run_fill(url, db=db, notify=send_msg_fn(bot), wait_human=False, run_id=run_id)
+            send_result_card(bot, result)
+        except Exception as e:  # noqa: BLE001
+            log.exception("tap-to-fill failed")
+            try:
+                db.conn.execute("UPDATE autofill_runs SET status='failed', error=?, updated_at=(SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?",
+                                (f"{type(e).__name__}", run_id))
+                db.conn.commit()
+            except Exception:  # noqa: BLE001
+                pass
+            send_msg(bot, f"❌ Could not fill that form ({type(e).__name__}). Browser may be open — check it.")
+        return "fill"
+    bot.answer(cq.get("id", ""), "unknown autofill action")
     return "ignored"
 
 
@@ -272,6 +345,11 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
         except Exception:  # noqa: BLE001
             log.exception("schedule check failed")
         try:
+            from .autofill.telegram_cards import maybe_send_apply_cards
+            maybe_send_apply_cards(settings, db, bot, limit=3)
+        except Exception:  # noqa: BLE001
+            log.debug("apply-manually autofill cards skipped", exc_info=True)
+        try:
             from .followups import maybe_auto_send_followups
             fu_out = maybe_auto_send_followups(settings, db)
             if fu_out and fu_out.get("sent"):
@@ -287,14 +365,25 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
         for upd in updates or []:
             offset = int(upd["update_id"]) + 1
             try:
-                msg = upd.get("message") or {}
-                chat_id = str((msg.get("chat") or {}).get("id") or "")
-                if not chat_id or chat_id != str(settings.telegram_chat_id):
-                    log.info("ignoring message from non-owner chat_id=%s", chat_id)
+                if "callback_query" in upd:
+                    cq = upd["callback_query"]
+                    msg = cq.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    data = str(cq.get("data") or "")
+                    msg_id = msg.get("message_id")
+                    if not chat_id or chat_id != str(settings.telegram_chat_id):
+                        log.info("ignoring callback from non-owner chat_id=%s", chat_id)
+                    else:
+                        handle_callback_query(cq, settings, db, bot, msg_id)
                 else:
-                    text = msg.get("text") or ""
-                    if text:
-                        handle_text_message(text, settings, db, bot)
+                    msg = upd.get("message") or {}
+                    chat_id = str((msg.get("chat") or {}).get("id") or "")
+                    if not chat_id or chat_id != str(settings.telegram_chat_id):
+                        log.info("ignoring message from non-owner chat_id=%s", chat_id)
+                    else:
+                        text = msg.get("text") or ""
+                        if text:
+                            handle_text_message(text, settings, db, bot)
             except Exception as e:  # noqa: BLE001
                 log.exception("update handling failed")
                 try:

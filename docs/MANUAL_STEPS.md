@@ -159,3 +159,27 @@ Docker note: if running via `docker compose`, set `JOB_AUTO_DB=/app/data/jobauto
 
 ## 12. When to flip to SEND_MODE=send
 Only after a clean week in `SEND_MODE=draft` with low bounce rates. Keep `DAILY_SEND_CAP=10`. `jobauto check-replies` (or automatic pre-follow-up checks) marks `replied` / `bounced` and cancels pending follow-ups automatically.
+
+## 13. Autofill (`jobauto fill`) — optional, ~10 min
+
+Universal form autofiller for job-application pages. Opens a **visible** browser, fills what it can from verified facts, and **stops before the final submit — always** (it never clicks Submit/Apply/Confirm; a code-level guard blocks it).
+
+1. Install the extra + browser:
+   ```bash
+   pip install -e '.[autofill]'
+   python -m playwright install chromium   # or skip if you have Google Chrome (default channel=chrome)
+   ```
+2. On Windows: Chrome works out of the box. If Playwright can't find it, set `AUTOFILL_CHROME_CHANNEL=` (empty) in `.env` to use Playwright's bundled Chromium instead. First run creates `./data/browser_profile/` (persistent cookies/SSO — gitignored). Don't delete it mid-flow; close the browser window when you're done reviewing.
+3. **Fill in your real contact details** — they are intentionally blank in `config/profile.yaml` (`autofill.identity`): `email`, `phone`, `pincode`, and optional `linkedin_url`. Blank stays blank on forms (flagged for you); nothing is ever invented.
+4. Optional knobs in the same `autofill:` section: `education.gpa` (blank → GPA is skipped), `work_preferences.sponsorship_needed` / `compensation_expectation` (null → skipped), `sensitive_eeo` (all null → EEO fields left blank, outlined red for you), `custom_qa_rules.mention_prior_employers`.
+5. Set `AUTOFILL_RESUME_PATH` to your resume PDF (default `./resumes/ai-resume.pdf`) — used only for upload fields.
+6. Smoke-test without touching any live form:
+   ```bash
+   jobauto fill --profile-check            # validates the autofill profile section
+   jobauto fill <application-url> --dry-run   # computes the field map, types NOTHING
+   jobauto fill <application-url>           # visible browser; fills; overlay; YOU submit
+   ```
+7. Telegram: `/fill <application-url>` (live progress + ✅ Mark Applied button). Apply-manually jobs with URLs get a 🤖 Autofill Form button (a separate local `jobauto autofill-worker` can also process the queued runs).
+8. The browser is always left OPEN for your review. Resuming after a login/2FA/CAPTCHA pause: complete it in the window, then re-run the same `jobauto fill <url>` command (the persistent profile keeps you signed in).
+9. Safety model: never auto-submits; never types passwords/OTPs; never solves CAPTCHAs; never accepts terms/NDAs; never invents facts/metrics (missing facts → blank + flagged); page content is treated as untrusted data (prompt-injection safe); browser-use fallback is disabled unless you opt in with `AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true` and `--agent`.
+10. Tests: `pytest tests/test_autofill_unit.py` (no browser needed) and `pytest tests/test_autofill_browser.py` (needs Chrome/Chromium — integration fixtures, local HTML only, never a real submission).

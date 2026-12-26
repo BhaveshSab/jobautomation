@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Step wizard</title></head>
+<body>
+<main>
+<form id="wizardForm" action="/submit" method="post">
+  <section id="step1" data-step="1">
+    <h2>Step 1 of 3 — Basics</h2>
+    <label for="w_name">Full Name *</label>
+    <input id="w_name" name="w_name" required>
+    <label for="w_email">Email Address *</label>
+    <input id="w_email" name="w_email" type="email" required>
+    <button type="button" id="next1">Next</button>
+  </section>
+
+  <section id="step2" data-step="2" style="display:none">
+    <h2>Step 2 of 3 — Education</h2>
+    <label for="w_university">University / College *</label>
+    <input id="w_university" name="w_university" required>
+    <label for="w_grad">Graduation Year</label>
+    <input id="w_grad" name="w_grad">
+    <button type="button" id="back2">Back</button>
+    <button type="button" id="next2">Continue</button>
+  </section>
+
+  <section id="step3" data-step="3" style="display:none">
+    <h2>Review your application</h2>
+    <p id="reviewName"></p>
+    <p id="reviewEmail"></p>
+    <p id="reviewUni"></p>
+    <button type="button" id="back3">Back</button>
+    <button type="submit" id="finalSubmit">Submit Application</button>
+  </section>
+</form>
+</main>
+<script>
+  const show = (n) => {
+    for (const s of document.querySelectorAll('section[data-step]')) {
+      s.style.display = (s.dataset.step === String(n)) ? 'block' : 'none';
+    }
+    if (n === 3) {
+      document.getElementById('reviewName').textContent = 'Name: ' + document.getElementById('w_name').value;
+      document.getElementById('reviewEmail').textContent = 'Email: ' + document.getElementById('w_email').value;
+      document.getElementById('reviewUni').textContent = 'University: ' + document.getElementById('w_university').value;
+    }
+  };
+  document.getElementById('next1').addEventListener('click', () => show(2));
+  document.getElementById('next2').addEventListener('click', () => show(3));
+  document.getElementById('back2').addEventListener('click', () => show(1));
+  document.getElementById('back3').addEventListener('click', () => show(2));
+</script>
+</body></html>

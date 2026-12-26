@@ -111,6 +111,8 @@ jobauto check-replies         # immediate reply/bounce scan (also syncs manually
 jobauto manual-apply          # view Gmail Outreach/Alerts digests, JSearch, PrepNPlaced & bounty shortlist
 jobauto manual-apply --refresh --source bounty   # pull fresh shortlist/manual items on demand, filter by source
 jobauto stats                 # granular status counts + Hunter, Datagma & ZeroBounce monthly ledgers
+jobauto fill <application-url>   # open the form in a VISIBLE browser, fill known fields, STOP before submit
+jobauto autofill-worker          # process queued autofill runs enqueued by the Telegram 🤖 Autofill Form button
 ```
 
 Per-post Lane B (LinkedIn/Wellfound flow):
@@ -121,6 +123,16 @@ jobauto add-url "https://www.linkedin.com/posts/..." --posted-date 2026-12-24
 # if LinkedIn blocks the anonymous fetch:
 jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..."
 ```
+
+## Universal form autofill (`jobauto fill` / `/fill`) — never auto-submits
+
+- Opens the application URL in a **visible** Chrome window with a dedicated persistent profile (`./data/browser_profile/`), reads the whole page (iframes, open shadow DOM, Google-Forms-style `role=listitem` layouts), and fills identity, education, links and open-ended answers from **verified facts only** (`config/profile.yaml` → `autofill:` — resume bank, no invented metrics, EEO stays blank unless you set it).
+- Handles ATS landing flows: job-ID-matched **Apply** clicks (Similar-jobs cards are never clicked), Workday **Apply Manually** (never "Autofill with Resume"), cookie-consent banners (never terms/NDA), and stops dead on review/submit screens, login, 2FA or CAPTCHAs — those always pause for you.
+- **Never clicks the final Submit/Apply/Confirm** — a code-level guard blocks it (plus `<form>` POSTs) until you take over the window; a non-blocking overlay marks green = filled, red = needs you.
+- Open-ended answers are written from your verified project bank (word-tiered, anti-cliché lint, cross-field rotation) and flagged when a fact isn't in your profile.
+- Telegram: `/fill <url>` runs it with live progress + a **✅ Mark Applied** button (SQLite `autofill_runs`). Apply-manually jobs with URLs get a **🤖 Autofill Form** button.
+- Optional, off by default: `--agent` browser-use fallback (`AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true`, `browser-use==1.0.12`).
+- Setup: `pip install -e '.[autofill]' && python -m playwright install chromium` (or keep Chrome and set `AUTOFILL_CHROME_CHANNEL=chrome`). See MANUAL_STEPS.md §13.
 
 ## Commands
 

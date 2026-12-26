@@ -470,6 +470,16 @@ def telegram_review(settings, db: Database, bot, *, watch: bool = True):
                 except ValueError:
                     bot.answer(cq["id"], "bad payload")
                     continue
+                if kind == "ja":
+                    from .autofill.telegram_cards import mark_applied, enqueue_for_url
+                    if action == "mark":
+                        ok = mark_applied(db, ident_i)
+                        bot.answer(cq["id"], "Marked Applied ✓" if ok else "Could not update")
+                    elif action == "fill":
+                        bot.answer(cq["id"], "Tap is queued — run `jobauto autofill-worker` if it doesn't start in the bot daemon")
+                    else:
+                        bot.answer(cq["id"], "unknown autofill action")
+                    continue
                 if kind == "lead":
                     if action == "approve":
                         ok, msg = approve_lead(ident_i, settings, db)
