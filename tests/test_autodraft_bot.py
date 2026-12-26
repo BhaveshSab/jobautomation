@@ -20,7 +20,7 @@ GOOD = {
              "webhook settlement and 692 automated checks. Alongside it, AssetFlow covers NestJS, Postgres, and 451 tests "
              "with a 14 s row-verified S3 restore.\n"
              "Happy to take a scoped webhook or reconciliation task off your plate as a remote intern. "
-             "AssetFlow: https://bhaveshsabnani.tech/assetflow | Portfolio: https://bhaveshsabnani.tech\n"
+             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab\n"
              "I can send my resume PDF over if useful.\n"
              "Bhavesh Sabnani"),
     "resume_track": "backend",

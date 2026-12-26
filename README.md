@@ -34,10 +34,19 @@ WeWorkRemotely RSS · HireDoor · Bluesky       ─┘
    VERBATIM pay_evidence · funding_stage & funding_days_ago · grounded decision_makers
 5. Lane gating (REJECT_UNPAID, REQUIRE_REMOTE w/ unclear-only funded exemption,
    India geo eligibility, REQUIRE_EXPLICIT_PAID_ON_JOBS, PASTE_REQUIRE_STIPEND)
-   + 0–100 scoring (funding tiers +35/+20/+10, stage boost/penalty, stack, DM role)
+   + 0–100 BALANCED score: funding bucket (recency ≤14d +25 / ≤45d +15 / ≤90d +8,
+   pre_seed|seed +10, series_a +5, cap 35) and hiring bucket (role recency ≤7d +30 /
+   ≤14d +25 / ≤30d +15 / ≤60d +8, undated +15, cap 30) combined with max(...) so a
+   funded-only startup can no longer outrank an active hiring one; + intent (intern +10,
+   remote +5), dual-signal +10, stack min(25, 10+5·hits), penalties (onsite −15,
+   non-India-remote −25, unpaid −20, series_b+ −10); breakdown persisted in
+   score_lane / score_breakdown
                      ▼
-6. GLOBAL SORT before any paid call: (funding_tier DESC, score DESC, signal_date DESC)
-   + FUNDED_DAILY_RESERVED_SLOTS first claim for recently funded startups
+6. GLOBAL SORT before any paid call: two-lane company-level slot allocation —
+   HIRING_DAILY_RESERVED_SLOTS (default 3) hiring companies + FUNDED_DAILY_RESERVED_SLOTS
+   (default 2) funded companies, counted in COMPANIES, spillover fills remaining
+   ceil(DAILY_DRAFT_CAP / MAX_CONTACTS_PER_COMPANY) capacity with the highest-scoring
+   leftovers; selection summary logged (selected hiring/funded, spillover, dropped_below_threshold)
                      ▼
 7. Enrich & verify from top of queue down (stops at DAILY_DRAFT_CAP / credit caps):
    Inline post/site emails: ZeroBounce `/v2/validate` PRIMARY (POST form, `unknown`=0 credits)
@@ -75,8 +84,12 @@ WeWorkRemotely RSS · HireDoor · Bluesky       ─┘
 
 | Lane | Sources | Where items land | Credits & action |
 | --- | --- | --- | --- |
-| **1. Direct API / RSS / keyless JSON polling** (`collect_all`) | YC directory, HN Who-is-Hiring, Show HN, funding RSS (TechCrunch, Inc42 + AI-startup news, Entrackr, YourStory + AI-startup news, EU-Startups, Sifted, Tech.eu, Crunchbase), **Product Hunt official Atom feeds** (base + verified `artificial-intelligence`, `developer-tools`, `open-source` categories), **ATS watchlist** (`greenhouse`, `lever`, `ashby`, `recruitee`, `smartrecruiters`, `workable`), **Remotive**, **Jobicy**, **RemoteOK**, **Arbeitnow**, **Himalayas**, **WeWorkRemotely RSS** (`/categories/*.rss`), **HireDoor** (`hiredoor.in`), **Bluesky `searchPosts`** | Cold `leads` → hybrid Gemini classification → global sort → Hunter/Datagma + ZeroBounce waterfall → draft → your approval | Spends finder/verifier credits only after pre-filters, anti-scam guard, site fetch and score ranking; human approval before any email |
-| **2. Gmail digest alerts** (`apply_manual` — never scraped) | Gmail label **`Outreach/Alerts`** (sender-domain fallback until label exists): **YC Work at a Startup**, **Wellfound**, **MyInternships.in**, **Instahyre**, **Indeed India (Remote filter alerts)** + LinkedIn alerts + **PrepNPlaced** alert emails; plus JSearch (if key set) and **PrepNPlaced weekly manual-check reminder** | **`manual_jobs` table ONLY** (`jobauto manual-apply --source gmail`) | Read-only Gmail GET calls (never modifies labels/read state), incremental `after:` watermark, `0` finder/verifier/Gemini credits, never cold-emailed — apply manually yourself |
+| **1. Direct API / RSS / keyless JSON polling** (`collect_all`) | YC directory, HN Who-is-Hiring, Show HN, funding RSS (TechCrunch, Inc42 + AI-startup news, Entrackr, YourStory + AI-startup news, EU-Startups, Sifted, Tech.eu, Crunchbase), **Product Hunt official Atom feeds** (base + verified `artificial-intelligence`, `developer-tools`, `open-source` categories), **ATS watchlist** (`greenhouse`, `lever`, `ashby`, `recruitee`, `smartrecruiters`, `workable`), **Remotive**, **Jobicy**, **RemoteOK**, **Arbeitnow**, **Himalayas**, **WeWorkRemotely RSS** (`/categories/*.rss`), **HireDoor** (`hiredoor.in`), **Bluesky `searchPosts`**, **GullyHire MCP** (`https://gullyhire.in/jobs-mcp`, `search_jobs(city="remote")` for Indian startup intern/fresher roles), **ATS slug discovery** (`site:jobs.ashbyhq.com` / `site:job-boards.greenhouse.io` via Google CSE → Brave → Bing, validated against the public ATS JSON APIs and merged into the watchlist) | Cold `leads` → hybrid Gemini classification → global sort → Hunter/Datagma + ZeroBounce waterfall → draft → your approval | Spends finder/verifier credits only after pre-filters, anti-scam guard, site fetch and score ranking; human approval before any email |
+| **2. Gmail digest alerts** (`apply_manual` — never scraped) | Gmail label **`job-alerts`** (legacy alias `Outreach/Alerts`; sender-domain fallback until label exists): **YC Work at a Startup**, **Wellfound**, **MyInternships.in**, **Instahyre**, **Indeed India (Remote filter alerts)**, **HiringCafe**, **Cutshort**, **hirehire.in**, **Monster**, LinkedIn alerts + **PrepNPlaced** alert emails; plus JSearch (if key set), **PrepNPlaced / Rightfit / Peak XV weekly manual-check reminders** | **`manual_jobs` table ONLY** (`jobauto manual-apply --source gmail`) — except ATS slugs found in alert links (harvested into the watchlist) and an Indeed lead only when its company resolves to a real early-stage product domain | Read-only Gmail GET calls (never modifies labels/read state), incremental `after:` watermark, `0` finder/verifier/Gemini credits, never cold-emailed — apply manually yourself |
+
+Manual-only by design (never automated, no scrapers): **Rightfit** (proof-of-work channel — you send a 2–3 line pitch with your top 3 links yourself), **Peak XV Careers** bookmark check (`https://careers.peakxv.com/jobs?remoteOnly=true&postedSince=P7D`, weekly reminder).
+
+Cold-email link policy: drafts contain **GitHub links only** (`https://github.com/BhaveshSab` + project repos) and the exact phrase **“Demo video available here”** — live/deployed links (`bhaveshsabnani.tech`, `*.vercel.app`) are stripped and rejected by `validate_draft`.
 | **3. Bounty shortlist (human-only action)** | **GitHub Issue Search** for open cash bounties (`label:bounty` + `$`/`USDC`/`USD`, Algora mentions, `TypeScript`/`Python`/`C++` stacks) filtered by low comment count (≤8 proxy), min bounty ($50), age ≤45d | **`manual_jobs` table ONLY** with `source = bounty:github` or `bounty:algora` (`jobauto manual-apply --source bounty`) | Optional `GITHUB_TOKEN` (public read only) raises search rate limits. **Never auto-comments `/attempt`, never opens PRs, never cold-emails.** Verify open/unclaimed status & competing PRs manually, then act manually |
 
 Live-verified late-2026 source quirks handled automatically:
@@ -113,6 +126,8 @@ jobauto manual-apply --refresh --source bounty   # pull fresh shortlist/manual i
 jobauto stats                 # granular status counts + Hunter, Datagma & ZeroBounce monthly ledgers
 jobauto fill <application-url>   # open the form in a VISIBLE browser, fill known fields, STOP before submit
 jobauto autofill-worker          # process queued autofill runs enqueued by the Telegram 🤖 Autofill Form button
+jobauto discover-slugs [--max N] [--query "site:jobs.ashbyhq.com (...)"]   # find + validate new Ashby/Greenhouse/Lever slugs
+jobauto gullyhire [--city remote] [--limit 20] [--max-jobs 40]            # GullyHire MCP: Indian startup intern/fresher roles
 ```
 
 Per-post Lane B (LinkedIn/Wellfound flow):
@@ -127,7 +142,7 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 ## Universal form autofill (`jobauto fill` / `/fill`) — never auto-submits
 
 - Opens the application URL in a **visible** Chrome window with a dedicated persistent profile (`./data/browser_profile/`), reads the whole page (iframes, open shadow DOM, Google-Forms-style `role=listitem` layouts), and fills identity, education, links and open-ended answers from **verified facts only** (`config/profile.yaml` → `autofill:` — resume bank, no invented metrics, EEO stays blank unless you set it).
-- Handles ATS landing flows: job-ID-matched **Apply** clicks (Similar-jobs cards are never clicked), Workday **Apply Manually** (never "Autofill with Resume"), cookie-consent banners (never terms/NDA), and stops dead on review/submit screens, login, 2FA or CAPTCHAs — those always pause for you.
+- Handles ATS landing flows: job-ID-matched **Apply** clicks (Similar-jobs cards are never clicked), Workday **Apply Manually** (never "Autofill with Resume"), cookie-consent banners (never terms/NDA), and stops dead on review/submit screens, login, 2FA or CAPTCHAs — those always pause for you. Slow JS-rendered boards (Ashby, Greenhouse) are waited on until real form controls paint; **invisible** reCAPTCHA iframes (`size=invisible`) are ignored (not a human challenge), visible challenge frames still pause.
 - **Never clicks the final Submit/Apply/Confirm** — a code-level guard blocks it (plus `<form>` POSTs) until you take over the window; a non-blocking overlay marks green = filled, red = needs you.
 - Open-ended answers are written from your verified project bank (word-tiered, anti-cliché lint, cross-field rotation) and flagged when a fact isn't in your profile.
 - Telegram: `/fill <url>` runs it with live progress + a **✅ Mark Applied** button (SQLite `autofill_runs`). Apply-manually jobs with URLs get a **🤖 Autofill Form** button.
@@ -147,10 +162,14 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 | `jobauto regen <id> [--note "shorter"]` | Regenerate a draft with optional instruction |
 | `jobauto set-email <id> <email>` | Manually set/verify an email (MX-first verification) |
 | `jobauto draft-pending` | Draft previously enriched leads that were parked (0 enrichment credits) |
+| `jobauto rescore [--dry-run] [--limit N]` | Re-score un-drafted/pending leads (new, discovered, enriched, verified, pending, failed_fetch) with the current balanced score model; prints before/after lane counts above `SCORE_THRESHOLD`; never touches drafted/sent/rejected rows |
 | `jobauto followups [--dry-run] [--no-check]` | Queue Day-4/10 follow-ups (default: inspect Gmail thread, fail closed) |
 | `jobauto check-replies` | Mark leads `replied`/`bounced`, cancel follow-ups, sync sent Gmail drafts |
 | `jobauto list / show <id> / stats / doctor [--ping]` | Introspection & setup checks |
 | `jobauto gmail-auth` | One-time Gmail OAuth (scopes: gmail.send, gmail.compose, gmail.readonly) |
+| `jobauto discover-slugs [--max N] [--query Q]` | Run ATS slug discovery now (Google CSE / Brave / Bing `site:` queries, validated via public ATS JSON) and store new slugs in `ats_discovered` |
+| `jobauto gullyhire [--city remote] [--limit N] [--max-jobs N]` | Pull GullyHire MCP (`search_jobs`) startup roles for Indian interns/freshers |
+| `jobauto fill <url> [--dry-run]` | Edge/Chrome visible autofill (set `AUTOFILL_CHROME_CHANNEL=msedge` to use Edge); fills known fields, never submits |
 
 ## Granular lifecycle states & migrations
 
@@ -162,11 +181,25 @@ Every lead stores `company_domain` (canonical root domain), `first_seen_at` (loc
 
 Schema upgrades are **idempotent**: opening an existing `jobautomation.db` adds missing columns via `ALTER TABLE`, backfills `company_domain`/`first_seen_at`/`sources`, drops the old broken unique `(domain, contact_email)` index, and creates `manual_jobs` — **without losing any history**. `JOB_AUTO_DB` relative paths always resolve against the repository root, so Windows Task Scheduler or cron launched from another directory never opens an empty database.
 
+## Backup LLM APIs — OpenRouter + Groq (3-key pool) + NVIDIA NIM (automatic failover)
+
+Gemini stays first. If every Gemini key/model fails (429/503/timeout/non-JSON, or no Gemini key set), `GeminiClient.generate_json()` automatically falls through to OpenAI-compatible Chat Completions providers in `LLM_BACKUP_ORDER` (default `openrouter,groq,nvidia`):
+
+| Provider | Env keys | Default model | Notes |
+| --- | --- | --- | --- |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` | `auto` routes every request to the **best available model at that moment** (override with `OPENROUTER_MODEL` / `OPENROUTER_DRAFT_MODEL`, fallbacks in `OPENROUTER_MODEL_FALLBACKS`) |
+| Groq | `GROQ_API_KEY`, `GROQ_API_KEY2`, `GROQ_API_KEY3` | `openai/gpt-oss-120b` | Strongest hosted open-weight model first, then `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`; a 429/bad key on one key tries the next key for the same model before switching models |
+| NVIDIA NIM | `NVIDIA_API_KEY` | `deepseek-ai/deepseek-v3.1` | `build.nvidia.com` endpoint `https://integrate.api.nvidia.com/v1/chat/completions` (override via `NVIDIA_BASE_URL`); fallbacks `openai/gpt-oss-120b`, `meta/llama-3.3-70b-instruct` |
+
+- **Drafting emails** (`task="draft"`: cold emails, LinkedIn replies, follow-ups) always requests the strongest model configured: Gemini draft chain first (`GEMINI_DRAFT_MODEL` → fallbacks), then `OPENROUTER_DRAFT_MODEL` (or `OPENROUTER_MODEL`, default `openrouter/auto`), then `GROQ_DRAFT_MODEL` (or `GROQ_MODEL`), then `NVIDIA_DRAFT_MODEL` (or `NVIDIA_MODEL`).
+- Failover rules: 401/402/403 disables that **key** for 10 min (next Groq key is tried); 429 cools down only that key+model for 30 s; 404/5xx/non-JSON moves to the next model; a 400 mentioning `response_format` retries once without JSON mode; timeouts move to the next provider. `gemini.last_used_model` / `last_used_key_label` record which provider+model+key answered (e.g. `openrouter:openrouter/auto`, `groq#key2`).
+- `jobauto doctor --ping` checks all backup keys and reports which provider answered. Keys are optional and read from `.env` only — add them yourself.
+
 ## Free-tier stack (₹0)
 
 | Piece | Service | Allowance & credit hygiene |
 | --- | --- | --- |
-| Hybrid classification + drafting | Gemini free tier (`gemini-3.5-flash-lite` default) | Paced by `GEMINI_MIN_INTERVAL_SECONDS`, 429/503 backoff, dynamic 404 fallback to live Gemini 3 models |
+| Hybrid classification + drafting | Gemini free tier (`gemini-3.5-flash-lite` default) → OpenRouter → Groq (3-key pool) → NVIDIA NIM backups | Paced by `GEMINI_MIN_INTERVAL_SECONDS`, 429/503 backoff, dynamic 404 fallback to live Gemini 3 models; backup providers are only called after Gemini fails |
 | Primary email finder | Hunter Email Finder | `HUNTER_MONTHLY_CAP=50`; **1.0 credit includes verification** (`email_verifier='hunter_finder'`; ZB & Email Verifier skipped on verified hits) |
 | Secondary email finder | Datagma `/v6/findEmail` | `DATAGMA_MONTHLY_CAP=90` cushion under Free 100/mo; `datagma_YYYY-MM` ledger; verified=+1, Most Probable/catch-all=0 & held; never calls `/v2/guessformat` |
 | Primary email verifier (inline / non-Finder emails) | ZeroBounce `/v2/validate` | `ZEROBOUNCE_MONTHLY_CAP=95` cushion under Free 100/mo; POST form body (key never in URL); `unknown` costs 0 credits and is not sendable |

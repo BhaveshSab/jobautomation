@@ -33,7 +33,7 @@ from .models import (
 )
 from .prompts import build_draft_prompt
 from .profile import load_profile
-from .score import score_lead
+from .score import is_hiring_lead, score_lead
 from .sources import collect_all
 from .sources.manual_track import run_manual_track
 from .textutil import (
@@ -46,7 +46,7 @@ from .textutil import (
 log = logging.getLogger("jobauto.pipeline")
 
 JOB_LIKE = {"remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "hn-whohiring",
-            "weworkremotely", "hiredoor", "bluesky", "gmail-alert"}
+            "weworkremotely", "hiredoor", "bluesky", "gmail-alert", "gullyhire"}
 PASTE_LIKE = {"linkedin", "wellfound", "paste"}
 
 
@@ -248,13 +248,17 @@ class DraftValidationError(Exception):
 VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
 
 
+# Cold-email links are GitHub-only (never live/deployed links such as bhaveshsabnani.tech or *.vercel.app).
 _VERIFIED_URLS = {
-    "https://bhaveshsabnani.tech",
-    "https://bhaveshsabnani.tech/assetflow",
+    "https://github.com/bhaveshsab",
+    "https://github.com/bhaveshsab/assetflow",
     "https://github.com/bhaveshsab/auditlens",
     "https://github.com/bhaveshsab/cuebolt",
-    "https://github.com/bhaveshsab",
+    "https://bhaveshsab.github.io/assetflow/demo",
+    "https://bhaveshsab.github.io/auditlens/demo",
+    "https://bhaveshsab.github.io/cuebolt/demo",
 }
+_DEMO_VIDEO_PHRASE = "demo video available here"
 
 
 def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "") -> dict:
@@ -303,16 +307,18 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "")
     if is_linkedin and not (1 <= len(urls) <= 2):
         raise DraftValidationError(f"LinkedIn body must contain 1-2 verified URLs (found {len(urls)})")
     if not is_linkedin:
-        if len(urls) != 2:
-            raise DraftValidationError(f"cold body must contain EXACTLY 2 URLs (one project + one portfolio, found {len(urls)})")
+        if not (2 <= len(urls) <= 3):
+            raise DraftValidationError(f"cold body must contain 2-3 URLs (project GitHub link + GitHub profile, optional demo link, found {len(urls)})")
         norm = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:")).lower() for u in urls]
-        if len(set(norm)) != 2:
-            raise DraftValidationError("cold body must contain 2 distinct URLs (one project + one portfolio)")
-        if "https://bhaveshsabnani.tech" not in norm:
-            raise DraftValidationError("cold body must include portfolio URL https://bhaveshsabnani.tech")
+        if len(set(norm)) != len(norm):
+            raise DraftValidationError("cold body must contain distinct URLs (project GitHub link + GitHub profile)")
         for u, n in zip(urls, norm):
             if n not in _VERIFIED_URLS:
-                raise DraftValidationError(f"unverified URL in cold body: {u}")
+                raise DraftValidationError(f"unverified or live URL in cold body: {u} — use GitHub links only")
+        if not any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norm):
+            raise DraftValidationError("cold body must include a GitHub link (https://github.com/BhaveshSab or a GitHub Pages demo link)")
+        if _DEMO_VIDEO_PHRASE not in body.lower():
+            raise DraftValidationError("cold body must include the phrase 'Demo video available here'")
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     if not lines or lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
         raise DraftValidationError("body must end strictly with 'Bhavesh' or 'Bhavesh Sabnani' on the last line (no title block)")
@@ -336,8 +342,11 @@ def _clean_emdashes(text: str) -> str:
 
 
 def _strip_banned_url_and_utc(text: str) -> str:
-    t = re.sub(r"https?://vendor-bridge-kagnus\.vercel\.app[^\s]*", "https://bhaveshsabnani.tech", text or "", flags=re.I)
-    t = re.sub(r"vendor-bridge-kagnus\.vercel\.app", "bhaveshsabnani.tech", t, flags=re.I)
+    t = re.sub(r"https?://vendor-bridge-kagnus\.vercel\.app[^\s]*", "https://github.com/BhaveshSab", text or "", flags=re.I)
+    t = re.sub(r"vendor-bridge-kagnus\.vercel\.app", "github.com/BhaveshSab", t, flags=re.I)
+    # Live portfolio links are banned in outreach mail: rewrite any that slip through to the GitHub profile.
+    t = re.sub(r"https?://(?:www\.)?bhaveshsabnani\.tech(?:/assetflow)?[^\s)]*", "https://github.com/BhaveshSab", t, flags=re.I)
+    t = re.sub(r"(?:www\.)?bhaveshsabnani\.tech(?:/assetflow)?", "github.com/BhaveshSab", t, flags=re.I)
     t = re.sub(r"\s*\(\s*UTC\s*\+\s*0?5[:.]30\s*\)", "", t, flags=re.I)
     t = re.sub(r"\bUTC\s*\+\s*0?5[:.]30\b", "", t, flags=re.I)
     return t
@@ -704,6 +713,110 @@ def enrichment_order(leads: list[Lead], settings, *, funding_first: bool = True)
     return reserved + rest
 
 
+# ----------------------- two-lane daily slot allocation -----------------------
+def _company_key(lead: Lead) -> str:
+    return ((getattr(lead, "company_domain", "") or "")
+            or canonical_company_domain(getattr(lead, "domain", "") or "")
+            or (getattr(lead, "domain", "") or "")
+            or (getattr(lead, "company", "") or "")
+            or (getattr(lead, "source_url", "") or "")).strip().lower()
+
+
+def lead_slot_lane(lead: Lead) -> str:
+    """Slot lane for allocation: 'hiring' (active open role, incl. dual) or 'funded' (funding-only)."""
+    lane = (getattr(lead, "score_lane", "") or "").strip().lower()
+    if lane in ("hiring", "dual"):
+        return "hiring"
+    if lane == "funded":
+        return "funded"
+    return "hiring" if is_hiring_lead(lead) else "funded"
+
+
+def plan_daily_selection(leads: list[Lead], settings, *, funding_first: bool = False,
+                         now: datetime | None = None) -> tuple[list[Lead], dict]:
+    """Two-lane company-level daily slot allocation with spillover.
+
+    * Only leads with ``score >= threshold`` qualify (YC keeps its relaxed gate).
+    * Companies are bucketed into ``hiring`` (active open role, incl. dual-signal leads) and
+      ``funded`` (funding signal only, no open role); each bucket is ranked by score DESC, recency.
+    * Picks up to HIRING_DAILY_RESERVED_SLOTS hiring companies and FUNDED_DAILY_RESERVED_SLOTS
+      funded companies (both counted in COMPANIES, not drafts/contacts).
+    * Spillover fills any remaining company capacity (DAILY_DRAFT_CAP // max_contacts_per_company)
+      with the highest-scoring leftover companies from either lane, so unused slots never go to waste.
+    """
+    thr_default = max(0, int(getattr(settings, "score_threshold", 50) or 50))
+    yc_thr = max(0, int(getattr(settings, "yc_score_threshold", 30) or 30))
+    cap = max(1, int(getattr(settings, "daily_draft_cap", 10) or 10))
+    per_company = max(1, int(getattr(settings, "max_contacts_per_company", 2) or 2))
+    max_companies = max(1, (cap + per_company - 1) // per_company)   # ceil(cap / per_company): 10/2=5, 3/2=2
+    hiring_quota = min(max(0, int(getattr(settings, "hiring_daily_reserved_slots", 3) or 0)), max_companies)
+    funded_quota = min(max(0, int(getattr(settings, "funded_daily_reserved_slots", 2) or 0)),
+                       max_companies - hiring_quota)
+
+    def _qualifies(l: Lead) -> bool:
+        t = yc_thr if (l.source or "").strip().lower() == "yc" else thr_default
+        return int(l.score or 0) >= t
+
+    def _rank(l: Lead):
+        return (int(l.score or 0), _signal_ts(l))
+
+    best: dict[str, Lead] = {}
+    for l in leads:
+        if not _qualifies(l):
+            continue
+        ck = _company_key(l)
+        cur = best.get(ck)
+        if cur is None or _rank(l) > _rank(cur):
+            best[ck] = l
+
+    below_keys: dict[str, set] = {"hiring": set(), "funded": set()}
+    for l in leads:
+        ck = _company_key(l)
+        if ck in best:
+            continue
+        below_keys[lead_slot_lane(l)].add(ck)
+    below = {k: len(v) for k, v in below_keys.items()}
+
+    hiring_pool = sorted([l for l in best.values() if lead_slot_lane(l) == "hiring"], key=_rank, reverse=True)
+    funded_pool = sorted([l for l in best.values() if lead_slot_lane(l) == "funded"], key=_rank, reverse=True)
+
+    picked_h = hiring_pool[:hiring_quota]
+    picked_f = funded_pool[:funded_quota]
+    remaining_slots = max(0, max_companies - len(picked_h) - len(picked_f))
+    leftovers = sorted(hiring_pool[hiring_quota:] + funded_pool[funded_quota:], key=_rank, reverse=True)
+    spill = leftovers[:remaining_slots]
+
+    ordered = (picked_f + picked_h + spill) if funding_first else (picked_h + picked_f + spill)
+
+    spill_h = sum(1 for l in spill if lead_slot_lane(l) == "hiring")
+    spill_f = len(spill) - spill_h
+    h_companies = len(picked_h) + spill_h
+    f_companies = len(picked_f) + spill_f
+    stats = {
+        "hiring_companies": h_companies,
+        "funded_companies": f_companies,
+        "hiring_drafts": min(cap, h_companies * per_company),
+        "funded_drafts": min(cap, f_companies * per_company),
+        "spillover": len(spill),
+        "spillover_hiring": spill_h,
+        "spillover_funded": spill_f,
+        "dropped_below_threshold": below,
+        "max_companies": max_companies,
+        "per_company": per_company,
+        "hiring_quota": hiring_quota,
+        "funded_quota": funded_quota,
+        "selected_companies": len(ordered),
+        "unselected_qualified": max(0, len(best) - len(ordered)),
+    }
+    stats["summary"] = (
+        f"selected hiring={h_companies} companies ({h_companies * per_company} drafts), "
+        f"funded={f_companies} companies ({f_companies * per_company} drafts), "
+        f"spillover={len(spill)}, "
+        f"dropped_below_threshold={{hiring: {below['hiring']}, funded: {below['funded']}}}"
+    )
+    return ordered, stats
+
+
 # ----------------------- persistence helpers -----------------------
 def _persist(db: Database, lead: Lead, existing_id: int | None = None) -> int | None:
     lead.company_domain = lead.company_domain or canonical_company_domain(lead.domain or "") or lead.domain
@@ -826,9 +939,10 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             lead.last_error = "; ".join(post_reasons)
             db.insert_lead(lead)
             return lead.status
-        if lead.score < max(0, settings.score_threshold - 15):
+        pre_floor = _pre_score_floor(lead, settings)
+        if lead.score < pre_floor:
             lead.status = STATUS_REJECTED_SCORE
-            lead.last_error = f"post-site score {lead.score} below pre-enrichment floor {max(0, settings.score_threshold - 15)}"
+            lead.last_error = f"post-site score {lead.score} below pre-enrichment floor {pre_floor}"
             db.insert_lead(lead)
             return lead.status
 
@@ -866,9 +980,10 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         return lead.status
 
     lead.score = score_lead(lead, settings)
-    if lead.score < settings.score_threshold and not force:
+    final_threshold = _final_score_threshold(lead, settings)
+    if lead.score < final_threshold and not force:
         lead.status = STATUS_REJECTED_SCORE
-        lead.last_error = f"post-enrichment score {lead.score} < {settings.score_threshold}"
+        lead.last_error = f"post-enrichment score {lead.score} < {final_threshold}"
         _persist(db, lead)
         return lead.status
 
@@ -883,7 +998,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             return lead.status
     else:
         lead.status = STATUS_ENRICHED
-        lead.last_error = "no GEMINI_API_KEY — enriched & parked for `jobauto draft-pending`"
+        lead.last_error = "no LLM API key (Gemini/OpenRouter/Groq) — enriched & parked for `jobauto draft-pending`"
 
     lid = _persist(db, lead)
     if lid and draft_auto and lead.status == STATUS_DRAFTED:
@@ -1073,10 +1188,14 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     sorted_survivors = sort_leads_globally(survivor_leads)
     # Keep mapping lead -> retry_id (key by id())
     retry_map = {id(l): rid for l, rid in survivors}
-    ordered_leads = enrichment_order(sorted_survivors, settings, funding_first=funding_first)
+    ordered_leads, selection = plan_daily_selection(sorted_survivors, settings, funding_first=funding_first)
+    summary["selection_summary"] = selection["summary"]
+    summary["selection"] = selection
+    log.info("daily slot allocation: %s", selection["summary"])
 
     # Stage 8 & 9: enrich from top of sorted queue down, stop at DAILY_DRAFT_CAP / caps
     drafted_this_run = 0
+    summary["daily_cap"] = 0
     for idx, lead in enumerate(ordered_leads):
         if db.drafts_made_today() >= settings.daily_draft_cap:
             # Leave remaining queue untouched (no credits spent, retrievable next run)
@@ -1128,7 +1247,7 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
                 continue
         else:
             lead.status = STATUS_ENRICHED
-            lead.last_error = "no GEMINI_API_KEY — enriched & parked for `jobauto draft-pending`"
+            lead.last_error = "no LLM API key (Gemini/OpenRouter/Groq) — enriched & parked for `jobauto draft-pending`"
 
         lid = _persist(db, lead, rid)
         if lead.status == STATUS_DRAFTED:
@@ -1153,6 +1272,11 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
                     pass
         else:
             summary[lead.status] += 1
+
+    # Qualified companies that did not fit into today's company slots were deferred only because
+    # the daily draft cap is already full — count them under `daily_cap` for the summary.
+    if db.drafts_made_today() >= settings.daily_draft_cap:
+        summary["daily_cap"] += int(selection.get("unselected_qualified") or 0)
 
     # Also draft any previously enriched backlog if daily draft cap still has room and Gemini is available
     if gemini.available and db.drafts_made_today() < settings.daily_draft_cap:
@@ -1215,15 +1339,71 @@ def _update_watermarks(settings, db: Database, health: dict) -> None:
             db.set_watermark(key, now_iso)
 
 
+RESCORE_PENDING_STATUSES = ("new", "discovered", "enriched", "verified", "pending", "failed_fetch")
+
+
+def rescore_pending(settings, db: Database, *, dry_run: bool = False, limit: int | None = None) -> dict:
+    """Re-score un-drafted / pending leads with the current balanced score model.
+
+    Only touches pending statuses (RESCORE_PENDING_STATUSES) — never drafted, sent, replied,
+    bounced or rejected rows. Returns before/after lane counts above the threshold.
+    """
+    q = ("SELECT * FROM leads WHERE status IN (%s) ORDER BY id" % ",".join("?" * len(RESCORE_PENDING_STATUSES)))
+    params: list = list(RESCORE_PENDING_STATUSES)
+    if limit:
+        q += " LIMIT ?"
+        params.append(int(limit))
+    rows = db.conn.execute(q, params).fetchall()
+    thr = max(0, int(getattr(settings, "score_threshold", 50) or 50))
+    yc_thr = max(0, int(getattr(settings, "yc_score_threshold", 30) or 30))
+    lanes = ("hiring", "funded", "dual", "none")
+    before = {**{k: 0 for k in lanes}, "below": 0}
+    after = {**{k: 0 for k in lanes}, "below": 0}
+    changed = 0
+    samples: list[dict] = []
+    for row in rows:
+        lead = Lead.from_row(row)
+        old_score = int(lead.score or 0)
+        old_lane = (lead.score_lane or "").strip().lower() or ("hiring" if is_hiring_lead(lead) else "funded")
+        old_thr = yc_thr if (lead.source or "").strip().lower() == "yc" else thr
+        if old_score >= old_thr:
+            before[old_lane if old_lane in before else "none"] += 1
+        else:
+            before["below"] += 1
+
+        new_score = score_lead(lead, settings)
+        new_lane = (lead.score_lane or "none").strip().lower()
+        new_thr = _final_score_threshold(lead, settings)
+        if new_score >= new_thr:
+            after[new_lane if new_lane in after else "none"] += 1
+        else:
+            after["below"] += 1
+        if new_score != old_score or (lead.score_lane or "") != (row["score_lane"] or ""):
+            changed += 1
+            if len(samples) < 15:
+                samples.append({"id": row["id"], "company": row["company"], "source": row["source"],
+                                "status": row["status"], "old_score": old_score, "new_score": new_score,
+                                "old_lane": old_lane, "new_lane": new_lane})
+        if not dry_run:
+            db.update_lead(row["id"], score=new_score, funding_tier=int(lead.funding_tier or 0),
+                           funding_days_ago=lead.funding_days_ago,
+                           score_lane=lead.score_lane, score_breakdown=lead.score_breakdown)
+    return {"dry_run": dry_run, "scanned": len(rows), "changed": changed,
+            "before_above_threshold": before, "after_above_threshold": after, "samples": samples}
+
+
 def draft_pending(settings, db: Database, limit: int | None = None, *,
                   gemini: GeminiClient | None = None, profile: dict | None = None) -> dict:
     """Draft any enriched/verified leads parked earlier (e.g. Gemini key missing, or draft validation retry later)."""
     gemini = gemini or GeminiClient(settings)
     profile = profile or load_profile()
+    base_thr = max(0, int(getattr(settings, "score_threshold", 50) or 50))
+    yc_thr = max(0, int(getattr(settings, "yc_score_threshold", 30) or 30))
     rows = db.conn.execute(
         "SELECT * FROM leads WHERE status IN ('enriched','verified') AND contact_email != '' AND subject = '' "
-        "AND score >= ? ORDER BY funding_tier DESC, score DESC, id DESC LIMIT ?",
-        (settings.score_threshold, (limit or settings.daily_draft_cap) * 2)).fetchall()
+        "AND score >= CASE WHEN lower(source) = 'yc' THEN MIN(?, ?) ELSE ? END "
+        "ORDER BY funding_tier DESC, score DESC, id DESC LIMIT ?",
+        (base_thr, yc_thr, base_thr, (limit or settings.daily_draft_cap) * 2)).fetchall()
     done = 0
     for row in rows:
         if db.drafts_made_today() >= settings.daily_draft_cap:

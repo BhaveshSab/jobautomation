@@ -8,11 +8,13 @@ candidate:
   sign_off: "Bhavesh"
   college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (UTC+05:30)"
   links:
-    - "https://bhaveshsabnani.tech"
-    - "https://bhaveshsabnani.tech/assetflow"
+    - "https://github.com/BhaveshSab"
+    - "https://github.com/BhaveshSab/assetflow"
     - "https://github.com/BhaveshSab/auditlens"
     - "https://github.com/BhaveshSab/cuebolt"
-    - "https://github.com/BhaveshSab"
+    - "https://bhaveshsab.github.io/assetflow/demo/"
+    - "https://bhaveshsab.github.io/auditlens/demo/"
+    - "https://bhaveshsab.github.io/Cuebolt/demo/"
   certifications:
     - "Oracle Agentic AI Foundations Associate (95%)"
     - "Redis Associate Developer (JS)"
@@ -25,20 +27,20 @@ resume_facts: |
   - Stack: C++, Python, JS/TS, React/Next.js, Node/Express/NestJS, FastAPI, WebSockets, REST APIs, PostgreSQL, Prisma, Redis, Docker, AWS EC2, Git/GitHub Actions, RAG, MCP, vector DBs, n8n.
   - Hard truth rule: GenAI (RAG, MCP, vector DBs, agentic workflows, n8n) ONLY. Never claim traditional ML, model training, fine-tuning, PyTorch/TensorFlow/scikit-learn, computer vision, OpenCV, OCR, or audio/video pipeline engineering.
 
-  VERIFIED PROJECTS & EXACT URLS (use ONLY these URLs, never invent others):
-  - VendorBridge — https://bhaveshsabnani.tech
+  VERIFIED PROJECTS & EXACT URLS (GitHub links only in outreach mail — never live/deployed links):
+  - VendorBridge — https://github.com/BhaveshSab (GitHub profile; demo video available here)
     Node.js/Express 5 + PostgreSQL/Prisma + React 19 ERP with a row-locked append-only double-entry ledger, signed Stripe webhook settlement, and 692 automated checks.
     (Best for: Node/Express, React, Postgres, Redis, transactional integrity, fintech/B2B SaaS, full-stack.)
-  - AssetFlow — https://bhaveshsabnani.tech/assetflow
+  - AssetFlow — https://github.com/BhaveshSab/assetflow (demo video available here: https://bhaveshsab.github.io/assetflow/demo/)
     NestJS + PostgreSQL asset/maintenance ERP deployed with Terraform on AWS EC2, 451 tests, and a 14 s row-verified S3 restore.
     (Best for: NestJS, TypeScript, DevOps/Terraform/AWS, observability, ERP/SaaS.)
-  - AuditLens — https://github.com/BhaveshSab/auditlens
+  - AuditLens — https://github.com/BhaveshSab/auditlens (demo video available here: https://bhaveshsab.github.io/auditlens/demo/)
     FastAPI-based audit investigation platform (with MCP read-only tools and PostgreSQL/pgvector RAG retrieval with verbatim citations).
     (Best for: Python, FastAPI, PostgreSQL, RAG/MCP/GenAI, audit/compliance/evaluation workflows, fintech/legal AI.)
-  - Cuebolt — https://github.com/BhaveshSab/cuebolt
+  - Cuebolt — https://github.com/BhaveshSab/cuebolt (demo video available here: https://bhaveshsab.github.io/Cuebolt/demo/)
     TypeScript computer-use AI agent with concurrent async agent loops and intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks (929 ms p95 time-to-first-command).
     (Best for: AI agents, LLM tool use, automation, agentic workflows.)
-  - Smart Energy Monitor (EE minor project — no public URL, describe without a link or link portfolio):
+  - Smart Energy Monitor (EE minor project — no public URL, describe without a link or link GitHub profile https://github.com/BhaveshSab):
     ESP32 + PZEM-004T metering, live MQTT telemetry, relay overload protection.
     (Best for: IoT, smart appliances, energy/cleantech, embedded + MQTT backend.)
 
@@ -60,18 +62,18 @@ templates: |
   - Open with ONE concrete product/docs/GitHub/founder detail from <target_data>; mention the round casually in 2-4 words ("after the seed round", "post-seed").
   - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to engineering problem + 2 matched projects (lead 25-35 words + second 12-20 words), DROP the Week-1 task line completely. Body 80-115 words (ceiling 125).
   - Default (product/docs detail available): 2 matched projects + grounded humble Week-1 line ("Happy to take something scoped like <task tied to their docs> off your plate as a remote intern."). Body 95-140 words (ceiling 150).
-  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). EXACTLY 2 distinct URLs: one matched project URL + portfolio https://bhaveshsabnani.tech (never repeat the same URL twice; if the lead project is VendorBridge, use another verified project URL as the project link).
+  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). GitHub links ONLY (never live links like bhaveshsabnani.tech or *.vercel.app): 2-3 distinct verified URLs = matched project GitHub link + GitHub profile https://github.com/BhaveshSab (+ optional GitHub Pages demo link), and always include the exact phrase "Demo video available here" next to the project link (if the lead project is VendorBridge, use https://github.com/BhaveshSab as its project link and the second project's GitHub repo as the second URL).
 
   --- TEMPLATE 2: Product Hunt / Show HN Launch (launch lane) ---
   Cold lane mode: product_launch. Open with a specific feature/stack detail from their launch/docs inside <target_data>.
   - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), optional humble Week-1 line when grounded.
-  - Say "remote intern" once (no "paid"). 2 distinct URLs (1 project + portfolio https://bhaveshsabnani.tech). attach_resume=false. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once (no "paid"). 2-3 distinct GitHub URLs (1 project GitHub link + GitHub profile https://github.com/BhaveshSab, optional demo page) and the exact phrase "Demo video available here". Never live links. attach_resume=false. Body 95-140 words (ceiling 150).
 
   --- TEMPLATE 3: Open Remote Role (open_role lane: HN Who's Hiring, ATS, job boards, Gmail job alerts) ---
   Cold lane mode: open_role. Reference exact stack/requirements from the role post in <target_data>.
   - Match verified requirements only; stay honest about missing bonus items (never claim OpenCV/OCR/ML).
   - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), 1 humble Week-1 line if grounded.
-  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 2 distinct URLs (1 project + portfolio https://bhaveshsabnani.tech). attach_resume=false. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 2-3 distinct GitHub URLs (1 project GitHub link + GitHub profile https://github.com/BhaveshSab, optional demo page) and the exact phrase "Demo video available here". Never live links. attach_resume=false. Body 95-140 words (ceiling 150).
 
   --- LINKEDIN POST REPLY (linkedin_post lane) ---
   Write from scratch per the post (never reuse cold templates). Follow section 4 of the drafting system prompt: poster type (peer builder vs crisp HR), answer EVERY screening question concretely, obey attachment/GitHub asks, attach_resume=true when post asks for resume, <=50 char subject with zero em-dashes and no internal project names, 80-145 words (max 160 for screening question / HR stack), companion linkedin_comment, linkedin_dm (60-100 words with portfolio + GitHub URLs) and linkedin_connect_note (<=280 chars).
@@ -90,12 +92,14 @@ routing_rules: |
      - "devops": DevOps / SRE / cloud / platform / infra / CI-CD roles
      - "frontend": frontend / React / TypeScript UI roles
   2. NEVER mention any prior internship employer or capstone labels. Present VendorBridge purely as a shipped engineering project.
-  3. Use ONLY clean verified URLs below (no other domains):
-     - https://bhaveshsabnani.tech (VendorBridge / portfolio)
-     - https://bhaveshsabnani.tech/assetflow (AssetFlow)
+  3. Use ONLY GitHub URLs below in outreach mail (never live/deployed links such as bhaveshsabnani.tech or *.vercel.app), and always write "Demo video available here" next to the project/GitHub link:
+     - https://github.com/BhaveshSab (GitHub profile; VendorBridge + all demo videos)
+     - https://github.com/BhaveshSab/assetflow (AssetFlow)
      - https://github.com/BhaveshSab/auditlens (AuditLens)
      - https://github.com/BhaveshSab/cuebolt (Cuebolt)
-     - https://github.com/BhaveshSab (GitHub profile, for posts asking for GitHub)
+     - https://bhaveshsab.github.io/assetflow/demo/ (AssetFlow demo video)
+     - https://bhaveshsab.github.io/auditlens/demo/ (AuditLens demo video)
+     - https://bhaveshsab.github.io/Cuebolt/demo/ (Cuebolt demo video)
   4. Subjects: capital first letter (sentence case or Title Case, NEVER all-lowercase), no em-dashes, no exclamation marks, no fake Re:/Fwd:, no "Quick question", no "opportunity", no press-release funding amounts/investor names, and never internal project names (VendorBridge, AssetFlow, AuditLens, CueBolt, ERP) in the subject.
   5. Zero em-dashes (—) anywhere in subject or body. Plain text only (no **bold**, no HTML). No placeholders ([Insert...], {{...}}, TBD). Never mention UTC offsets. Never use banned AI filler phrases (see system prompt list). Do not use the word "LinkedIn" in cold lanes (only in linkedin_post lane).
   6. Sign-off: end strictly with "Bhavesh" or "Bhavesh Sabnani". Greeting: "Hi <First>," when contact/poster first name is known, else "Hi team,".

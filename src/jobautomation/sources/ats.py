@@ -71,12 +71,15 @@ def fetch_greenhouse(slug: str, name: str, domain: str = "") -> list:
             continue
         created = j.get("created_at")
         date = parse_iso_date(created or j.get("updated_at"))
-        out.append(_mk(name, slug, j.get("absolute_url") or f"https://boards.greenhouse.io/{slug}",
+        # Stable job-ID URL so edits (title/location) never look like a brand-new lead.
+        jid = str(j.get("id") or "")
+        listing = j.get("absolute_url") or (f"https://boards.greenhouse.io/{slug}/jobs/{jid}" if jid else f"https://boards.greenhouse.io/{slug}")
+        out.append(_mk(name, slug, listing,
                        title, f"{content} | Location: {loc}",
                        _salary_hints(blob), date, f"ats:greenhouse:{slug}",
                        domain=domain, raw_html=content_html,
                        pub_date_is_updated=not bool(created),
-                       application_link=j.get("absolute_url") or ""))
+                       application_link=listing))
     return out
 
 
@@ -133,11 +136,15 @@ def fetch_ashby(slug: str, name: str, domain: str = "") -> list:
         if not _INTERN_OR_ENTRY.search(blob):
             continue
         date = parse_iso_date(j.get("publishedAt") or j.get("createdAt") or j.get("updatedAt"))
-        out.append(_mk(name, slug, j.get("jobUrl") or j.get("applyUrl") or f"https://jobs.ashbyhq.com/{slug}",
+        # Stable job-ID URL: jobs.ashbyhq.com/<slug>/<jobId> (edits keep the same id).
+        jid = str(j.get("id") or "")
+        job_url = j.get("jobUrl") or (f"https://jobs.ashbyhq.com/{slug}/{jid}" if jid else f"https://jobs.ashbyhq.com/{slug}")
+        apply_url = j.get("applyUrl") or job_url
+        out.append(_mk(name, slug, job_url,
                        title, f"{desc} | Location: {loc} | Workplace: {workplace}",
                        comp_summary or _salary_hints(blob), date, f"ats:ashby:{slug}",
                        domain=domain, is_remote=is_remote, raw_html=html_d,
-                       application_link=j.get("applyUrl") or j.get("jobUrl") or ""))
+                       application_link=apply_url))
     return out
 
 

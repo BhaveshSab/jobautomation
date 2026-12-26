@@ -165,11 +165,46 @@ bounties:
     - 'label:bounty type:issue state:open "C++"'
     - 'algora type:issue state:open'
 
+# ATS slug discovery: periodically run Google site: operators (Google CSE / Brave Search when keys
+# are set, else Bing HTML fallback) to find new Ashby/Greenhouse startup slugs, validate them against
+# the keyless public JSON feeds, and auto-add them to the watchlist (stored in SQLite ats_discovered).
+# Slugs are also harvested free from Greenhouse/Ashby links in Gmail job alerts.
+ats_discovery:
+  enabled: true
+  interval_hours: 24
+  max_per_query: 10
+  max_new_per_run: 20
+  validate: true
+  queries:
+    - 'site:jobs.ashbyhq.com ("software engineer intern" OR "backend intern" OR "AI intern") ("India" OR "Remote")'
+    - 'site:job-boards.greenhouse.io ("intern") ("Node" OR "NestJS" OR "FastAPI" OR "RAG") ("India" OR "Remote")'
+    - 'site:boards.greenhouse.io ("software engineer intern" OR "backend intern") ("India" OR "Remote")'
+    - 'site:jobs.ashbyhq.com ("full stack intern" OR "frontend intern") remote'
+
+# GullyHire public MCP (keyless, read-only) — Indian startups hiring interns/freshers (city="remote").
+gullyhire:
+  enabled: true
+  city: remote
+  levels: ["Intern", "Fresher"]
+  category: Engineering
+  company_type: startup
+  limit: 20
+  max_jobs: 40
+  queries:
+    - "backend"
+    - "full stack"
+    - "AI"
+    - "frontend"
+    - "software"
+
 # Gmail digest lane (apply_manual ONLY — stored in manual_jobs, NEVER cold-emailed, 0 credits).
-# Filters Gmail label 'Outreach/Alerts' (falling back to sender domains when label doesn't exist yet).
-# Covers YC Work at a Startup, Wellfound, MyInternships.in, Instahyre, Indeed India (Remote alerts),
-# PrepNPlaced alerts and LinkedIn alerts. Incremental watermark in SQLite kv; read-only Gmail calls.
+# Filters Gmail label 'job-alerts' (falling back to 'Outreach/Alerts' then sender domains when label
+# doesn't exist yet). Covers YC Work at a Startup, Wellfound, MyInternships.in, Instahyre, Indeed,
+# HiringCafe, Cutshort, HireHire, Monster, PrepNPlaced and LinkedIn alerts. Incremental watermark in
+# SQLite kv; read-only Gmail calls.
 gmail_alerts:
-  label: "Outreach/Alerts"
+  label: "job-alerts"
   max_messages: 25
 prepnplaced_reminder: true   # weekly manual-check reminder row in manual_jobs (no public API/RSS)
+rightfit_reminder: true      # weekly MANUAL proof-of-work channel reminder (never automated/cold-emailed)
+peakxv_reminder: true        # weekly bookmark check: careers.peakxv.com (Consider board, no scraper)

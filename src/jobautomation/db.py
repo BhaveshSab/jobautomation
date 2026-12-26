@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS leads (
   funding_days_ago INTEGER,
   funding_tier INTEGER NOT NULL DEFAULT 0,
   funding_pub_date TEXT NOT NULL DEFAULT '',
+  score_lane TEXT NOT NULL DEFAULT '',
+  score_breakdown TEXT NOT NULL DEFAULT '',
   is_genuine INTEGER,
   genuineness_confidence INTEGER NOT NULL DEFAULT 0,
   classification_json TEXT NOT NULL DEFAULT '',
@@ -142,6 +144,17 @@ CREATE TABLE IF NOT EXISTS manual_jobs (
   pub_date TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS ats_discovered (
+  ats TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  company TEXT NOT NULL DEFAULT '',
+  domain TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '',
+  discovered_at TEXT NOT NULL DEFAULT '',
+  last_checked_at TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (ats, slug)
+);
 """
 
 # (column, DDL definition) for idempotent upgrades of older jobautomation.db files
@@ -174,6 +187,8 @@ _MIGRATION_COLS = [
     ("funding_days_ago", "INTEGER"),
     ("funding_tier", "INTEGER NOT NULL DEFAULT 0"),
     ("funding_pub_date", "TEXT NOT NULL DEFAULT ''"),
+    ("score_lane", "TEXT NOT NULL DEFAULT ''"),
+    ("score_breakdown", "TEXT NOT NULL DEFAULT ''"),
     ("is_genuine", "INTEGER"),
     ("genuineness_confidence", "INTEGER NOT NULL DEFAULT 0"),
     ("classification_json", "TEXT NOT NULL DEFAULT ''"),
@@ -619,6 +634,41 @@ class Database:
     def list_manual_jobs(self, limit: int = 50):
         return self.conn.execute(
             "SELECT * FROM manual_jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+
+    # ---------- discovered ATS slugs (auto-fed into the watchlist) ----------
+    def upsert_discovered_ats(self, ats: str, slug: str, company: str = "", domain: str = "",
+                              source: str = "") -> bool:
+        """Insert a discovered ATS slug. Returns True when it was new."""
+        ats = (ats or "").strip().lower()
+        slug = (slug or "").strip()
+        if not ats or not slug:
+            return False
+        now = utcnow()
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO ats_discovered(ats, slug, company, domain, source, discovered_at, last_checked_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (ats, slug, company or slug, domain or "", source or "", now, now))
+        self.conn.commit()
+        if cur.rowcount > 0:
+            return True
+        # refresh metadata if previously stored with placeholders
+        self.conn.execute(
+            "UPDATE ats_discovered SET company=CASE WHEN ?!='' THEN ? ELSE company END, "
+            "domain=CASE WHEN ?!='' THEN ? ELSE domain END, last_checked_at=? WHERE ats=? AND slug=?",
+            (company or "", company or "", domain or "", domain or "", now, ats, slug))
+        self.conn.commit()
+        return False
+
+    def list_discovered_ats(self, limit: int = 500):
+        return self.conn.execute(
+            "SELECT * FROM ats_discovered ORDER BY discovered_at DESC LIMIT ?", (limit,)).fetchall()
+
+    def known_ats_pairs(self) -> set[tuple[str, str]]:
+        try:
+            rows = self.conn.execute("SELECT ats, slug FROM ats_discovered").fetchall()
+            return {(str(r["ats"]).lower(), str(r["slug"]).lower()) for r in rows}
+        except Exception:  # noqa: BLE001
+            return set()
 
     # ---------- kv ledger & watermarks ----------
     def kv_get(self, key: str, default: str = "0") -> str:

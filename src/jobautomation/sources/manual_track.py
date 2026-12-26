@@ -31,6 +31,7 @@ DEFAULT_LABEL = "Outreach/Alerts"
 GMAIL_SENDER_FALLBACK = (
     "linkedin.com", "indeed.com", "indeed.co.in", "wellfound.com", "ycombinator.com",
     "workatastartup.com", "myinternships.in", "instahyre.com", "prepnplaced.com",
+    "hiring.cafe", "cutshort.io", "cutshort.com", "hirehire.in", "monsterindia.com", "monster.com",
 )
 _NAV_LINK_TEXTS = {
     "home", "login", "log in", "sign in", "sign up", "dashboard", "my jobs", "profile", "settings",
@@ -108,17 +109,23 @@ def _resolve_gmail_label_id(headers: dict, label_name: str = DEFAULT_LABEL) -> s
         if r.status_code != 200:
             return ""
         labels = (r.json() or {}).get("labels") or []
-        target = label_name.lower().strip()
-        for lab in labels:
-            nm = str(lab.get("name") or "").lower().strip()
-            if nm == target:
-                return str(lab.get("id") or "")
-        # Gmail nested labels sometimes expose 'Outreach/Alerts' with spaces around slash
-        compact_target = target.replace(" / ", "/")
+        targets: list[str] = []
+        for part in str(label_name or "").split(","):
+            p = part.strip().lower()
+            if p and p not in targets:
+                targets.append(p)
+        # Common aliases: the user's Gmail label may be 'job-alerts' or the legacy 'Outreach/Alerts'.
+        for alias in ("job-alerts", "outreach/alerts"):
+            if alias not in targets:
+                targets.append(alias)
+        by_name = {}
         for lab in labels:
             nm = str(lab.get("name") or "").lower().strip().replace(" / ", "/")
-            if nm == compact_target:
-                return str(lab.get("id") or "")
+            by_name.setdefault(nm, str(lab.get("id") or ""))
+        for target in targets:
+            compact = target.replace(" / ", "/")
+            if compact in by_name:
+                return by_name[compact]
     except Exception:  # noqa: BLE001
         pass
     return ""
@@ -128,6 +135,14 @@ def _provider_for_message(from_addr: str, subject: str, label_matched: bool, lin
     blob = f"{from_addr} {subject} {' '.join(link_domains)}".lower()
     if "indeed." in blob:
         return "gmail-indeed"
+    if "hiring.cafe" in blob:
+        return "gmail-hiringcafe"
+    if "cutshort." in blob:
+        return "gmail-cutshort"
+    if "hirehire.in" in blob:
+        return "gmail-hirehire"
+    if "monsterindia.com" in blob or "monster.com" in blob:
+        return "gmail-monster"
     if "workatastartup.com" in blob or "ycombinator.com" in blob or "work at a startup" in blob:
         return "gmail-yc"
     if "wellfound.com" in blob:
@@ -211,6 +226,15 @@ def _is_job_url_for_provider(url: str, anchor_text: str, provider: str) -> bool:
         return False
     if provider == "gmail-wellfound":
         return "wellfound.com" in low and any(p in low for p in ("/jobs/", "/l/", "/r/")) and at_low not in _NAV_LINK_TEXTS
+    if provider == "gmail-hiringcafe":
+        return "hiring.cafe" in low and at_low not in _NAV_LINK_TEXTS and len(anchor_text.strip()) >= 4
+    if provider == "gmail-cutshort":
+        return "cutshort." in low and at_low not in _NAV_LINK_TEXTS and len(anchor_text.strip()) >= 4
+    if provider == "gmail-hirehire":
+        return "hirehire.in" in low and at_low not in _NAV_LINK_TEXTS and len(anchor_text.strip()) >= 4
+    if provider == "gmail-monster":
+        return (("monsterindia.com" in low or "monster.com" in low) and at_low not in _NAV_LINK_TEXTS
+                and (any(p in low for p in ("/job", "/jobs", "/viewjob", "/job-openings")) or len(anchor_text.strip()) >= 8))
     if provider in ("gmail-myinternships", "gmail-instahyre", "gmail-prepnplaced"):
         host_hint = {"gmail-myinternships": "myinternships.in", "gmail-instahyre": "instahyre.com", "gmail-prepnplaced": "prepnplaced.com"}[provider]
         return host_hint in low and len(anchor_text.strip()) >= 4 and at_low not in _NAV_LINK_TEXTS
@@ -268,7 +292,9 @@ def _parse_digest_message(msg: dict, mid: str, label_matched: bool, max_jobs_per
             break
 
     # If titled anchors missed but CTA links exist, attach the subject context to top CTA links
-    if not chosen and cta_only_fallback and source in ("gmail-indeed", "gmail-yc", "gmail-wellfound"):
+    if not chosen and cta_only_fallback and source in (
+            "gmail-indeed", "gmail-yc", "gmail-wellfound", "gmail-hiringcafe", "gmail-cutshort",
+            "gmail-hirehire", "gmail-monster"):
         for u, _ in cta_only_fallback[:3]:
             jk = _indeed_jk(u)
             ident = f"jk:{jk}" if jk else f"fp:{_canonical_job_fingerprint(u)}"
@@ -396,6 +422,52 @@ def collect_prepnplaced_reminder() -> list[dict]:
     }]
 
 
+def _weekly_reminder(dedupe_prefix: str, title: str, company: str, source: str, url: str,
+                     raw_text: str) -> list[dict]:
+    iso_year, iso_week, _ = datetime.now(timezone.utc).isocalendar()
+    return [{
+        "dedupe_key": f"{dedupe_prefix}:{iso_year}-W{iso_week:02d}",
+        "title": title,
+        "company": company,
+        "source": source,
+        "source_url": url,
+        "application_link": url,
+        "raw_text": raw_text,
+        "pub_date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }]
+
+
+def collect_rightfit_reminder() -> list[dict]:
+    """Rightfit is a MANUAL proof-of-work channel only — never automated by jobautomation."""
+    return _weekly_reminder(
+        "rightfit-weekly",
+        "Weekly manual check — Rightfit (proof-of-work channel; NEVER cold-emailed or automated)",
+        "Rightfit",
+        "rightfit",
+        "https://www.rightfit.ai",
+        ("Rightfit is strictly a manual proof-of-work channel and stays OUT of jobautomation automation. "
+         "Do NOT send resumes, generic copy-paste messages, or cold DMs with no matching open role. "
+         "Join the Rightfit community job board group and when a fitting AI/SaaS role pops up, manually send "
+         "a 2-3 line pitch with your top 3 live/deployed links (AssetFlow, VendorBridge, AuditLens / CueBolt). "
+         "Never cold-emailed by jobautomation."),
+    )
+
+
+def collect_peakxv_reminder() -> list[dict]:
+    """Peak XV Careers is a quick weekly bookmark check (Consider board) — no brittle scraper."""
+    url = "https://careers.peakxv.com/jobs?remoteOnly=true&postedSince=P7D"
+    return _weekly_reminder(
+        "peakxv-weekly",
+        "Weekly manual check — Peak XV Careers (Consider board; bookmark only, no scraper)",
+        "Peak XV Partners",
+        "peakxv",
+        url,
+        ("Peak XV's board is powered by Consider. Once a week, open this bookmark and skim remote roles "
+         "posted in the last 7 days: " + url + " — apply manually. No scraper is maintained. "
+         "Never cold-emailed by jobautomation."),
+    )
+
+
 def run_manual_track(settings, db, cfg: dict | None = None) -> dict:
     """Persist apply_manual / shortlist items into manual_jobs ONLY. Never touches cold leads or finder credits."""
     if cfg is None:
@@ -405,7 +477,7 @@ def run_manual_track(settings, db, cfg: dict | None = None) -> dict:
         except Exception:  # noqa: BLE001
             cfg = {}
     cfg = cfg or {}
-    counts = {"jsearch": 0, "gmail_digest": 0, "bounties": 0, "prepnplaced": 0}
+    counts = {"jsearch": 0, "gmail_digest": 0, "bounties": 0, "prepnplaced": 0, "rightfit": 0, "peakxv": 0}
     try:
         for r in collect_jsearch(settings):
             if db.insert_manual_job(**r):
@@ -419,6 +491,13 @@ def run_manual_track(settings, db, cfg: dict | None = None) -> dict:
         for r in collect_gmail_digests(settings, db=db, max_messages=max_msgs, label_name=label_nm):
             if db.insert_manual_job(**r):
                 counts["gmail_digest"] += 1
+            # Free ATS slug discovery: Greenhouse/Ashby links in alert emails feed the watchlist.
+            try:
+                from .. import ats_discovery
+                ats_discovery.harvest_slugs_from_urls(
+                    [r.get("application_link"), r.get("source_url")], db, source=r.get("source", "gmail-alert"))
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as e:  # noqa: BLE001
         log.warning("manual track Gmail digest store failed: %s", type(e).__name__)
     try:
@@ -435,4 +514,18 @@ def run_manual_track(settings, db, cfg: dict | None = None) -> dict:
                     counts["prepnplaced"] += 1
     except Exception as e:  # noqa: BLE001
         log.warning("manual track PrepNPlaced reminder store failed: %s", type(e).__name__)
+    try:
+        if cfg.get("rightfit_reminder", True):
+            for r in collect_rightfit_reminder():
+                if db.insert_manual_job(**r):
+                    counts["rightfit"] += 1
+    except Exception as e:  # noqa: BLE001
+        log.warning("manual track Rightfit reminder store failed: %s", type(e).__name__)
+    try:
+        if cfg.get("peakxv_reminder", True):
+            for r in collect_peakxv_reminder():
+                if db.insert_manual_job(**r):
+                    counts["peakxv"] += 1
+    except Exception as e:  # noqa: BLE001
+        log.warning("manual track Peak XV reminder store failed: %s", type(e).__name__)
     return counts

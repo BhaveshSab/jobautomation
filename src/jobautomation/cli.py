@@ -32,7 +32,7 @@ def cmd_run(args):
     summary = run_daily(settings, db, limit=args.limit, dry_run=args.dry_run, notify_fn=notify)
     print("\n=== run summary ===")
     for k, v in sorted(summary.items()):
-        if k == "warnings":
+        if k in ("warnings", "selection"):
             continue
         print(f"{k:>18}: {v}")
     for w in summary.get("warnings", []) if isinstance(summary.get("warnings"), list) else []:
@@ -83,6 +83,21 @@ def cmd_draft_pending(args):
     from .pipeline import draft_pending
     out = draft_pending(settings, db, limit=args.limit)
     print(f"drafted {out['drafted']} pending lead(s). Review with: jobauto review")
+    return 0
+
+
+def cmd_rescore(args):
+    """Re-score un-drafted/pending leads with the balanced two-lane model (dry-run first is safe)."""
+    settings = load_settings()
+    db = _db(settings)
+    from .pipeline import rescore_pending
+    res = rescore_pending(settings, db, dry_run=bool(args.dry_run), limit=args.limit)
+    print(f"rescore{' (dry run — nothing written)' if res['dry_run'] else ''}: scanned {res['scanned']} pending lead(s), changed {res['changed']}")
+    print(f"  before above threshold: {res['before_above_threshold']}")
+    print(f"  after  above threshold: {res['after_above_threshold']}")
+    for s in res["samples"]:
+        print(f"  #{s['id']} {s['company'] or '-'} [{s['source']}] {s['old_score']} -> {s['new_score']} "
+              f"({s['old_lane']} -> {s['new_lane']}) status={s['status']}")
     return 0
 
 
@@ -500,6 +515,24 @@ def cmd_doctor(args):
     # Credentials & manual steps (reported clearly, non-fatal for code doctor)
     check("GEMINI_API_KEY set (free: aistudio.google.com/apikey)", bool(settings.gemini_api_key),
           "get a free key at https://aistudio.google.com/apikey and put it in .env", required=False)
+    check("Backup LLM: OPENROUTER_API_KEY set (optional)", bool(settings.openrouter_api_key),
+          f"openrouter.ai/keys -> OPENROUTER_API_KEY in .env (model={settings.openrouter_model})", required=False)
+    groq_keys_n = len([k for k in (settings.groq_api_key, settings.groq_api_key2, settings.groq_api_key3) if k])
+    check(f"Backup LLM: GROQ_API_KEY set (optional) — {groq_keys_n}/3 key(s) configured", groq_keys_n > 0,
+          f"console.groq.com/keys -> GROQ_API_KEY, GROQ_API_KEY2, GROQ_API_KEY3 in .env (model={settings.groq_model})", required=False)
+    check("Backup LLM: NVIDIA_API_KEY set (optional)", bool(settings.nvidia_api_key),
+          f"build.nvidia.com -> NVIDIA_API_KEY in .env (model={settings.nvidia_model})", required=False)
+    if args.ping and (settings.openrouter_api_key or groq_keys_n or settings.nvidia_api_key):
+        try:
+            from .gemini import GeminiClient
+            g = GeminiClient(settings)
+            saved = (g.keys_high, g.keys_draft, g.api_key)
+            g.keys_high, g.keys_draft, g.api_key = [], [], ""   # force the backup path only
+            out = g._generate_json_backup('Return {"pong": true}', temperature=0.0, max_output_tokens=60, task="high")
+            g.keys_high, g.keys_draft, g.api_key = saved
+            check(f"Backup LLM reachable ({g.last_used_model or 'openrouter/groq'})", bool(out), required=False)
+        except Exception as e:  # noqa: BLE001
+            check("Backup LLM reachable", False, str(e), required=False)
     if settings.gemini_api_key and args.ping:
         try:
             from .gemini import GeminiClient
@@ -817,6 +850,43 @@ def cmd_autofill_worker(args):
                            once=args.once, max_runs=args.max_runs) is not None else 1
 
 
+def cmd_discover_slugs(args):
+    """Run ATS slug discovery now (Google CSE / Brave / Bing) and store new slugs for the watchlist."""
+    settings = load_settings()
+    db = _db(settings)
+    from . import ats_discovery
+    from .sources import _load_yaml
+    cfg = dict((_load_yaml("feeds.yaml").get("ats_discovery") or {}))
+    if args.max:
+        cfg["max_new_per_run"] = int(args.max)
+    if args.query:
+        cfg["queries"] = [args.query]
+    stats = ats_discovery.discover_and_store(settings, db, cfg)
+    print(f"ATS slug discovery: {stats['queries']} queries -> {stats['found']} validated, {stats['new']} new")
+    for s in stats.get("slugs") or []:
+        print(f"  + {s}")
+    rows = db.list_discovered_ats(30)
+    if rows:
+        print("\nDiscovered slugs in DB (newest first):")
+        for r in rows[:20]:
+            print(f"  {r['ats']}:{r['slug']}  ({r['company'] or '-'})  source={r['source'] or '-'}")
+    return 0
+
+
+def cmd_gullyhire(args):
+    """Preview GullyHire MCP leads (keyless, read-only)."""
+    settings = load_settings()
+    from .sources import gullyhire
+    cfg = {"enabled": True, "city": args.city, "limit": args.limit, "max_jobs": args.max_jobs,
+           "levels": ["Intern", "Fresher"], "category": args.category, "company_type": "startup",
+           "queries": [args.query] if args.query else [""]}
+    leads = gullyhire.fetch_gullyhire(settings, cfg)
+    print(f"GullyHire -> {len(leads)} lead(s) (city={args.city})")
+    for l in leads[:25]:
+        print(f"  - {l.company} | {l.role} | {l.application_link}")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="jobauto", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -841,6 +911,11 @@ def main(argv=None):
     p = sub.add_parser("draft-pending", help="draft any verified leads parked without a draft (e.g. missing key earlier)")
     p.add_argument("--limit", type=int, default=None)
     p.set_defaults(func=cmd_draft_pending)
+
+    p = sub.add_parser("rescore", help="re-score un-drafted/pending leads with the balanced two-lane model (never touches drafted/sent/rejected)")
+    p.add_argument("--dry-run", action="store_true", help="show before/after lane counts without writing")
+    p.add_argument("--limit", type=int, default=None)
+    p.set_defaults(func=cmd_rescore)
 
     p = sub.add_parser("add-url", help="inject a LinkedIn/Wellfound post URL into the pipeline (your manual lane)")
     p.add_argument("url")
@@ -917,6 +992,19 @@ def main(argv=None):
     p.add_argument("--refresh", action="store_true", help="fetch new manual-track items now (Gmail alerts + bounties + reminders; 0 finder/verifier/Gemini credits)")
     p.add_argument("--source", default="", help="filter manual_jobs by source substring, e.g. bounty, gmail-indeed, jsearch")
     p.set_defaults(func=cmd_manual_apply)
+
+    p = sub.add_parser("discover-slugs", help="run ATS slug discovery now (Google CSE/Brave/Bing site: operators) and store new Ashby/Greenhouse slugs")
+    p.add_argument("--max", type=int, default=20, help="max new slugs per run")
+    p.add_argument("--query", default="", help="override search query (single)")
+    p.set_defaults(func=cmd_discover_slugs)
+
+    p = sub.add_parser("gullyhire", help="preview GullyHire public MCP roles (India startups, keyless)")
+    p.add_argument("--city", default="remote")
+    p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--max-jobs", type=int, default=40)
+    p.add_argument("--category", default="Engineering")
+    p.add_argument("--query", default="")
+    p.set_defaults(func=cmd_gullyhire)
 
     p = sub.add_parser("stats", help="counts, daily caps, Hunter credit usage")
     p.set_defaults(func=cmd_stats)

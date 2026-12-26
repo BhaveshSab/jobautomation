@@ -316,7 +316,7 @@ def test_run_daily_limit_processes_funded_rss_before_yc(settings, db, monkeypatc
     yc = _lead(company="YcCo", domain="ycco.ai", source="yc", funded=True,
                contact_email="founder@ycco.ai", contact_name="Ada Lovelace", contact_first="Ada")
     rss = _lead(company="FundedCo", domain="fundedco.ai", source="rss:Entrackr", funded=True, funding_stage="seed",
-                funding_summary="FundedCo raises $5M seed", contact_email="founder@fundedco.ai",
+                funding_days_ago=5, funding_summary="FundedCo raises $5M seed", contact_email="founder@fundedco.ai",
                 contact_name="Ada Lovelace", contact_first="Ada", contact_role="founder")
     monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [yc, rss])
     out = pl.run_daily(settings, db)

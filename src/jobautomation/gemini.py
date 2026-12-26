@@ -21,6 +21,19 @@ from .textutil import (
 log = logging.getLogger("jobauto.gemini")
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+# Backup OpenAI-compatible Chat Completions endpoints (used only when Gemini fails/exhausted).
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+def _split_models(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in str(raw or "").split(","):
+        m = part.strip()
+        if m and m not in out:
+            out.append(m)
+    return out
 
 BANNED_PHRASES = [
     "i hope this email finds you well", "hope this email finds", "hope you're doing well",
@@ -146,6 +159,38 @@ class GeminiClient:
         self.last_used_model = ""
         self.last_used_key_label = ""
 
+        # ---- backup LLM providers (OpenRouter / Groq / NVIDIA NIM) ----
+        self.openrouter_api_key = (getattr(settings, "openrouter_api_key", "") or "").strip()
+        groq_keys: list[str] = []
+        for k in (getattr(settings, "groq_api_key", ""), getattr(settings, "groq_api_key2", ""),
+                  getattr(settings, "groq_api_key3", "")):
+            k = (k or "").strip()
+            if k and k not in groq_keys:
+                groq_keys.append(k)
+        self.groq_api_keys = groq_keys
+        self.nvidia_api_key = (getattr(settings, "nvidia_api_key", "") or "").strip()
+        self.nvidia_url = (getattr(settings, "nvidia_base_url", "") or NVIDIA_URL).strip() or NVIDIA_URL
+        self.backup_order = [p.strip().lower() for p in str(getattr(settings, "llm_backup_order", "openrouter,groq,nvidia") or "").split(",") if p.strip()]
+        self.openrouter_model = (getattr(settings, "openrouter_model", "") or "openrouter/auto").strip()
+        self.openrouter_fallbacks = _split_models(getattr(settings, "openrouter_model_fallbacks", ""))
+        self.openrouter_draft_model = (getattr(settings, "openrouter_draft_model", "") or "").strip()
+        self.openrouter_draft_fallbacks = _split_models(getattr(settings, "openrouter_draft_model_fallbacks", ""))
+        self.groq_model = (getattr(settings, "groq_model", "") or "openai/gpt-oss-120b").strip()
+        self.groq_fallbacks = _split_models(getattr(settings, "groq_model_fallbacks", ""))
+        self.groq_draft_model = (getattr(settings, "groq_draft_model", "") or "").strip()
+        self.groq_draft_fallbacks = _split_models(getattr(settings, "groq_draft_model_fallbacks", ""))
+        self.nvidia_model = (getattr(settings, "nvidia_model", "") or "deepseek-ai/deepseek-v3.1").strip()
+        self.nvidia_fallbacks = _split_models(getattr(settings, "nvidia_model_fallbacks", ""))
+        self.nvidia_draft_model = (getattr(settings, "nvidia_draft_model", "") or "").strip()
+        self.nvidia_draft_fallbacks = _split_models(getattr(settings, "nvidia_draft_model_fallbacks", ""))
+        self.openrouter_timeout = max(15, int(getattr(settings, "openrouter_timeout_seconds", 60) or 60))
+        self.groq_timeout = max(15, int(getattr(settings, "groq_timeout_seconds", 60) or 60))
+        self.nvidia_timeout = max(15, int(getattr(settings, "nvidia_timeout_seconds", 60) or 60))
+        self.openrouter_referer = getattr(settings, "openrouter_http_referer", "") or "https://github.com/BhaveshSab/jobautomation"
+        self.openrouter_title = getattr(settings, "openrouter_app_title", "") or "jobautomation"
+        self._backup_cooldown_until: dict[tuple[str, str], float] = {}          # (provider, key) bad key / no credits
+        self._backup_model_cooldown: dict[tuple[str, str, str], float] = {}     # (provider, key, model) 429 cooldown
+
     def _key_list(self, task: str) -> list[str]:
         fn_name = "draft_key_pool" if task == "draft" else "high_volume_key_pool"
         fn = getattr(self.settings, fn_name, None)
@@ -178,7 +223,8 @@ class GeminiClient:
 
     @property
     def available(self) -> bool:
-        return bool(self.keys_high or self.keys_draft or self.api_key)
+        return bool(self.keys_high or self.keys_draft or self.api_key or self.openrouter_api_key
+                    or self.groq_api_keys or self.nvidia_api_key)
 
     def _pace(self, key: str = ""):
         now = time.monotonic()
@@ -270,19 +316,175 @@ class GeminiClient:
         log.warning("gemini HTTP %s: %s", r.status_code, redact_secrets(r.text[:200]))
         return "next_model", str(r.status_code)
 
+    # ---------------- backup LLM providers (OpenRouter -> Groq -> NVIDIA NIM) ----------------
+    def _backup_keys_for(self, provider: str) -> list[str]:
+        if provider == "openrouter":
+            return [self.openrouter_api_key] if self.openrouter_api_key else []
+        if provider == "groq":
+            return list(self.groq_api_keys)
+        if provider == "nvidia":
+            return [self.nvidia_api_key] if self.nvidia_api_key else []
+        return []
+
+    def _backup_candidates(self, task: str) -> list[tuple[str, str]]:
+        """Ordered (provider, model) list for backup calls. For drafts, the strongest model is used."""
+        out: list[tuple[str, str]] = []
+        for prov in self.backup_order:
+            if not self._backup_keys_for(prov):
+                continue
+            if prov == "openrouter":
+                models = ([self.openrouter_draft_model] + self.openrouter_draft_fallbacks
+                          if task == "draft" and self.openrouter_draft_model
+                          else [self.openrouter_model] + self.openrouter_fallbacks)
+            elif prov == "groq":
+                models = ([self.groq_draft_model] + self.groq_draft_fallbacks
+                          if task == "draft" and self.groq_draft_model
+                          else [self.groq_model] + self.groq_fallbacks)
+            elif prov == "nvidia":
+                models = ([self.nvidia_draft_model] + self.nvidia_draft_fallbacks
+                          if task == "draft" and self.nvidia_draft_model
+                          else [self.nvidia_model] + self.nvidia_fallbacks)
+            else:
+                continue
+            for m in models:
+                if m and (prov, m) not in out:
+                    out.append((prov, m))
+        return out
+
+    def _post_chat_completion(self, provider: str, model: str, key: str, prompt: str, *,
+                              temperature: float, max_tokens: int, timeout: int) -> tuple[str, str]:
+        """One OpenAI-compatible chat-completions attempt.
+        Returns (status, text_or_detail): ok|bad_key|rate_limited|next_model|timeout."""
+        if provider == "openrouter":
+            url = OPENROUTER_URL
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "HTTP-Referer": self.openrouter_referer,
+                "X-Title": self.openrouter_title,
+            }
+        elif provider == "nvidia":
+            url = self.nvidia_url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        else:
+            url = GROQ_URL
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": "You reply with one strict JSON object only — no prose, no markdown fences."},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = http.post(url, json=payload, headers=headers, timeout=timeout)
+            if r.status_code == 400 and "response_format" in (r.text or "").lower():
+                # Some routed models reject json_object mode — retry once without it.
+                payload.pop("response_format", None)
+                r = http.post(url, json=payload, headers=headers, timeout=timeout)
+        except Exception as e:  # noqa: BLE001
+            log.warning("%s %s network/timeout error: %s", provider, model, redact_secrets(e))
+            return "timeout", type(e).__name__
+        if r.status_code == 200:
+            try:
+                data = r.json() or {}
+                msg = (((data.get("choices") or [{}])[0]).get("message")) or {}
+                content = msg.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+                content = str(content or "").strip()
+                if not content:
+                    content = str(msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+                if content:
+                    return "ok", content
+                return "next_model", "empty content"
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s response parse failed: %s", provider, type(e).__name__)
+                return "next_model", "parse error"
+        if r.status_code in (401, 403, 402):
+            self._backup_cooldown_until[(provider, key)] = time.monotonic() + 600
+            log.warning("%s key/credits rejected HTTP %s — disabling that key for 10 min and switching key",
+                        provider, r.status_code)
+            return "bad_key", str(r.status_code)
+        if r.status_code == 429:
+            log.warning("%s %s HTTP 429 (rate limit) — cooling down that key+model for 30s", provider, model)
+            return "rate_limited", "429"
+        if r.status_code == 404:
+            log.warning("%s model %s HTTP 404 (unavailable) — trying next model", provider, model)
+            return "next_model", "404"
+        if r.status_code >= 500:
+            log.warning("%s %s HTTP %s — trying next model/provider", provider, model, r.status_code)
+            return "next_model", str(r.status_code)
+        log.warning("%s %s HTTP %s: %s", provider, model, r.status_code, redact_secrets(r.text[:200]))
+        return "next_model", str(r.status_code)
+
+    def _generate_json_backup(self, prompt: str, *, temperature: float, max_output_tokens: int,
+                              task: str) -> dict | None:
+        """Try OpenRouter / Groq / NVIDIA NIM when Gemini has no usable key or every Gemini model failed.
+        Groq supports up to 3 keys (GROQ_API_KEY, GROQ_API_KEY2, GROQ_API_KEY3): a 429/bad key on one
+        key immediately moves to the next key for the same model before switching models/providers."""
+        cands = self._backup_candidates(task)
+        if not cands:
+            return None
+        for provider, model in cands:
+            keys = self._backup_keys_for(provider)
+            if not keys:
+                continue
+            now = time.monotonic()
+            active = [k for k in keys if self._backup_cooldown_until.get((provider, k), 0.0) <= now]
+            if not active:
+                continue
+            if provider == "openrouter":
+                base_timeout = self.openrouter_timeout
+            elif provider == "nvidia":
+                base_timeout = self.nvidia_timeout
+            else:
+                base_timeout = self.groq_timeout
+            timeout = max(base_timeout, self.draft_timeout_seconds) if task == "draft" else base_timeout
+            for key in active:
+                if self._backup_model_cooldown.get((provider, key, model), 0.0) > time.monotonic():
+                    continue
+                status, detail = self._post_chat_completion(
+                    provider, model, key, prompt, temperature=temperature,
+                    max_tokens=max_output_tokens, timeout=timeout)
+                if status == "ok":
+                    parsed = parse_json_loose(detail)
+                    if parsed is not None:
+                        self.last_used_model = f"{provider}:{model}"
+                        self.last_used_key_label = (f"{provider}#key{keys.index(key) + 1}"
+                                                    if len(keys) > 1 else provider)
+                        log.info("backup LLM used: %s:%s (%s)", provider, model, self.last_used_key_label)
+                        return parsed
+                    log.warning("%s:%s returned non-JSON — trying next model/provider", provider, model)
+                    break
+                if status == "bad_key":
+                    continue                      # key cooled down inside _post_chat_completion -> next key
+                if status == "rate_limited":
+                    self._backup_model_cooldown[(provider, key, model)] = time.monotonic() + 30
+                    continue                      # same model on the next key (Groq multi-key pool)
+                if status == "timeout":
+                    break                         # hanging model -> next model/provider
+                # next_model -> next model/provider
+                break
+        return None
+
     def generate_json(self, prompt: str, *, temperature: float = 0.35, max_output_tokens: int = 1200,
                       task: str = "high") -> dict | None:
         task = "draft" if task == "draft" else "high"
         if not (self.keys_draft if task == "draft" else self.keys_high):
-            log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 set — skipping LLM call")
-            return None
+            log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 set — trying backup LLM providers")
+            return self._generate_json_backup(prompt, temperature=temperature,
+                                              max_output_tokens=max_output_tokens, task=task)
         candidates = self._candidate_models(task)
         models_tried: set[str] = set()
         for model in candidates + [None]:
             if model is None:
                 disc = self._discover_model(models_tried)
                 if not disc:
-                    return None
+                    break
                 model = disc
             if model in models_tried:
                 continue
@@ -315,6 +517,11 @@ class GeminiClient:
                         return parsed
                     log.warning("gemini %s returned non-JSON — trying next key", model)
                     continue
+        # Every Gemini key/model failed or timed out -> try OpenRouter / Groq backups.
+        backup = self._generate_json_backup(prompt, temperature=temperature,
+                                            max_output_tokens=max_output_tokens, task=task)
+        if backup is not None:
+            return backup
         return None
 
     # ---------------- structured hybrid classification ----------------

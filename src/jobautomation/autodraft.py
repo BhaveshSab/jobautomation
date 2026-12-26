@@ -28,8 +28,9 @@ from .textutil import extract_emails, strip_html, clean_email_address
 log = logging.getLogger("jobauto.autodraft")
 
 GMAIL_ALERT_QUERY = (
-    '-from:me from:(jobalerts-noreply@linkedin.com OR donotreply@jobalert.indeed.com '
-    'OR noreply@unstop.buzz OR wellfound.com) newer_than:5d (intern OR internship)'
+    '-from:me from:(jobalerts-noreply@linkedin.com OR donotreply@jobalert.indeed.com OR indeed.com '
+    'OR noreply@unstop.buzz OR wellfound.com OR hiring.cafe OR cutshort.io OR cutshort.com '
+    'OR hirehire.in OR monsterindia.com OR monster.com OR instahyre.com) newer_than:5d (intern OR internship)'
 )
 _INTERN_TITLE_RE = re.compile(r"\bintern(?:ship)?s?\b", re.I)
 _SENIOR_TITLE_RE = re.compile(
@@ -109,7 +110,8 @@ def collect_gmail_alert_roles(settings, db: Database, max_candidates: int | None
     so candidates left over by today's cap stay eligible tomorrow.
     """
     cap_n = int(max_candidates or getattr(settings, "gmail_alert_max_candidates", 20) or 20)
-    stats = {"messages": 0, "parsed": 0, "skipped_title": 0, "skipped_seen": 0, "skipped_closed": 0}
+    stats = {"messages": 0, "parsed": 0, "skipped_title": 0, "skipped_seen": 0, "skipped_closed": 0,
+             "skipped_indeed": 0}
     items: list = []
     try:
         ids = _gmail_list_ids(settings)
@@ -139,6 +141,31 @@ def collect_gmail_alert_roles(settings, db: Database, max_candidates: int | None
                 stats["skipped_title"] += 1
                 continue
             db.insert_manual_job(**row)  # keep manual-apply board informed (INSERT OR IGNORE)
+            # Harvest Greenhouse/Ashby slugs from alert links -> auto-added to the ATS watchlist.
+            try:
+                from . import ats_discovery
+                ats_discovery.harvest_slugs_from_urls([app_link, row.get("source_url")], db,
+                                                      source=row.get("source") or "gmail-alert")
+            except Exception:  # noqa: BLE001
+                pass
+            # Selective promotion: Indeed leads only enter cold outreach when the alert names a real
+            # company whose own website/domain resolves. Everything else stays manual-apply only.
+            resolved_domain = ""
+            if str(row.get("source") or "") == "gmail-indeed":
+                company = (row.get("company") or "").strip()
+                if not company:
+                    stats["skipped_indeed"] += 1
+                    continue
+                try:
+                    from .company_search import resolve_company_domain
+                    resolved_domain = resolve_company_domain(
+                        company, context=f"{row.get('title', '')} {row.get('raw_text', '')}"[:500],
+                        max_checks=2, timeout=10)
+                except Exception:  # noqa: BLE001
+                    resolved_domain = ""
+                if not resolved_domain:
+                    stats["skipped_indeed"] += 1
+                    continue
             if db.kv_get(_kv_seen_key(row.get("dedupe_key", "")), "") == "1":
                 stats["skipped_seen"] += 1
                 continue
@@ -162,7 +189,7 @@ def collect_gmail_alert_roles(settings, db: Database, max_candidates: int | None
             combined = f"{row.get('raw_text', '')}\n\nFull job description:\n{jd_text}".strip() if jd_text else row.get("raw_text", "")
             lead = fresh_lead(
                 company=row.get("company") or "",
-                domain="",
+                domain=resolved_domain,
                 source="gmail-alert",
                 source_url=app_link,
                 role=row.get("title") or "",
@@ -327,7 +354,7 @@ def choose_reason(row) -> str:
     elif source == "show-hn":
         reason = "launched on Show HN"
     elif source in ("remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "weworkremotely",
-                    "hiredoor", "bluesky", "hn-whohiring") or source.startswith("ats"):
+                    "hiredoor", "bluesky", "hn-whohiring", "gullyhire") or source.startswith("ats"):
         reason = f"hiring post{(': ' + role) if role else ''} on {source}"
     elif source == "yc":
         reason = "YC startup directory" + (f" ({role})" if role else "")

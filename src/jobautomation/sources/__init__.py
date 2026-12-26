@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 from ..config import REPO_ROOT
-from . import ats, bluesky, boards, hn, rss, yc
+from . import ats, bluesky, boards, gullyhire, hn, rss, yc
 
 log = logging.getLogger("jobauto.sources")
 CONFIG_DIR = REPO_ROOT / "config"
@@ -122,6 +122,57 @@ def collect_all(settings, db=None) -> list:
     if bs_cfg.get("enabled", True):
         stage("bluesky", lambda: bluesky.fetch_bluesky(settings, bs_cfg, db=db, max_age_days=max_post_age))
     stage("ats-watchlist", lambda: ats.fetch_watchlist(watchlist_cfg.get("watchlist", [])))
+
+    # ---- ATS slug discovery: periodic search (Google CSE / Brave / Bing) + Gmail-harvested slugs ----
+    disc_cfg = feeds_cfg.get("ats_discovery", {}) or {}
+    if disc_cfg.get("enabled", True) and db is not None:
+        try:
+            from .. import ats_discovery
+            if ats_discovery.should_run(db, int(disc_cfg.get("interval_hours", 24) or 24)):
+                stats = ats_discovery.discover_and_store(settings, db, disc_cfg)
+                if stats.get("new"):
+                    log.info("ATS discovery added %d new slug(s): %s", stats["new"], ", ".join(stats.get("slugs", [])[:10]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("ATS slug discovery failed: %s (continuing)", type(e).__name__)
+
+    # Merge DB-discovered slugs (from search + Gmail alert links) into the watchlist.
+    extra_watch: list[dict] = []
+    if db is not None:
+        try:
+            for row in db.list_discovered_ats():
+                extra_watch.append({
+                    "name": row["company"] or row["slug"],
+                    "ats": row["ats"],
+                    "slug": row["slug"],
+                    "domain": row["domain"] or "",
+                })
+        except Exception as e:  # noqa: BLE001
+            log.warning("loading discovered ATS slugs failed: %s", type(e).__name__)
+    if extra_watch:
+        seen_ats = {(str(e.get("ats", "")).lower(), str(e.get("slug", "")).lower())
+                    for e in (watchlist_cfg.get("watchlist", []) or [])}
+        merged = list(watchlist_cfg.get("watchlist", []) or [])
+        for e in extra_watch:
+            key = (e["ats"].lower(), e["slug"].lower())
+            if key not in seen_ats:
+                seen_ats.add(key)
+                merged.append(e)
+        stage("ats-discovered", lambda: ats.fetch_watchlist(merged[len(watchlist_cfg.get("watchlist", []) or []):]))
+
+    # ---- GullyHire (Indian startup intern/fresher roles via public MCP) ----
+    gh_cfg = feeds_cfg.get("gullyhire", {}) or {}
+    if gh_cfg.get("enabled", True):
+        def _gh():
+            got = gullyhire.fetch_gullyhire(settings, gh_cfg)
+            if db is not None:
+                try:
+                    from .. import ats_discovery
+                    ats_discovery.harvest_slugs_from_urls(
+                        [l.application_link for l in got] + [l.source_url for l in got], db, source="gullyhire")
+                except Exception:  # noqa: BLE001
+                    pass
+            return got
+        stage("gullyhire", _gh)
 
     last_health = health
     collect_all.last_health = health  # type: ignore[attr-defined]

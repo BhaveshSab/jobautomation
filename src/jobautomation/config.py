@@ -121,6 +121,38 @@ class Settings:
     gemini_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_TIMEOUT_SECONDS", 35))
     gemini_draft_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_DRAFT_TIMEOUT_SECONDS", 90))
     gemini_min_interval_seconds: float = field(default_factory=lambda: _float("GEMINI_MIN_INTERVAL_SECONDS", 4.0))
+    # ---- Backup LLM providers (OpenAI-compatible Chat Completions) ----
+    # Used automatically when every Gemini key/model fails (quota/429/5xx/timeout/missing key).
+    # Keys are optional; set them yourself in .env (OPENROUTER_API_KEY / GROQ_API_KEY).
+    openrouter_api_key: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY", "").strip())
+    # "openrouter/auto" lets OpenRouter route each request to the best available model at that moment.
+    openrouter_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free").strip() or "google/gemma-4-26b-a4b-it:free")
+    openrouter_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL_FALLBACKS", "deepseek/deepseek-chat-v3-0324:free,meta-llama/llama-3.3-70b-instruct:free").strip())
+    # Optional dedicated draft model for emails (empty -> same as OPENROUTER_MODEL, i.e. best available).
+    openrouter_draft_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_DRAFT_MODEL", "").strip())
+    openrouter_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_DRAFT_MODEL_FALLBACKS", "").strip())
+    openrouter_timeout_seconds: int = field(default_factory=lambda: _int("OPENROUTER_TIMEOUT_SECONDS", 60))
+    openrouter_http_referer: str = field(default_factory=lambda: os.environ.get("OPENROUTER_HTTP_REFERER", "https://github.com/BhaveshSab/jobautomation").strip())
+    openrouter_app_title: str = field(default_factory=lambda: os.environ.get("OPENROUTER_APP_TITLE", "jobautomation").strip() or "jobautomation")
+    groq_api_key: str = field(default_factory=lambda: os.environ.get("GROQ_API_KEY", "").strip())
+    groq_api_key2: str = field(default_factory=lambda: os.environ.get("GROQ_API_KEY2", "").strip())
+    groq_api_key3: str = field(default_factory=lambda: os.environ.get("GROQ_API_KEY3", "").strip())
+    # Groq's strongest hosted open-weight model by default; override with GROQ_MODEL if Groq retires it.
+    groq_model: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b")
+    groq_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL_FALLBACKS", "openai/gpt-oss-20b,qwen/qwen3.8-27b").strip())
+    groq_draft_model: str = field(default_factory=lambda: os.environ.get("GROQ_DRAFT_MODEL", "").strip())
+    groq_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GROQ_DRAFT_MODEL_FALLBACKS", "").strip())
+    groq_timeout_seconds: int = field(default_factory=lambda: _int("GROQ_TIMEOUT_SECONDS", 60))
+    # NVIDIA NIM (build.nvidia.com) — OpenAI-compatible endpoint, key starts with "nvapi-".
+    nvidia_api_key: str = field(default_factory=lambda: os.environ.get("NVIDIA_API_KEY", "").strip())
+    nvidia_base_url: str = field(default_factory=lambda: os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions").strip() or "https://integrate.api.nvidia.com/v1/chat/completions")
+    nvidia_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL", "deepseek-ai/deepseek-v3.1").strip() or "deepseek-ai/deepseek-v3.1")
+    nvidia_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL_FALLBACKS", "openai/gpt-oss-120b,meta/llama-3.3-70b-instruct").strip())
+    nvidia_draft_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL", "").strip())
+    nvidia_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL_FALLBACKS", "").strip())
+    nvidia_timeout_seconds: int = field(default_factory=lambda: _int("NVIDIA_TIMEOUT_SECONDS", 60))
+    # Order in which backup providers are tried after Gemini: comma-separated "openrouter,groq,nvidia".
+    llm_backup_order: str = field(default_factory=lambda: os.environ.get("LLM_BACKUP_ORDER", "openrouter,groq,nvidia").strip() or "openrouter,groq,nvidia")
     hunter_api_key: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY", "").strip())
     hunter_api_key2: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY2", "").strip())
     hunter_api_key3: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY3", "").strip())
@@ -167,6 +199,12 @@ class Settings:
     bluesky_handle: str = field(default_factory=lambda: os.environ.get("BLUESKY_HANDLE", "").strip())
     bluesky_app_password: str = field(default_factory=lambda: os.environ.get("BLUESKY_APP_PASSWORD", "").strip())
     github_token: str = field(default_factory=lambda: os.environ.get("GITHUB_TOKEN", "").strip())
+    # ATS slug discovery (Google Programmable Search or Brave Search; falls back to Bing HTML)
+    google_cse_api_key: str = field(default_factory=lambda: os.environ.get("GOOGLE_CSE_API_KEY", "").strip())
+    google_cse_cx: str = field(default_factory=lambda: os.environ.get("GOOGLE_CSE_CX", "").strip())
+    brave_search_api_key: str = field(default_factory=lambda: os.environ.get("BRAVE_SEARCH_API_KEY", "").strip())
+    # GullyHire public MCP server (India startup jobs, keyless, read-only)
+    gullyhire_mcp_url: str = field(default_factory=lambda: os.environ.get("GULLYHIRE_MCP_URL", "https://gullyhire.in/jobs-mcp").strip() or "https://gullyhire.in/jobs-mcp")
 
     # Hard & hybrid policy knobs
     reject_unpaid: bool = field(default_factory=lambda: _bool("REJECT_UNPAID", True))
@@ -191,7 +229,11 @@ class Settings:
     gmail_alert_max_candidates: int = field(default_factory=lambda: _int("GMAIL_ALERT_MAX_CANDIDATES", 12))
     auto_draft_time: str = field(default_factory=lambda: os.environ.get("AUTO_DRAFT_TIME", "20:30").strip() or "20:30")
     daily_send_cap: int = field(default_factory=lambda: _int("DAILY_SEND_CAP", 10))
-    funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
+    # Two-lane daily slot quotas, counted in COMPANIES (not drafts/contacts):
+    # DAILY_DRAFT_CAP=10 drafts = 5 companies x max_contacts_per_company (2) -> 3 hiring + 2 funded,
+    # with spillover when one lane has fewer qualified companies.
+    hiring_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("HIRING_DAILY_RESERVED_SLOTS", 3)))
+    funded_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("FUNDED_DAILY_RESERVED_SLOTS", 2)))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
     # Resolve missing company website from funding-news headlines / job boards via web search

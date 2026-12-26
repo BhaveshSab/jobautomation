@@ -72,6 +72,7 @@ def test_run_daily_resolves_hiring_lead_domain_before_scoring(settings, db, monk
                             "ok": True, "transient": False, "homepage_ok": True, "pages_fetched": 1, "emails": []}))
     lead = _lead(company="Acme", domain="", source="himalayas",
                  source_url="https://himalayas.app/companies/acme/jobs/backend-intern",
+                 pub_date=datetime.now(__import__("datetime").timezone.utc).isoformat(),
                  contact_email="founder@acme.ai", contact_name="Ada Lovelace",
                  contact_first="Ada", contact_role="founder")
     monkeypatch.setattr(pl, "collect_all", lambda s, db=None: [lead])
@@ -100,3 +101,45 @@ def test_run_daily_allows_genuine_yc_score_32_past_pre_floor(settings, db, monke
     rows = db.conn.execute("SELECT company, status, score FROM leads ORDER BY id").fetchall()
     assert [(r["company"], r["status"], r["score"]) for r in rows] == [("YcCo", "drafted", 32)]
     assert out["drafted"] == 1
+
+
+def test_process_lead_applies_relaxed_yc_floor(settings, db, monkeypatch):
+    """Single-lead path (add-url/add-text/Telegram paste) must use the same YC floor as run_daily."""
+    from tests.test_daily_contacts_telegram import _mock_all
+    import jobautomation.gemini as gmod
+    from jobautomation.enrich import Enricher
+    _mock_all(monkeypatch)
+    settings.max_candidates_per_run = 1
+    yc = _lead(company="YcCo", source="yc", domain="ycco.ai", funded=True,
+               work_mode="unclear", remote=False, remote_india_eligible=None,
+               stipend_signal=False, pay_status="unknown", stack_hits=["python"],
+               contact_email="founder@ycco.ai", contact_name="Ada Lovelace",
+               contact_first="Ada", contact_role="founder")
+    monkeypatch.setattr(pl, "score_lead", lambda lead, s=None, now=None: 32)
+    gemini = gmod.GeminiClient(settings)
+    enricher = Enricher(settings, db, gemini=gemini)
+    status = pl.process_lead(yc, settings, db, gemini, enricher, {}, skip_cap=True)
+    assert status == "drafted", yc.last_error
+    row = db.conn.execute("SELECT status, score FROM leads ORDER BY id DESC").fetchone()
+    assert row["status"] == "drafted" and row["score"] == 32
+
+
+def test_process_lead_applies_relaxed_yc_floor(settings, db, monkeypatch):
+    """Single-lead path (add-url/add-text/Telegram paste) must use the same YC floor as run_daily."""
+    from tests.test_daily_contacts_telegram import _mock_all
+    import jobautomation.gemini as gmod
+    from jobautomation.enrich import Enricher
+    _mock_all(monkeypatch)
+    settings.max_candidates_per_run = 1
+    yc = _lead(company="YcCo", source="yc", domain="ycco.ai", funded=True,
+               work_mode="unclear", remote=False, remote_india_eligible=None,
+               stipend_signal=False, pay_status="unknown", stack_hits=["python"],
+               contact_email="founder@ycco.ai", contact_name="Ada Lovelace",
+               contact_first="Ada", contact_role="founder")
+    monkeypatch.setattr(pl, "score_lead", lambda lead, s=None, now=None: 32)
+    gemini = gmod.GeminiClient(settings)
+    enricher = Enricher(settings, db, gemini=gemini)
+    status = pl.process_lead(yc, settings, db, gemini, enricher, {}, skip_cap=True)
+    assert status == "drafted", yc.last_error
+    row = db.conn.execute("SELECT status, score FROM leads ORDER BY id DESC").fetchone()
+    assert row["status"] == "drafted" and row["score"] == 32

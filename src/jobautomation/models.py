@@ -105,6 +105,8 @@ class Lead:
     funding_days_ago: Optional[int] = None
     funding_tier: int = 0
     funding_pub_date: str = ""      # dated funding announcement date (RSS only; never YC batch date)
+    score_lane: str = ""            # dual | hiring | funded | none (from score.py)
+    score_breakdown: str = ""       # JSON: funding_pts/hiring_pts/intent_pts/dual_bonus/stack_pts/penalty_pts/total
     is_genuine: Optional[bool] = None
     genuineness_confidence: int = 0
     classification_json: str = ""
