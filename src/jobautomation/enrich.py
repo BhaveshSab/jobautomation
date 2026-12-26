@@ -37,7 +37,7 @@ from .models import (
     VERIFY_CATCH_ALL, VERIFY_INVALID, VERIFY_MX_OK, VERIFY_UNKNOWN, VERIFY_VALID,
 )
 from .textutil import (
-    canonical_company_domain, clean_email_address, extract_emails, guess_patterns,
+    canonical_company_domain, clean_email_address, email_domain, extract_emails, guess_patterns,
     is_blocked_domain, is_freemail, normalize_domain, strip_html,
 )
 from .verify import (
@@ -392,7 +392,10 @@ class HunterClient:
             out = []
             for e in emails[:lim]:
                 val = (e.get("value") or "").strip().lower()
-                if val and not is_freemail(domain):
+                # Domain-search must return an address on THIS company's domain (providers sometimes
+                # emit placeholder/example results like johndeo@domain.com)
+                same_domain = (canonical_company_domain(email_domain(val)) == canonical_company_domain(domain))
+                if val and not is_freemail(domain) and same_domain:
                     self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1, key_slot=slot)
                     out.append({"email": val,
                                 "first": e.get("first_name") or "", "last": e.get("last_name") or "",
@@ -2717,13 +2720,16 @@ class Enricher:
 
         # --- 5) Opt-in Hunter domain search & pattern guessing ---
         if domain and self.hunter.available and getattr(self.settings, "hunter_domain_search", False):
-            for hit in self.hunter.domain_search(domain, limit=3):
+            hits = self.hunter.domain_search(domain, limit=5)
+            # Prefer founders/execs, but accept any sendable-verified named personal address
+            # (role mailboxes and catch-alls are still excluded below).
+            hits.sort(key=lambda h: 0 if any(k in (h.get("position") or "").lower()
+                                             for k in ("founder", "ceo", "cto", "chief", "head")) else 1)
+            for hit in hits:
                 email = hit["email"]
-                if email in tried or self.db.email_bounced(email):
+                if email in tried or self.db.email_bounced(email) or is_role_account(email):
                     continue
                 pos = (hit.get("position") or "").lower()
-                if not any(k in pos for k in ("founder", "ceo", "cto", "chief", "head")):
-                    continue
                 st, det, verifier = self._hunter_finder_status(email, hit)
                 if not st:
                     st, det, verifier = self._verify_with_meta(email)

@@ -569,3 +569,16 @@ def test_hunter_ledger_slots_are_independent(settings, db):
     assert db.hunter_credits_used_this_month("finder", key_slot=1) == 2
     assert db.hunter_credits_used_this_month("finder", key_slot=2) == 3
     assert db.hunter_credits_used_this_month("finder", key_slot=3) == 1
+
+
+def test_hunter_domain_search_rejects_emails_on_other_domains(settings, db, monkeypatch):
+    s = _settings(settings)
+    s.hunter_domain_search = True
+    monkeypatch.setattr(em.http, "get", lambda url, **kw: FakeResp(200, {"data": {"emails": [
+        {"value": "johndeo@domain.com", "verification": {"status": "valid"}},
+        {"value": "ada@acme.ai", "first_name": "Ada", "last_name": "Lovelace",
+         "position": "CTO", "verification": {"status": "valid"}},
+    ]}}))
+    out = HunterClient(s, db).domain_search("acme.ai", limit=5)
+    assert [e["email"] for e in out] == ["ada@acme.ai"]
+    assert db.hunter_credits_used_this_month("finder") == 1

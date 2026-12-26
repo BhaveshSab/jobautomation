@@ -620,8 +620,14 @@ def deduplicate_and_merge(leads: list[Lead], settings, db: Database | None = Non
                     # Exact same posting already handled in a non-retryable state -> don't burn site/Gemini credits again
                     lead.status = STATUS_NEW
                     lead.last_error = f"__duplicate_source_url__ (existing status={db_row['status']})"
-        if db_first_seen and (not lead.first_seen_at or db_first_seen < lead.first_seen_at):
-            lead.first_seen_at = db_first_seen
+            if db_row is not None and not (lead.domain or lead.company_domain):
+                # Reuse a domain already resolved for this source_url on retries (no second web lookup)
+                saved_dom = (db_row["domain"] or db_row["company_domain"] or "").strip()
+                if saved_dom and not is_blocked_domain(saved_dom):
+                    lead.domain = saved_dom
+                    lead.company_domain = canonical_company_domain(saved_dom) or saved_dom
+            if db_first_seen and (not lead.first_seen_at or db_first_seen < lead.first_seen_at):
+                lead.first_seen_at = db_first_seen
         out.append((lead, retry_id))
     return out
 
