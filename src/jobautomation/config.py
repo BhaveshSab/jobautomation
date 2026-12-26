@@ -59,7 +59,8 @@ def _float(name: str, default: float) -> float:
 
 _SECRET_ENV_KEYS = (
     "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3",
-    "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
+    "HUNTER_API_KEY", "HUNTER_API_KEY2", "HUNTER_API_KEY3",
+    "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
     "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
@@ -93,6 +94,8 @@ class Settings:
     gemini_draft_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_DRAFT_TIMEOUT_SECONDS", 90))
     gemini_min_interval_seconds: float = field(default_factory=lambda: _float("GEMINI_MIN_INTERVAL_SECONDS", 4.0))
     hunter_api_key: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY", "").strip())
+    hunter_api_key2: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY2", "").strip())
+    hunter_api_key3: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY3", "").strip())
     hunter_monthly_cap: int = field(default_factory=lambda: _int("HUNTER_MONTHLY_CAP", 50))
     hunter_domain_search: bool = field(default_factory=lambda: _bool("HUNTER_DOMAIN_SEARCH", False))
     hunter_verify: bool = field(default_factory=lambda: _bool("HUNTER_VERIFY", True))
@@ -196,6 +199,14 @@ class Settings:
         """Keys for low-volume drafting: key 3 primary, falling back to key 1 and key 2."""
         out: list[str] = []
         for k in (self.gemini_api_key3, self.gemini_api_key, self.gemini_api_key2):
+            if k and k not in out:
+                out.append(k)
+        return out
+
+    def hunter_key_pool(self) -> list[str]:
+        """Hunter keys in order: key 1, then backup key 2, then backup key 3."""
+        out: list[str] = []
+        for k in (self.hunter_api_key, self.hunter_api_key2, self.hunter_api_key3):
             if k and k not in out:
                 out.append(k)
         return out

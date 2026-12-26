@@ -565,16 +565,30 @@ class Database:
         ts = iso_ts or utcnow()
         self.kv_set(f"watermark:{source_key}", ts)
 
-    def hunter_credits_used_this_month(self, kind: str = "finder"):
-        # Canonical Hunter Email Finder ledger key is hunter_YYYY-MM (hunter_finder_YYYY-MM summed for legacy rows).
-        if kind in ("finder", "hunter"):
-            cur = float(self.kv_get(f"hunter_{month_key()}", "0")) + float(self.kv_get(f"hunter_finder_{month_key()}", "0"))
+    def hunter_credits_used_this_month(self, kind: str = "finder", key_slot: int = 1):
+        # Slot 1 keeps the original canonical keys (hunter_YYYY-MM / hunter_verify_YYYY-MM) for backward compat.
+        # Backup keys 2 & 3 use hunter_s2_* / hunter_s3_* so each Hunter account tracks its own monthly cap.
+        slot = max(1, int(key_slot or 1))
+        mk = month_key()
+        if slot == 1:
+            if kind in ("finder", "hunter"):
+                cur = float(self.kv_get(f"hunter_{mk}", "0")) + float(self.kv_get(f"hunter_finder_{mk}", "0"))
+            else:
+                cur = float(self.kv_get(f"hunter_{kind}_{mk}", "0"))
         else:
-            cur = float(self.kv_get(f"hunter_{kind}_{month_key()}", "0"))
+            if kind in ("finder", "hunter"):
+                cur = float(self.kv_get(f"hunter_s{slot}_{mk}", "0"))
+            else:
+                cur = float(self.kv_get(f"hunter_s{slot}_{kind}_{mk}", "0"))
         return int(cur) if cur.is_integer() else round(cur, 4)
 
-    def hunter_credit_spend(self, kind: str, n: float = 1):
-        key = f"hunter_{month_key()}" if kind in ("finder", "hunter") else f"hunter_{kind}_{month_key()}"
+    def hunter_credit_spend(self, kind: str, n: float = 1, key_slot: int = 1):
+        slot = max(1, int(key_slot or 1))
+        mk = month_key()
+        if slot == 1:
+            key = f"hunter_{mk}" if kind in ("finder", "hunter") else f"hunter_{kind}_{mk}"
+        else:
+            key = f"hunter_s{slot}_{mk}" if kind in ("finder", "hunter") else f"hunter_s{slot}_{kind}_{mk}"
         return self.kv_incr(key, n)
 
     def datagma_credits_used_this_month(self) -> int:

@@ -435,3 +435,126 @@ def test_db_migration_adds_email_verifier_preserving_history(tmp_path):
     assert d2.kv_get(f"zerobounce_{month_key()}") == "1"
     assert d2.kv_get(f"hunter_{month_key()}") == "3"
     d2.close()
+
+
+# ---------------- 4. Hunter 3-key fallback ----------------
+
+def _hunter_three_keys(settings, cap=50):
+    _settings(settings, hunter_cap=cap)
+    settings.hunter_api_key = "hunter-key-1-aaaaaaaaaaaaaaaa"
+    settings.hunter_api_key2 = "hunter-key-2-bbbbbbbbbbbbbbbb"
+    settings.hunter_api_key3 = "hunter-key-3-cccccccccccccccc"
+    return settings
+
+
+def test_hunter_key_pool_orders_and_dedupes(settings):
+    _settings(settings)
+    settings.hunter_api_key = "k1"
+    settings.hunter_api_key2 = ""
+    settings.hunter_api_key3 = "k3"
+    assert settings.hunter_key_pool() == ["k1", "k3"]
+    settings.hunter_api_key2 = "k3"
+    assert settings.hunter_key_pool() == ["k1", "k3"]  # no duplicates
+
+
+def test_hunter_key1_cap_reached_falls_back_to_key2_then_key3(settings, db, monkeypatch):
+    _hunter_three_keys(settings, cap=1)
+    db.hunter_credit_spend("finder", 1, key_slot=1)  # key 1 monthly cap used up
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(params["api_key"])
+        if params["api_key"] == settings.hunter_api_key2:
+            return FakeResp(429, {"errors": [{"details": "rate limit"}]})
+        if params["api_key"] == settings.hunter_api_key3:
+            return FakeResp(200, {"data": {"email": "ada@acme.ai", "position": "CTO",
+                                           "verification": {"status": "valid"}}})
+        raise AssertionError("key1 must be skipped once at monthly cap")
+
+    monkeypatch.setattr(em.http, "get", fake_get)
+    hc = HunterClient(settings, db)
+    res = hc.find_email("Ada", "Lovelace", "acme.ai")
+    assert res and res["email"] == "ada@acme.ai"
+    assert seen == [settings.hunter_api_key2, settings.hunter_api_key3]
+    assert db.hunter_credits_used_this_month("finder", key_slot=1) == 1
+    assert db.hunter_credits_used_this_month("finder", key_slot=2) == 0
+    assert db.hunter_credits_used_this_month("finder", key_slot=3) == 1
+    assert hc.key == settings.hunter_api_key3
+
+
+def test_hunter_key1_credit_error_402_falls_back_to_key2(settings, db, monkeypatch):
+    _hunter_three_keys(settings)
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(params["api_key"])
+        if params["api_key"] == settings.hunter_api_key:
+            return FakeResp(402, {"errors": [{"details": "No credits left"}]})
+        return FakeResp(200, {"data": {"email": "ada@acme.ai", "verification": {"status": "valid"}}})
+
+    monkeypatch.setattr(em.http, "get", fake_get)
+    hc = HunterClient(settings, db)
+    res = hc.find_email("Ada", "Lovelace", "acme.ai")
+    assert res and res["email"] == "ada@acme.ai"
+    assert seen == [settings.hunter_api_key, settings.hunter_api_key2]
+    assert db.hunter_credits_used_this_month("finder", key_slot=1) == 0
+    assert db.hunter_credits_used_this_month("finder", key_slot=2) == 1
+    assert settings.hunter_api_key not in hc._disabled_keys  # credit error is not an auth failure
+
+
+def test_hunter_401_disables_key_for_run_and_backup_takes_over(settings, db, monkeypatch):
+    _hunter_three_keys(settings)
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(params["api_key"])
+        if params["api_key"] == settings.hunter_api_key:
+            return FakeResp(401, {"errors": [{"details": "bad key"}]})
+        return FakeResp(200, {"data": {"email": "ada@acme.ai", "verification": {"status": "valid"}}})
+
+    monkeypatch.setattr(em.http, "get", fake_get)
+    hc = HunterClient(settings, db)
+    assert hc.find_email("Ada", "Lovelace", "acme.ai")["email"] == "ada@acme.ai"
+    assert hc.find_email("Ada", "Lovelace", "acme.ai")["email"] == "ada@acme.ai"
+    assert seen == [settings.hunter_api_key, settings.hunter_api_key2, settings.hunter_api_key2]
+    assert settings.hunter_api_key in hc._disabled_keys
+    assert hc.available is True
+
+
+def test_hunter_all_keys_exhausted_reports_cap_and_makes_no_call(settings, db, monkeypatch):
+    _hunter_three_keys(settings, cap=1)
+    for slot in (1, 2, 3):
+        db.hunter_credit_spend("finder", 1, key_slot=slot)
+    monkeypatch.setattr(em.http, "get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not call Hunter at cap")))
+    hc = HunterClient(settings, db)
+    assert hc.finder_cap_reached() is True
+    assert hc.find_email("Ada", "Lovelace", "acme.ai") is None
+
+
+def test_hunter_verify_falls_back_to_backup_key_with_own_ledger(settings, db, monkeypatch):
+    _hunter_three_keys(settings)
+    seen = []
+
+    def fake_get(url, params=None, **kw):
+        seen.append(params["api_key"])
+        if params["api_key"] == settings.hunter_api_key:
+            return FakeResp(429, {"errors": [{"details": "quota"}]})
+        return FakeResp(200, {"data": {"status": "valid"}})
+
+    monkeypatch.setattr(em.http, "get", fake_get)
+    hc = HunterClient(settings, db)
+    assert hc.verify("ada@acme.ai") == "valid"
+    assert seen == [settings.hunter_api_key, settings.hunter_api_key2]
+    assert db.hunter_credits_used_this_month("verify", key_slot=1) == 0
+    assert db.hunter_credits_used_this_month("verify", key_slot=2) == 0.5
+
+
+def test_hunter_ledger_slots_are_independent(settings, db):
+    _hunter_three_keys(settings)
+    db.hunter_credit_spend("finder", 2, key_slot=1)
+    db.hunter_credit_spend("finder", 3, key_slot=2)
+    db.hunter_credit_spend("finder", 1, key_slot=3)
+    assert db.hunter_credits_used_this_month("finder") == 2
+    assert db.hunter_credits_used_this_month("finder", key_slot=1) == 2
+    assert db.hunter_credits_used_this_month("finder", key_slot=2) == 3
+    assert db.hunter_credits_used_this_month("finder", key_slot=3) == 1

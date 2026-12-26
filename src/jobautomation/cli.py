@@ -406,8 +406,15 @@ def cmd_stats(args):
         print(f"  {status:<18} {n}")
     print(f"  {'drafts today':<18} {db.drafts_made_today()}/{settings.daily_draft_cap}")
     print(f"  {'sends today':<18} {db.sends_made_today()}/{settings.daily_send_cap}")
-    print(f"  hunter_{month_key()} (Email Finder) credits: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap}")
-    print(f"  hunter_verify_{month_key()} credits: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap} (0.5/verify fallback; ZB primary & Finder hits skip it)")
+    hk = settings.hunter_key_pool() if hasattr(settings, "hunter_key_pool") else ([settings.hunter_api_key] if settings.hunter_api_key else [])
+    if len(hk) > 1:
+        parts = [f"key#{i + 1} {db.hunter_credits_used_this_month('finder', key_slot=i + 1)}/{settings.hunter_monthly_cap}" for i in range(len(hk))]
+        vparts = [f"key#{i + 1} {db.hunter_credits_used_this_month('verify', key_slot=i + 1)}/{settings.hunter_verify_monthly_cap}" for i in range(len(hk))]
+        print(f"  hunter_{month_key()} (Email Finder) credits: " + ", ".join(parts))
+        print(f"  hunter_verify_{month_key()} credits: " + ", ".join(vparts) + " (0.5/verify fallback; ZB primary & Finder hits skip it)")
+    else:
+        print(f"  hunter_{month_key()} (Email Finder) credits: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap}")
+        print(f"  hunter_verify_{month_key()} credits: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap} (0.5/verify fallback; ZB primary & Finder hits skip it)")
     print(f"  datagma_{month_key()} credits: {db.datagma_credits_used_this_month()}/{settings.datagma_monthly_cap} "
           f"(fallback on miss: {int(settings.datagma_fallback_on_miss)}; Most Probable/catch-all = 0)")
     print(f"  zerobounce_{month_key()} credits: {db.zerobounce_credits_used_this_month()}/{settings.zerobounce_monthly_cap} "
@@ -489,13 +496,21 @@ def cmd_doctor(args):
         except Exception as e:  # noqa: BLE001
             check("Gemini model reachable", False, str(e), required=False)
 
+    hk_all = settings.hunter_key_pool() if hasattr(settings, "hunter_key_pool") else ([settings.hunter_api_key] if settings.hunter_api_key else [])
     check("HUNTER_API_KEY set (free 50/mo: hunter.io) — optional primary Email Finder", bool(settings.hunter_api_key),
           "Email Finder uses 1.0 credit incl. verification; Hunter Verifier is only the 0.5-credit fallback behind ZeroBounce", required=False)
+    if settings.hunter_api_key2 or settings.hunter_api_key3:
+        print(f"       Hunter backup keys configured: {len(hk_all)} total (key1 + {len(hk_all) - 1} backup) — auto-fallback when credits finish")
     from .db import month_key
     if db is not None:
         try:
-            print(f"       Hunter Finder used locally: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap} "
-                  f"(hunter_{month_key()}); Hunter Verifier fallback used: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap}")
+            if len(hk_all) > 1:
+                f_parts = [f"key#{i + 1} {db.hunter_credits_used_this_month('finder', key_slot=i + 1)}/{settings.hunter_monthly_cap}" for i in range(len(hk_all))]
+                v_parts = [f"key#{i + 1} {db.hunter_credits_used_this_month('verify', key_slot=i + 1)}/{settings.hunter_verify_monthly_cap}" for i in range(len(hk_all))]
+                print("       Hunter Finder used locally: " + ", ".join(f_parts) + f" (hunter_{month_key()}); Hunter Verifier: " + ", ".join(v_parts))
+            else:
+                print(f"       Hunter Finder used locally: {db.hunter_credits_used_this_month('finder')}/{settings.hunter_monthly_cap} "
+                      f"(hunter_{month_key()}); Hunter Verifier fallback used: {db.hunter_credits_used_this_month('verify')}/{settings.hunter_verify_monthly_cap}")
         except Exception:  # noqa: BLE001
             pass
 

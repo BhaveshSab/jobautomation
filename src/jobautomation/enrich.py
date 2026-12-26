@@ -208,23 +208,77 @@ def fetch_site_text(domain_or_url: str, settings, max_pages: int = 4) -> str:
 
 # ------------------------- Hunter -------------------------
 class HunterClient:
+    """Hunter.io client with up to 3 API keys (HUNTER_API_KEY, HUNTER_API_KEY2, HUNTER_API_KEY3).
+
+    Each key has its own monthly quota (HUNTER_MONTHLY_CAP finder credits / HUNTER_VERIFY_MONTHLY_CAP verify credits).
+    When key 1's credits finish (or it returns 401/403/429), requests fall over to backup key 2, then key 3.
+    """
     BASE = "https://api.hunter.io/v2"
 
     def __init__(self, settings, db):
-        self.key = settings.hunter_api_key
+        pool_fn = getattr(settings, "hunter_key_pool", None)
+        if callable(pool_fn):
+            keys = list(pool_fn())
+        else:
+            keys = [k for k in (getattr(settings, "hunter_api_key", ""),
+                                getattr(settings, "hunter_api_key2", ""),
+                                getattr(settings, "hunter_api_key3", "")) if k]
+        self.keys = list(dict.fromkeys(k for k in keys if k))
+        self.key = self.keys[0] if self.keys else getattr(settings, "hunter_api_key", "")
         self.settings = settings
         self.db = db
         self.disabled = False
+        self._disabled_keys: set[str] = set()
+
+    def _slot(self, key: str) -> int:
+        try:
+            return self.keys.index(key) + 1
+        except ValueError:
+            return 1
+
+    @staticmethod
+    def _label(slot: int) -> str:
+        return f"key#{slot}"
+
+    def _key_usable(self, key: str) -> bool:
+        return bool(key) and key not in self._disabled_keys
+
+    def _candidates(self, kind: str, cap: float, cost: float = 1.0) -> list[tuple[int, str]]:
+        """Keys in order that are usable and still under their own monthly credit cap."""
+        out: list[tuple[int, str]] = []
+        for k in self.keys:
+            if not self._key_usable(k):
+                continue
+            slot = self._slot(k)
+            used = float(self.db.hunter_credits_used_this_month(kind, key_slot=slot))
+            if used + float(cost) <= float(cap) + 1e-9:
+                out.append((slot, k))
+        return out
+
+    def _mark_dead(self, key: str):
+        self._disabled_keys.add(key)
+        self.disabled = not any(self._key_usable(k) for k in self.keys)
 
     @property
     def available(self) -> bool:
-        return bool(self.key) and not self.disabled
+        return any(self._key_usable(k) for k in self.keys)
 
     def finder_cap_reached(self) -> bool:
-        return self.db.hunter_credits_used_this_month(KEY_HUNTER_FINDER) >= int(self.settings.hunter_monthly_cap)
+        return not self._candidates(KEY_HUNTER_FINDER, int(self.settings.hunter_monthly_cap), 1.0)
 
     def _credits_left(self, kind: str, cap: float, cost: float = 1.0) -> bool:
-        return (self.db.hunter_credits_used_this_month(kind) + cost) <= cap + 1e-9
+        return bool(self._candidates(kind, cap, cost))
+
+    def _is_credit_error(self, r) -> bool:
+        if r.status_code in (402, 403):
+            return True
+        if r.status_code == 429:
+            return True
+        try:
+            body = str(getattr(r, "text", "") or "").lower()
+        except Exception:  # noqa: BLE001
+            body = ""
+        return r.status_code in (400, 401) and any(w in body for w in ("credit", "quota", "limit", "exhaust", "plan"))
 
     def find_email(self, first: str, last: str, domain: str, full_name: str = "") -> dict | None:
         """Hunter Email Finder — 1.0 credit, ALREADY returns verification.status (no Verifier call)."""
@@ -236,101 +290,127 @@ class HunterClient:
         full_name = (full_name or f"{first} {last}".strip()).strip()
         if not first and not full_name:
             return None
-        if self.finder_cap_reached():
-            log.info("Hunter finder monthly cap reached (%d) — not spending", self.settings.hunter_monthly_cap)
+        cap = int(self.settings.hunter_monthly_cap)
+        cands = self._candidates(KEY_HUNTER_FINDER, cap, 1.0)
+        if not cands:
+            log.info("Hunter finder monthly cap reached on all configured keys (%d each) — not spending", cap)
             return None
-        params = {"domain": domain, "api_key": self.key}
+        base_params = {"domain": domain}
         if first and last:
-            params.update({"first_name": first, "last_name": last})
+            base_params.update({"first_name": first, "last_name": last})
         else:
-            params["full_name"] = full_name
-        try:
-            r = http.get(f"{self.BASE}/email-finder", params=params, timeout=20)
+            base_params["full_name"] = full_name
+        for slot, key in cands:
+            params = dict(base_params, api_key=key)
+            try:
+                r = http.get(f"{self.BASE}/email-finder", params=params, timeout=20)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Hunter email-finder failed (%s): %s", self._label(slot), redact_secrets(e))
+                continue
             if r.status_code in (401, 403):
-                self.disabled = True
-                log.warning("Hunter auth failed HTTP %s — disabling Hunter for this run", r.status_code)
-                return None
-            if r.status_code == 429:
-                log.warning("Hunter rate limited (HTTP 429)")
-                return None
+                self._mark_dead(key)
+                log.warning("Hunter auth/credit failed HTTP %s on %s — disabling it and trying backup key",
+                            r.status_code, self._label(slot))
+                continue
+            if r.status_code == 429 or self._is_credit_error(r):
+                log.warning("Hunter key %s credits exhausted / rate limited (HTTP %s) — trying backup key",
+                            self._label(slot), r.status_code)
+                continue
             if r.status_code != 200:
-                log.warning("Hunter email-finder HTTP %s", r.status_code)
+                log.warning("Hunter email-finder HTTP %s on %s", r.status_code, self._label(slot))
                 return None
             data = (r.json() or {}).get("data") or {}
             email = (data.get("email") or "").strip().lower()
             if email:
-                self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1)
+                self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1, key_slot=slot)
+                self.key = key
                 ver = normalize_verify_status((data.get("verification") or {}).get("status"))
                 pos = str(data.get("position") or "").strip()
                 return {"email": email, "score": data.get("score"), "position": pos,
                         "verification_status": ver or None}
-            log.info("Hunter found no email for %s @ %s (no credit charged)", full_name, domain)
+            log.info("Hunter found no email for %s @ %s on %s (no credit charged)",
+                     full_name, domain, self._label(slot))
             return None
-        except Exception as e:  # noqa: BLE001
-            log.warning("Hunter email-finder failed: %s", redact_secrets(e))
-            return None
+        return None
 
     def domain_search(self, domain: str, limit: int = 5) -> list[dict]:
         domain = normalize_domain(domain)
         if not self.available or not domain or not getattr(self.settings, "hunter_domain_search", False):
             return []
-        used = self.db.hunter_credits_used_this_month(KEY_HUNTER_FINDER)
-        remaining = int(self.settings.hunter_monthly_cap - used)
-        if remaining <= 0:
+        cap = int(self.settings.hunter_monthly_cap)
+        cands = self._candidates(KEY_HUNTER_FINDER, cap, 1.0)
+        if not cands:
             return []
-        limit = min(max(1, int(limit or 1)), remaining)
-        try:
-            r = http.get(f"{self.BASE}/domain-search", params={
-                "domain": domain, "limit": limit, "type": "personal", "api_key": self.key,
-            }, timeout=20)
+        for slot, key in cands:
+            used = float(self.db.hunter_credits_used_this_month(KEY_HUNTER_FINDER, key_slot=slot))
+            remaining = int(cap - used)
+            if remaining <= 0:
+                continue
+            lim = min(max(1, int(limit or 1)), remaining)
+            try:
+                r = http.get(f"{self.BASE}/domain-search", params={
+                    "domain": domain, "limit": lim, "type": "personal", "api_key": key,
+                }, timeout=20)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Hunter domain-search failed (%s): %s", self._label(slot), redact_secrets(e))
+                continue
             if r.status_code in (401, 403):
-                self.disabled = True
-                return []
+                self._mark_dead(key)
+                log.warning("Hunter domain-search auth failed on %s — trying backup key", self._label(slot))
+                continue
+            if r.status_code == 429 or self._is_credit_error(r):
+                log.warning("Hunter domain-search key %s exhausted/rate limited — trying backup key", self._label(slot))
+                continue
             if r.status_code != 200:
                 return []
             emails = ((r.json() or {}).get("data") or {}).get("emails") or []
             out = []
-            for e in emails[:limit]:
+            for e in emails[:lim]:
                 val = (e.get("value") or "").strip().lower()
                 if val and not is_freemail(domain):
-                    self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1)
+                    self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1, key_slot=slot)
                     out.append({"email": val,
                                 "first": e.get("first_name") or "", "last": e.get("last_name") or "",
                                 "position": e.get("position") or "", "seniority": e.get("seniority") or "",
                                 "verification_status": normalize_verify_status(
                                     (e.get("verification") or {}).get("status")) or None})
+            if out:
+                self.key = key
             return out
-        except Exception as e:  # noqa: BLE001
-            log.warning("Hunter domain-search failed: %s", redact_secrets(e))
-            return []
+        return []
 
     def verify(self, email: str) -> str | None:
         """0.5-credit Hunter Email Verifier fallback (only used when ZeroBounce unavailable/errors)."""
         if not self.available or not getattr(self.settings, "hunter_verify", True):
             return None
-        if not self._credits_left(KEY_HUNTER_VERIFY, self.settings.hunter_verify_monthly_cap, cost=0.5):
-            log.info("Hunter verify monthly cap reached — skipping Hunter Verifier")
+        cands = self._candidates(KEY_HUNTER_VERIFY, float(self.settings.hunter_verify_monthly_cap), 0.5)
+        if not cands:
+            log.info("Hunter verify monthly cap reached on all keys — skipping Hunter Verifier")
             return None
-        try:
-            r = http.get(f"{self.BASE}/email-verifier", params={
-                "email": email, "api_key": self.key,
-            }, timeout=20)
+        for slot, key in cands:
+            try:
+                r = http.get(f"{self.BASE}/email-verifier", params={
+                    "email": email, "api_key": key,
+                }, timeout=20)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Hunter verify failed (%s): %s", self._label(slot), redact_secrets(e))
+                continue
             if r.status_code in (401, 403):
-                self.disabled = True
-                return None
-            if r.status_code == 429:
-                time.sleep(1.0)
-                return None
+                self._mark_dead(key)
+                log.warning("Hunter verify auth failed HTTP %s on %s — trying backup key", r.status_code, self._label(slot))
+                continue
+            if r.status_code == 429 or self._is_credit_error(r):
+                log.warning("Hunter verify key %s exhausted/rate limited — trying backup key", self._label(slot))
+                continue
             if r.status_code != 200:
                 return None
             status = str(((r.json() or {}).get("data") or {}).get("status", "")).lower().strip()
             if status:
-                self.db.hunter_credit_spend(KEY_HUNTER_VERIFY, 0.5)
+                self.db.hunter_credit_spend(KEY_HUNTER_VERIFY, 0.5, key_slot=slot)
+                self.key = key
                 return normalize_verify_status(status)
             return None
-        except Exception as e:  # noqa: BLE001
-            log.warning("Hunter verify failed: %s", redact_secrets(e))
-            return None
+        return None
 
 
 # ------------------------- Datagma -------------------------
