@@ -16,6 +16,7 @@ venv/
 *.db
 *.sqlite3
 bot.log
+bot.console.log
 data/
 token.json
 client_secret.json
