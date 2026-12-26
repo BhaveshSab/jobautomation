@@ -100,6 +100,13 @@ SUBMIT_GUARD_JS = r"""
     /\bsave\s*(&|and)\s*submit\b/i, /\bapply\b/i
   ];
   const SAFE_LANDING_TAG = 'data-ja-landing-ok';
+  // Wizard navigation (multi-page forms: Tally / Google Forms / Workday step buttons).
+  // A "Next"/"Continue" submit button is allowed to submit the form in 'form' mode so the
+  // wizard can advance to the next page; a final Submit/Apply/Confirm never is.
+  const SAFE_NAV = [
+    /\bnext\b/i, /\bcontinue\b/i, /\bsave\s*(&|and)\s*continue\b/i,
+    /\bproceed\b/i, /\bstep\s*\d+\b/i
+  ];
   function textOf(el) {
     const t = [el.innerText || el.textContent || '',
                el.getAttribute('aria-label') || '', el.getAttribute('value') || '',
@@ -107,6 +114,14 @@ SUBMIT_GUARD_JS = r"""
     return t;
   }
   function hasFormaction(el) { const fa = el.getAttribute && el.getAttribute('formaction'); return !!fa && fa.trim() !== ''; }
+  function isSafeNav(el) {
+    if (!el || !el.tagName) return false;
+    if (hasFormaction(el)) return false;
+    const t = textOf(el);
+    if (!t) return false;
+    if (FINAL.some(rx => rx.test(t))) return false;
+    return SAFE_NAV.some(rx => rx.test(t));
+  }
   function isFinal(el) {
     if (hasFormaction(el)) return true;
     const t = textOf(el);
@@ -144,12 +159,16 @@ SUBMIT_GUARD_JS = r"""
       }
     } catch (e) { /* ignore */ }
   }, true);
-  // 2) form submit events — always blocked unless released (even in landing mode)
+  // 2) form submit events — always blocked unless released (even in landing mode),
+  //    EXCEPT wizard navigation submitted by a "Next"/"Continue" button in 'form' mode.
   document.addEventListener('submit', function (ev) {
-    if (window.__jaGuardMode !== 'released') {
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      markBlocked(ev.target || ev, 'submit-event');
-    }
+    if (window.__jaGuardMode === 'released') return;
+    try {
+      const sub = ev.submitter || null;
+      if (window.__jaGuardMode === 'form' && sub && isSafeNav(sub)) return;
+    } catch (e) { /* ignore */ }
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    markBlocked(ev.target || ev, 'submit-event');
   }, true);
   // 3) form.submit() bypasses the submit event → patch it too
   try {

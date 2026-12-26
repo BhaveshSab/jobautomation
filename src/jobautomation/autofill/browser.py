@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -48,6 +49,82 @@ class BrowserSession:
             return list(self.page.evaluate("window.__jaBlocked || []") or [])
         except Exception:
             return []
+
+
+_PROFILE_LOCK_HINTS = (
+    "existing browser session",
+    "profile is already in use",
+    "processsingleton",
+    "singletonlock",
+    "user data directory is already in use",
+    "cannot create a file when that file already exists",
+)
+
+
+def _is_profile_lock_error(exc: object) -> bool:
+    """True when the browser refused to start because our profile dir is held by another process."""
+    low = str(exc).lower()
+    return any(h in low for h in _PROFILE_LOCK_HINTS)
+
+
+def _profile_holder_pids(profile_dir: str) -> list[int]:
+    """PIDs of Edge/Chrome processes started with this exact user-data-dir.
+
+    Only processes whose command line contains OUR profile directory are returned, so a
+    normal browser the user has open with their personal profile is never touched.
+    """
+    want = str(profile_dir)
+    if os.name != "nt":
+        try:
+            out = subprocess.run(["pgrep", "-f", want], capture_output=True, text=True, timeout=10).stdout
+            return sorted({int(x) for x in out.split() if x.strip().isdigit()})
+        except Exception:  # noqa: BLE001
+            return []
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | "
+        "Where-Object { $_.CommandLine -and "
+        "$_.CommandLine.IndexOf($env:JA_PROFILE_DIR, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    env = dict(os.environ)
+    env["JA_PROFILE_DIR"] = want
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, text=True, timeout=25, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    return sorted({int(tok) for tok in (proc.stdout or "").split() if tok.strip().isdigit()})
+
+
+def _close_profile_holders(profile_dir: str) -> int:
+    """Terminate leftover browser processes that are locking our dedicated profile dir.
+
+    A previous autofill window that is still open in ANOTHER process (older run, a bot
+    daemon that was restarted, a window the human left open) keeps Chromium's profile lock,
+    so the next launch fails with "Opening in existing browser session". Such a window can't
+    be reused across processes, so close only those processes and let the caller relaunch.
+    """
+    pids = _profile_holder_pids(profile_dir)
+    if not pids:
+        return 0
+    closed = 0
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                os.kill(pid, 9)
+            closed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    if closed:
+        time.sleep(0.8)  # let the OS release the profile lock files
+    return closed
 
 
 def _import_playwright():
@@ -93,38 +170,53 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
             if round_no < rounds - 1:
                 time.sleep(1.0 + round_no)
             continue
+        driver_dead = False
         for ch in attempts:
-            try:
-                kwargs = dict(
-                    user_data_dir=str(profile_dir),
-                    headless=bool(cfg.headless),
-                    args=["--start-maximized"],
-                    ignore_default_args=["--enable-automation"],
-                )
-                if ch == "<custom>":
-                    kwargs.pop("ignore_default_args", None)
-                    kwargs["executable_path"] = custom_path
-                    kwargs["args"] = ["--start-maximized", "--no-sandbox", "--disable-dev-shm-usage",
-                                      *custom_args]
-                    libs = (os.environ.get("AUTOFILL_CHROMIUM_LIBS") or "").strip()
-                    if libs:  # child-only library path (never poison the parent process)
-                        child_env = dict(os.environ)
-                        prev = child_env.get("LD_LIBRARY_PATH")
-                        child_env["LD_LIBRARY_PATH"] = libs + ((":" + prev) if prev else "")
-                        kwargs["env"] = child_env
-                elif ch:
-                    kwargs["channel"] = ch
-                context = pw.chromium.launch_persistent_context(**kwargs)
-                channel = ch if ch != "<custom>" else f"custom:{custom_path}"
-                last_err = None
+            lock_retries = 1
+            while True:
+                try:
+                    kwargs = dict(
+                        user_data_dir=str(profile_dir),
+                        headless=bool(cfg.headless),
+                        args=["--start-maximized"],
+                        ignore_default_args=["--enable-automation"],
+                    )
+                    if ch == "<custom>":
+                        kwargs.pop("ignore_default_args", None)
+                        kwargs["executable_path"] = custom_path
+                        kwargs["args"] = ["--start-maximized", "--no-sandbox", "--disable-dev-shm-usage",
+                                          *custom_args]
+                        libs = (os.environ.get("AUTOFILL_CHROMIUM_LIBS") or "").strip()
+                        if libs:  # child-only library path (never poison the parent process)
+                            child_env = dict(os.environ)
+                            prev = child_env.get("LD_LIBRARY_PATH")
+                            child_env["LD_LIBRARY_PATH"] = libs + ((":" + prev) if prev else "")
+                            kwargs["env"] = child_env
+                    elif ch:
+                        kwargs["channel"] = ch
+                    context = pw.chromium.launch_persistent_context(**kwargs)
+                    channel = ch if ch != "<custom>" else f"custom:{custom_path}"
+                    last_err = None
+                    break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    log.warning("launch_persistent_context(channel=%s) failed: %s", ch or "<bundled>", e)
+                    context = None
+                    if _is_profile_lock_error(e) and lock_retries > 0:
+                        lock_retries -= 1
+                        closed = _close_profile_holders(str(profile_dir))
+                        if closed:
+                            log.warning(
+                                "autofill profile %s was locked by %d leftover browser process(es) "
+                                "- closed them and retrying launch (channel=%s)",
+                                profile_dir, closed, ch or "<bundled>")
+                            time.sleep(0.5)
+                            continue
+                    if "connection closed" in str(e).lower() or "driver" in str(e).lower():
+                        driver_dead = True   # driver process died — restarting Playwright below is the only fix
+                    break
+            if context is not None or driver_dead:
                 break
-            except Exception as e:  # noqa: BLE001
-                last_err = e
-                log.warning("launch_persistent_context(channel=%s) failed: %s", ch or "<bundled>", e)
-                context = None
-                if "connection closed" in str(e).lower() or "driver" in str(e).lower():
-                    break   # driver process died — restarting Playwright below is the only fix
-                continue
         if context is not None:
             break
         try:

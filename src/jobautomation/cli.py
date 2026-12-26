@@ -65,11 +65,68 @@ def _ensure_console_streams() -> None:
         _sys.stderr = con
 
 
+_BOT_LOCK_HANDLE = None
+
+
+def _acquire_bot_lock():
+    """Single-instance guard: only ONE bot daemon may poll Telegram and drive the browser.
+
+    Two daemons fight over the same Telegram updates and the same autofill browser profile:
+    the daemon that does not own the open window tries to launch a second browser on the
+    locked profile and fails with "Opening in existing browser session" / opens stray tabs.
+    The lock is an OS file lock released automatically when the process exits.
+    """
+    global _BOT_LOCK_HANDLE
+    import os
+    from .config import REPO_ROOT
+    lock_path = Path(REPO_ROOT) / "data" / "bot.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        fh.seek(0)
+        if not fh.read(1):
+            fh.write(b"x")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:  # noqa: BLE001
+        try:
+            fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(str(os.getpid()).encode("ascii"))
+        fh.flush()
+    except Exception:  # noqa: BLE001
+        pass
+    _BOT_LOCK_HANDLE = fh
+    return fh
+
+
 def cmd_bot(args):
     """Run the Telegram link-listener + daily auto-draft daemon."""
     import logging
     from .config import REPO_ROOT
     _ensure_console_streams()
+    if _acquire_bot_lock() is None:
+        print("Another jobauto bot daemon is already running — this instance exits (only one may drive Telegram/browser).")
+        try:
+            (Path(REPO_ROOT) / "bot.log").open("a", encoding="utf-8").write(
+                "WARNING jobauto.bot: duplicate bot daemon start blocked by single-instance lock\n")
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
     settings = load_settings()
     db = _db(settings)
     fh = logging.FileHandler(REPO_ROOT / "bot.log", encoding="utf-8")

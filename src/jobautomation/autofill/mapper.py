@@ -41,6 +41,54 @@ _NOTICE_RX = re.compile(r"(notice period|how soon.*start|earliest.*start|availab
 _SOURCE_RX = re.compile(r"(how did you hear|where did you hear|referral source|source of|how.*find (us|this|out))", re.I)
 _GRAD_RX = re.compile(r"(graduation|graduat(e|ing)|grad year|year of (graduation|passing)|expected (year|graduation))", re.I)
 _YEARS_EXP_RX = re.compile(r"(years? of (relevant )?experience|yoe\b)", re.I)
+_WEEKLY_AVAIL_RX = re.compile(
+    r"(weekly availability|hours? (per|a|each) week|hours? (you )?(can|are able to|willing to) (work|commit)|"
+    r"how many hours|availability per week|time commitment|hours? available|hours?/?week|hrs?/?week)", re.I)
+_YEAR_STUDY_RX = re.compile(
+    r"\b(year of study|current year|which year|year in college|year of college|academic year|current semester|year/semester)\b", re.I)
+_ROLE_APPLIED_RX = re.compile(
+    r"\b(role applied( for)?|applied role|applied for|position applied( for)?|role applying( for)?|applying for|"
+    r"which role|job role|role you( are|'re)? applying)\b", re.I)
+_SKILLS_RX = re.compile(
+    r"^\s*(relevant|key|technical|core|top|your|professional|soft|hard|main)?\s*"
+    r"(technical\s*(and|&)\s*soft\s*)?skills?\s*\*?\s*$", re.I)
+_SKILLS_PH_RX = re.compile(
+    r"\b(list|mention|enter|type|share)\b.*\bskills?\b|\bskills?\b.*\b(comma|separated|list)\b", re.I)
+
+
+def _skills_action(f: Field, af: dict) -> FieldAction | None:
+    """A "Relevant Skills"/"Key Skills" box gets the compact skills list — never an essay."""
+    typ = (f.type or "").lower()
+    if typ not in ("input", "textarea", "text", "contenteditable", "combobox", ""):
+        return None
+    label = _norm(f.label)
+    ph = _norm(f.placeholder)
+    if not (_SKILLS_RX.match(label) or _SKILLS_PH_RX.search(ph)):
+        return None
+    v = str(af.get("skills_summary") or "").strip()
+    if not v:
+        v = ", ".join(str(s).strip() for s in (af.get("skills") or []) if str(s).strip())
+    if not v:
+        return None
+    return FieldAction(f.ja_id, "fill", v, 85, False, "skills list from profile.yaml")
+
+
+def _year_of_study(education: dict) -> str:
+    v = str(education.get("current_year") or "").strip()
+    if v:
+        return v
+    try:
+        import datetime as _dt
+        sy, gy = int(education.get("start_year") or 0), int(education.get("graduation_year") or 0)
+        if sy and gy and gy > sy:
+            today = _dt.date.today()
+            level = today.year - sy + (1 if today.month >= 8 else 0)   # academic year starts in August
+            level = max(1, min(gy - sy, level))
+            ordinal = {1: "1st", 2: "2nd", 3: "3rd"}.get(level, f"{level}th")
+            return f"{ordinal} year"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 
 @dataclass
@@ -184,6 +232,11 @@ def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | Non
             note = "authorized in India (profile work_authorization)"
         return FieldAction(f.ja_id, _option_action(typ), m, 75, False, note)
 
+    if _WEEKLY_AVAIL_RX.search(label):
+        v = str(prefs.get("weekly_availability") or "").strip()
+        if v:
+            return FieldAction(f.ja_id, "fill", v, 80, False, "weekly availability from profile.yaml")
+        return _skip(f.ja_id, "weekly_availability not set in profile.yaml work_preferences — write it yourself")
     if _SALARY_RX.search(label):
         return _skip(f.ja_id, "compensation expectations not set in profile.yaml — left for you")
     if _NOTICE_RX.search(label):
@@ -192,6 +245,22 @@ def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | Non
         return _skip(f.ja_id, "'how did you hear' — left for you (we never invent the referral source)")
     if _YEARS_EXP_RX.search(label):
         return _skip(f.ja_id, "0 YOE — not filled automatically; answer 'fresher' yourself or set a rule")
+
+    # role the candidate is applying for (dropdown or free text)
+    if _ROLE_APPLIED_RX.search(label) and len(label) <= 70 and "?" not in label:
+        v = str(prefs.get("target_role") or "").strip()
+        if not v:
+            return _skip(f.ja_id, "target_role not set in profile.yaml work_preferences — pick the role yourself")
+        opts = _options_labels(f)
+        if opts:
+            m = _match_option(opts, v)
+            if not m:
+                return _skip(f.ja_id, f"target_role {v!r} has no matching option — pick manually")
+            return FieldAction(f.ja_id, _option_action(typ), m, 80, False, "target role from profile.yaml")
+        if typ in ("combobox", "listbox"):
+            return FieldAction(f.ja_id, "combobox_pick", v, 80, False,
+                               "target role from profile.yaml (picked from the dropdown)")
+        return FieldAction(f.ja_id, "fill", v, 80, False, "target role from profile.yaml")
 
     # identity basics
     if re.search(r"\b(first name|given name)\b", label):
@@ -261,6 +330,11 @@ def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | Non
     if re.search(r"(major|field of study|discipline|branch|speciali[sz]ation)", label):
         v = str(education.get("major") or "").strip()
         return FieldAction(f.ja_id, "fill", v, 85, False, "major from profile.yaml") if v else _skip(f.ja_id, "major not set")
+    if _YEAR_STUDY_RX.search(label):
+        v = _year_of_study(education)
+        if v:
+            return FieldAction(f.ja_id, "fill", v, 85, False, "current year of study from profile.yaml")
+        return _skip(f.ja_id, "current_year not set in profile.yaml autofill.education — pick it manually")
     if _GRAD_RX.search(label):
         v = education.get("graduation_year")
         if v:
@@ -403,6 +477,11 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
     pass2_fields: list[Field] = []
 
     for f in perception.fields:
+        # "Relevant Skills"-style boxes -> compact skills list (deterministic, before open-ended)
+        sk = _skills_action(f, af)
+        if sk is not None:
+            out.append(sk)
+            continue
         # open-ended questions -> qa_writer
         if qa_writer.is_open_ended(f.label, f.rows, f.maxlength):
             res = qa_writer.write_answer(client, f.label, facts=facts, jd_excerpt=jd_excerpt,

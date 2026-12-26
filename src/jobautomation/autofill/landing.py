@@ -202,6 +202,28 @@ def _form_present(page) -> bool:
 def _click_apply_manually(page) -> bool:
     """Workday 'Start Your Application' modal -> 'Apply Manually' (explicitly NOT autofill/last)."""
     try:
+        # 1) scan buttons/links by whitespace-normalized exact text (Workday renders the
+        #    option as a <button> whose innerText can contain line breaks/padding spaces)
+        cands = page.locator("button, a, [role=button], input[type=button], input[type=submit]")
+        n = min(cands.count(), 80)
+        for i in range(n):
+            el = cands.nth(i)
+            if not _visible(el):
+                continue
+            try:
+                t = (el.inner_text(timeout=300) or "").strip()
+            except Exception:
+                t = (el.get_attribute("value") or "").strip()
+            t = re.sub(r"\s+", " ", t or "")
+            if t.lower() != "apply manually":
+                continue
+            # refuses to touch the other two options by construction (exact text match only)
+            if _tag_and_click(page, el):
+                page.wait_for_timeout(1200)
+                return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("Apply Manually scan failed: %s", e)
+    try:
         loc = page.get_by_text("Apply Manually", exact=True)
         n = min(loc.count(), 3)
         for i in range(n):
@@ -214,6 +236,26 @@ def _click_apply_manually(page) -> bool:
                 return True
     except Exception as e:  # noqa: BLE001
         log.debug("Apply Manually not present/clickable: %s", e)
+    return False
+
+
+def _has_landing_trigger(page) -> bool:
+    """True if an Apply / Apply Manually / Start Your Application control is visible now."""
+    try:
+        txt = (page.inner_text("body") or "").lower()
+    except Exception:
+        txt = ""
+    if "apply manually" in txt or "start your application" in txt:
+        return True
+    try:
+        cands = page.locator("button, a[href], [role=button], input[type=submit], input[type=button]")
+        n = min(cands.count(), 80)
+        for i in range(n):
+            el = cands.nth(i)
+            if _visible(el) and _looks_like_apply(el) and not _is_similar_card(el):
+                return True
+    except Exception:
+        pass
     return False
 
 
@@ -234,6 +276,20 @@ def run_landing(page, cfg, jd_excerpt_out: list | None = None) -> LandingResult:
 
     if _form_present(page):
         return LandingResult("form", 0, "form already present on load", jd, job_id)
+
+    # SPA shells (Workday, some Greenhouse/Lever pages) can show the nav bar first and paint
+    # the job/apply content several seconds later — wait a little before scanning.
+    import time as _time
+    _wait_deadline = _time.monotonic() + 8.0
+    while _time.monotonic() < _wait_deadline:
+        if _form_present(page) or _has_landing_trigger(page):
+            break
+        try:
+            page.wait_for_timeout(400)
+        except Exception:
+            break
+    if _form_present(page):
+        return LandingResult("form", 0, "form appeared while waiting for content", jd, job_id)
 
     for rnd in range(1, int(cfg.max_landing_rounds) + 1):
         # 1) Workday modal path
@@ -305,6 +361,13 @@ def run_landing(page, cfg, jd_excerpt_out: list | None = None) -> LandingResult:
             return LandingResult("failed", rnd,
                                  f"Apply button found but not job-ID-verified (score {best_score}); refusing to click",
                                  jd, job_id)
+        if rnd < int(cfg.max_landing_rounds):
+            # content may still be rendering (SPA) — give it another moment, then re-scan
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                pass
+            continue
         return LandingResult("failed", rnd, "no Apply trigger found on this page", jd, job_id)
 
     if _form_present(page):

@@ -682,3 +682,172 @@ def test_launch_session_retries_when_driver_start_fails(tmp_path, monkeypatch):
     cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
     sess = br.launch_session(cfg)
     assert sess.mode == "launch" and state["starts"] == 3
+
+
+def test_launch_session_closes_profile_holders_and_retries_after_lock_error(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    state = {"launches": 0, "killed_for": []}
+
+    class _FakePage:
+        url = "about:blank"
+
+    class _FakeCtx:
+        def __init__(self):
+            self.pages = []
+
+        def add_init_script(self, s):
+            pass
+
+        def new_page(self):
+            return _FakePage()
+
+    class _Chromium:
+        def launch_persistent_context(self, **kw):
+            state["launches"] += 1
+            if state["launches"] == 1:
+                raise RuntimeError(
+                    "BrowserType.launch_persistent_context: Opening in existing browser session. "
+                    "This usually means that the profile is already in use by another instance of Chromium."
+                )
+            return _FakeCtx()
+
+    class _PW:
+        chromium = _Chromium()
+
+        def stop(self):
+            pass
+
+    class _Starter:
+        def start(self):
+            return _PW()
+
+    monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
+    monkeypatch.setattr(br.time, "sleep", lambda s: None)
+
+    def _fake_close(profile_dir):
+        state["killed_for"].append(profile_dir)
+        return 2
+
+    monkeypatch.setattr(br, "_close_profile_holders", _fake_close)
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    sess = br.launch_session(cfg)
+    assert sess.mode == "launch"
+    assert state["launches"] == 2
+    assert state["killed_for"] == [str(tmp_path / "profile")]
+
+
+def test_profile_lock_error_detection_and_no_kill_for_other_errors(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    assert br._is_profile_lock_error(RuntimeError("Opening in existing browser session."))
+    assert not br._is_profile_lock_error(RuntimeError("net::ERR_CONNECTION_REFUSED"))
+
+    state = {"launches": 0, "killed": 0}
+
+    class _Chromium:
+        def launch_persistent_context(self, **kw):
+            state["launches"] += 1
+            raise RuntimeError("Browser closed unexpectedly")
+
+    class _PW:
+        chromium = _Chromium()
+
+        def stop(self):
+            pass
+
+    class _Starter:
+        def start(self):
+            return _PW()
+
+    monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
+    monkeypatch.setattr(br.time, "sleep", lambda s: None)
+    monkeypatch.setattr(br, "_close_profile_holders", lambda d: state.__setitem__("killed", state["killed"] + 1) or 1)
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    try:
+        br.launch_session(cfg)
+        raise AssertionError("expected launch to fail")
+    except RuntimeError as e:
+        assert "Could not launch any browser" in str(e)
+    assert state["killed"] == 0
+
+
+
+# ---------------- Tally-style multi-page form fields ----------------
+
+def test_pass1_year_of_study_from_profile():
+    af = PROFILE["autofill"]
+    a = _pass1_structured(make_field("f-ys", "Year of Study"), af, "")
+    assert a.action == "fill" and a.value == "3rd year" and not a.needs_human
+
+
+def test_pass1_role_applied_for_combobox_uses_target_role():
+    import copy
+    af = copy.deepcopy(PROFILE["autofill"])
+    af["work_preferences"]["target_role"] = "AI Full-Stack Engineer"
+    f = make_field("f-role", "Role Applied For", "combobox", tag="input")
+    a = _pass1_structured(f, af, "")
+    assert a.action == "combobox_pick" and a.value == "AI Full-Stack Engineer" and not a.needs_human
+
+
+def test_pass1_role_applied_for_missing_target_role_skips():
+    af = PROFILE["autofill"]
+    a = _pass1_structured(make_field("f-role2", "Role Applied For", "combobox", tag="input"), af, "")
+    assert a.action == "skip" and a.needs_human
+
+
+def test_skills_box_gets_compact_skills_not_open_ended_essay():
+    import copy
+    prof = copy.deepcopy(PROFILE)
+    prof["autofill"]["skills_summary"] = "C++, Python, PostgreSQL"
+    f = make_field("f-skills", "Relevant Skills", "textarea", tag="textarea",
+                   placeholder="List your key technical or soft skills")
+    perception = Perception(fields=[f], final_candidates=[], add_section_triggers=[], form_present=True,
+                            aria_snapshot="", frames=["https://tally.so/r/x"], password_present=False,
+                            unlabeled_ja_ids=[])
+    actions, _, _ = map_perception(perception, prof, client=None, jd_excerpt="", resume_path="")
+    assert actions[0].action == "fill" and actions[0].value == "C++, Python, PostgreSQL"
+
+
+def test_phone_verification_accepts_reformatted_number():
+    from jobautomation.autofill import actor
+
+    class _FakeLoc:
+        def evaluate(self, script):
+            return "INPUT"
+
+        def input_value(self, timeout=None):
+            return "+91 96643 20613"      # Tally inserts a space while typing
+
+    assert actor._verify_text(_FakeLoc(), "+91 9664320613")
+    assert not actor._verify_text(_FakeLoc(), "+91 9000000000")
+
+
+def test_guard_allows_only_safe_nav_submit_in_form_mode():
+    js = guard.SUBMIT_GUARD_JS
+    assert "isSafeNav" in js and "ev.submitter" in js
+    assert guard.classify_button("Next", button_type="submit", in_form=True, mode="form") == "safe_nav"
+    assert guard.classify_button("Submit Application", button_type="submit", in_form=True, mode="form") == "final_submit"
+
+
+def test_why_company_question_is_detected_and_prompt_has_target_role():
+    assert qa_writer.detect_archetype("Why FPA AI?") == "why_company"
+    assert qa_writer.detect_archetype("Why do you want to join us?") == "why_company"
+    assert qa_writer.detect_archetype("Why should we hire you?") != "why_company"
+    facts = qa_writer.load_facts({"autofill": {"work_preferences": {"target_role": "AI Full-Stack Engineer"}}})
+    assert facts.target_role == "AI Full-Stack Engineer"
+    prompt = qa_writer._build_prompt("Why FPA AI?", "why_company", (60, 110), facts, "", "AssetFlow",
+                                     qa_writer.FormContext())
+    assert "AI Full-Stack Engineer" in prompt and "never invent facts about the company" in prompt
+
+
+def test_weekly_availability_uses_profile_value():
+    import copy
+    af = copy.deepcopy(PROFILE["autofill"])
+    af["work_preferences"]["weekly_availability"] = "40 hours/week"
+    a = _pass1_structured(make_field("f-wk", "Weekly Availability"), af, "")
+    assert a.action == "fill" and a.value == "40 hours/week"
+    a2 = _pass1_structured(make_field("f-wk2", "Weekly Availability"), PROFILE["autofill"], "")
+    assert a2.action == "skip" and a2.needs_human

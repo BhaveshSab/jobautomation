@@ -105,15 +105,47 @@ def _wait_for_dom_ready(page, timeout_ms: int = 25000) -> None:
             fillable = page.locator(
                 "input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select").count()
             buttons = page.locator("button, [role=button], input[type=submit]").count()
-            if fillable >= 2 or buttons >= 1:
+            if fillable >= 2:
                 page.wait_for_timeout(600)  # let the first paint settle
                 return
+            if buttons >= 1:
+                # Header buttons alone are not enough: SPA shells (e.g. Workday) paint the
+                # nav bar first and the job/apply content several seconds later. Require
+                # either apply-like text or a meaningful amount of body text.
+                try:
+                    txt = page.inner_text("body") or ""
+                except Exception:
+                    txt = ""
+                low = txt.lower()
+                has_apply = any(w in low for w in (
+                    "apply manually", "apply now", "start your application", "start application",
+                    "apply for this job", "submit application", "apply for this position"))
+                if has_apply or len(txt.strip()) >= 350:
+                    page.wait_for_timeout(600)  # let the first paint settle
+                    return
         except Exception:
             pass
         try:
             page.wait_for_timeout(400)
         except Exception:
             return
+
+
+def _page_signature(page) -> str:
+    """Cheap fingerprint of the visible page content (used to detect multi-page wizards advancing)."""
+    try:
+        return page.evaluate(
+            """() => {
+              const fields = Array.from(document.querySelectorAll('input:not([type=hidden]), textarea, select'))
+                .map(el => [el.id || '', el.getAttribute('placeholder') || '', el.getAttribute('aria-label') || '',
+                            el.getAttribute('type') || ''].join('|')).join('~');
+              const body = (document.body && document.body.innerText ? document.body.innerText : '')
+                .replace(/\\s+/g, ' ').trim().slice(0, 700);
+              return (fields + '#' + body).slice(0, 2000);
+            }"""
+        ) or ""
+    except Exception:
+        return ""
 
 
 def _find_safe_nav(page):
@@ -368,11 +400,24 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
                 nav_el, nav_label = _find_safe_nav(page)
                 if nav_el is not None:
                     try:
+                        before_sig = _page_signature(page)
                         nav_el.scroll_into_view_if_needed(timeout=1500)
                         nav_el.click(timeout=3000)
-                        page.wait_for_timeout(1500)
-                        advanced = True
-                        log.info("advanced wizard via %r", nav_label)
+                        # Multi-page wizards (Tally / Google Forms / Workday steps): wait for the
+                        # next page's fields to paint before re-perceiving. If nothing changes the
+                        # click was rejected (e.g. validation) — stop instead of clicking in circles.
+                        changed = False
+                        for _w in range(16):
+                            page.wait_for_timeout(400)
+                            if _page_signature(page) != before_sig:
+                                changed = True
+                                break
+                        if changed:
+                            page.wait_for_timeout(500)
+                            advanced = True
+                            log.info("advanced wizard via %r", nav_label)
+                        else:
+                            log.info("safe-nav click on %r did not change the page — stopping here", nav_label)
                     except Exception as e:  # noqa: BLE001
                         log.warning("safe-nav click failed: %s", e)
             if advanced:

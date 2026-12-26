@@ -151,6 +151,9 @@ autofill:
       - "https://github.com/BhaveshSab/cuebolt"    # CueBolt
       - "https://www.linkedin.com/in/bhavesh-sabnani-256946372"
 
+  # Compact skills list for "Relevant Skills"/"Key Skills" boxes (never an essay).
+  skills_summary: "C++, Python, JavaScript/TypeScript, React, Next.js, Node.js, Express, NestJS, FastAPI, WebSockets, REST APIs, PostgreSQL, Prisma, Redis, Docker, AWS EC2, Git/GitHub Actions, RAG, MCP, Vector DBs, n8n, SQL"
+
   # Extracted verbatim from Videos/Bhavesh_Sabnani_Resume_{AI,Backend,DevOps,Frontend}.pdf.
   # Cold-email drafting still forbids naming any employer (mention_prior_employers=false) and
   # the cold-outreach config stays employer-free by design; this block only feeds autofill
@@ -220,8 +223,10 @@ autofill:
       links: ["https://github.com/BhaveshSab"]
 
   work_preferences:
+    target_role: "AI Full-Stack Engineer"   # used for "Role Applied For" dropdowns/fields; edit per application if needed
     remote_preference: "Remote only (India timezone compatible)"
     availability: "Remote intern, flexible with 2027 placement cycle"
+    weekly_availability: "40 hours/week (flexible with college schedule, IST)"   # edit to match your real availability
     timezone: "Asia/Kolkata / UTC+05:30"
     compensation_expectation: null   # unspecified — leave blank on forms, flagged for you
     work_authorization: "India (citizen)"

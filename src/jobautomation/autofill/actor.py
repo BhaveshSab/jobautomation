@@ -49,12 +49,23 @@ def _aria_or_value(loc) -> str:
             return ""
 
 
+def _digits(s: str) -> str:
+    return re.sub(r"\D+", "", s or "")
+
+
 def _verify_text(loc, want: str) -> bool:
     got = _aria_or_value(loc)
     if not got:
         return False
     g, w = _norm(got), _norm(want)
-    return bool(w) and (g == w or w in g or g in w)
+    if w and (g == w or w in g or g in w):
+        return True
+    # Phone/number inputs often reformat while typing ("+91 9664320613" -> "+91 96643 20613").
+    # Compare digits-only for phone-like values so a reformatted value still counts as filled.
+    gd, wd = _digits(got), _digits(want)
+    if len(wd) >= 7 and (gd == wd or wd in gd):
+        return True
+    return False
 
 
 def act_fill(page, a, report: dict) -> bool:
@@ -182,6 +193,41 @@ _LISTBOX_SEL = '[role=listbox], [role=menu], ul[class*=option i], div[class*=opt
 _OPTION_SEL = '[role=option], li[class*=option i], [role=menuitem]'
 
 
+def _find_combobox_option(page, want: str):
+    """Best visible option matching `want` across every frame/portal, or None."""
+    norm_want = _option_norm(want)
+    for f in page.frames:
+        try:
+            opts = f.locator(_OPTION_SEL)
+            n = min(opts.count(), 80)
+            best = None
+            best_score = 0
+            for i in range(n):
+                o = opts.nth(i)
+                try:
+                    if not o.is_visible():
+                        continue
+                except Exception:
+                    pass
+                txt = (o.inner_text() or "").strip()
+                if not txt:
+                    continue
+                nt = _option_norm(txt)
+                score = 0
+                if nt == norm_want:
+                    score = 100
+                elif norm_want and (norm_want in nt or nt in norm_want):
+                    score = 50
+                if score > best_score:
+                    best_score = score
+                    best = o
+            if best is not None:
+                return best
+        except Exception:
+            continue
+    return None
+
+
 def act_combobox(page, a, report: dict) -> bool:
     loc = locate(page, a.ja_id)
     want = a.value
@@ -261,42 +307,19 @@ def act_combobox(page, a, report: dict) -> bool:
         lb.first.wait_for(state="visible", timeout=3000)
     except Exception:
         pass
-    # if the combobox is a searchable input, narrow the options
-    try:
-        if (loc.evaluate("e => e.tagName") or "") == "INPUT" or loc.locator("input").count() > 0:
-            target = loc if (loc.evaluate("e => e.tagName") or "") == "INPUT" else loc.locator("input").first
-            target.fill(want, timeout=1500)
-            page.wait_for_timeout(500)
-    except Exception:
-        pass
-    # find the option across ALL frames (portals attach to body usually)
-    norm_want = _option_norm(want)
-    option_loc = None
-    for f in page.frames:
+    # find the matching option across ALL frames (portals attach to body usually)
+    option_loc = _find_combobox_option(page, want)
+    if option_loc is None:
+        # Only searchable comboboxes need typing to reveal/narrow options. Typing into a
+        # plain select-like combobox (Tally) can close the list, so try this only as a fallback.
         try:
-            opts = f.locator(_OPTION_SEL)
-            n = min(opts.count(), 80)
-            best = None
-            best_score = 0
-            for i in range(n):
-                o = opts.nth(i)
-                txt = (o.inner_text() or "").strip()
-                if not txt:
-                    continue
-                nt = _option_norm(txt)
-                score = 0
-                if nt == norm_want:
-                    score = 100
-                elif norm_want and (norm_want in nt or nt in norm_want):
-                    score = 50
-                if score > best_score:
-                    best_score = score
-                    best = o
-            if best is not None:
-                option_loc = best
-                break
+            if (loc.evaluate("e => e.tagName") or "") == "INPUT" or loc.locator("input").count() > 0:
+                target = loc if (loc.evaluate("e => e.tagName") or "") == "INPUT" else loc.locator("input").first
+                target.fill(want, timeout=1500)
+                page.wait_for_timeout(600)
+                option_loc = _find_combobox_option(page, want)
         except Exception:
-            continue
+            pass
     if option_loc is None:
         try:
             page.keyboard.press("Escape")
@@ -395,6 +418,10 @@ def act_upload(page, a, report: dict) -> bool:
             if nfile == 0:
                 report.update(ok=False, detail="file chooser completed but input has 0 files")
                 return False
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(1800)   # give the site time to ingest the upload before "Next"
         except Exception:
             pass
         report.update(ok=True, detail="")

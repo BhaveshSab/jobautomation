@@ -65,6 +65,7 @@ class Facts:
     mention_kagnus: bool   # legacy key name; profile uses mention_prior_employers
     name: str
     portfolio: str
+    target_role: str = ""  # work_preferences.target_role — role the candidate is applying for
 
 
 def load_facts(profile: dict) -> Facts:
@@ -94,6 +95,7 @@ def load_facts(profile: dict) -> Facts:
         mention_kagnus=bool(rules.get("mention_kagnus", rules.get("mention_prior_employers", False))),
         name=str(identity.get("full_name") or ""),
         portfolio=str(identity.get("portfolio_url") or ""),
+        target_role=str((af.get("work_preferences") or {}).get("target_role") or "").strip(),
     )
 
 
@@ -125,7 +127,10 @@ def pick_tier(maxlength, rows) -> tuple[str, int, int]:
 # ---------- archetypes ----------
 
 _ARCHETYPES = [
-    ("why_company", re.compile(r"why (do )?you want to (work|join)|why (this )?company|what (excites|attracts|draws) you", re.I)),
+    ("why_company", re.compile(
+        r"why (do )?you want to (work|join)|why (this )?company|what (excites|attracts|draws) you|"
+        r"^\s*why\s+(?!should\b|do\b|did\b|are\b|is\b|will\b|can\b|could\b|would\b|not\b)[\w&.'-]+"
+        r"(\s+[\w&.'-]+){0,3}\s*\??\s*$", re.I)),
     ("why_fit", re.compile(r"why (are )?you (a )?(good )?fit|why should we (pick|hire|interview|choose)|why you for|your fit for", re.I)),
     ("achievement", re.compile(r"greatest (professional )?achievement|accomplishment|proudest|shipped|build something|project (you )?(built|are proud)", re.I)),
     ("technical_challenge", re.compile(r"challenge|difficult|obstacle|hardest|conflict|tough (technical|problem)|failure|failed", re.I)),
@@ -289,9 +294,11 @@ def _build_prompt(question: str, archetype: str, tier_words: tuple[int, int], fa
     return f"""You write job-application answers for Bhavesh Sabnani, a 3rd-year B.Tech Electrical Engineering student at Punjab Engineering College (PEC), Chandigarh, shipping full-stack and applied GenAI projects. Remote intern, Asia/Kolkata (UTC+05:30). Portfolio: {facts.portfolio}
 
 Answer the QUESTION using ONLY the facts below. Zero invention. If the question needs a fact that is absent, return {{"answer": "", "needs_human": true, "reason": "..."}}.
+Exception for "why <company>" questions: you do NOT need company-specific facts. Ground the answer in the TARGET ROLE and the candidate's verified projects that match that role's stack; never invent facts about the company (no funding, product, client or culture claims).
 
 QUESTION: {question.strip()[:600]}
 ARCHETYPE: {archetype}
+TARGET ROLE (from profile.yaml): {facts.target_role or "not set — use the role named in the question or JD"}
 TARGET LENGTH: {lo}-{hi} words. Plain text. No markdown bullets unless >120w and a real list helps.
 LEAD PROJECT for this box (already chosen; use it, don't swap): {lead_project or "n/a (use judgment, still only from the bank)"}
 PROJECTS ALREADY USED ON THIS FORM (do NOT reuse as the lead): {", ".join(ctx.used_projects) or "none"}
