@@ -81,8 +81,18 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
     last_err: Exception | None = None
     context = None
     pw = None
-    for round_no in range(2):
-        pw = sync_playwright().start()
+    rounds = 3
+    for round_no in range(rounds):
+        try:
+            pw = sync_playwright().start()
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            pw = None
+            log.warning("Playwright driver failed to start (%s) - retrying with a fresh driver (%d/%d)",
+                        e, round_no + 1, rounds)
+            if round_no < rounds - 1:
+                time.sleep(1.0 + round_no)
+            continue
         for ch in attempts:
             try:
                 kwargs = dict(
@@ -122,10 +132,11 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
         except Exception:  # noqa: BLE001
             pass
         pw = None
-        if round_no == 0:
-            log.warning("browser launch failed (%s) — restarting the Playwright driver and retrying once", last_err)
+        if round_no < rounds - 1:
+            log.warning("browser launch failed (%s) - restarting the Playwright driver and retrying (%d/%d)",
+                        last_err, round_no + 1, rounds)
             try:
-                time.sleep(1.5)
+                time.sleep(1.5 + round_no)
             except Exception:  # noqa: BLE001
                 pass
     if context is None or pw is None:

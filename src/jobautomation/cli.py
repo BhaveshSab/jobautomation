@@ -47,10 +47,29 @@ def cmd_run(args):
     return 0
 
 
+def _ensure_console_streams() -> None:
+    """pythonw has no console (sys.stdout/sys.stderr are None). Redirect them to
+    bot.console.log BEFORE logging is configured, so log handlers and Playwright's
+    driver subprocess get valid file handles instead of None."""
+    import sys as _sys
+    if _sys.stdout is not None and _sys.stderr is not None:
+        return
+    try:
+        from .config import REPO_ROOT
+        con = open(REPO_ROOT / "bot.console.log", "a", encoding="utf-8", buffering=1)
+    except Exception:  # noqa: BLE001
+        return
+    if _sys.stdout is None:
+        _sys.stdout = con
+    if _sys.stderr is None:
+        _sys.stderr = con
+
+
 def cmd_bot(args):
     """Run the Telegram link-listener + daily auto-draft daemon."""
     import logging
     from .config import REPO_ROOT
+    _ensure_console_streams()
     settings = load_settings()
     db = _db(settings)
     fh = logging.FileHandler(REPO_ROOT / "bot.log", encoding="utf-8")
@@ -1022,6 +1041,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_doctor)
 
     args = parser.parse_args(argv)
+    _ensure_console_streams()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     return args.func(args)
 

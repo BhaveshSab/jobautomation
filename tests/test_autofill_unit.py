@@ -639,3 +639,46 @@ def test_open_session_launches_fresh_when_old_window_closed(tmp_path, monkeypatc
         assert old not in br._RETAINED and fresh in br._RETAINED
     finally:
         br._RETAINED.clear()
+
+
+def test_launch_session_retries_when_driver_start_fails(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    state = {"starts": 0}
+
+    class _FakePage:
+        url = "about:blank"
+
+    class _FakeCtx:
+        def __init__(self):
+            self.pages = []
+
+        def add_init_script(self, s):
+            pass
+
+        def new_page(self):
+            return _FakePage()
+
+    class _Chromium:
+        def launch_persistent_context(self, **kw):
+            return _FakeCtx()
+
+    class _PW:
+        chromium = _Chromium()
+
+        def stop(self):
+            pass
+
+    class _Starter:
+        def start(self):
+            state["starts"] += 1
+            if state["starts"] < 3:
+                raise RuntimeError("Connection closed while reading from the driver")
+            return _PW()
+
+    monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
+    monkeypatch.setattr(br.time, "sleep", lambda s: None)
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    sess = br.launch_session(cfg)
+    assert sess.mode == "launch" and state["starts"] == 3
