@@ -37,6 +37,17 @@ class TelegramBot:
                        reply_markup=kb, disable_web_page_preview=True)
         return (res or {}).get("message_id")
 
+    def send_inline(self, text: str, buttons: list[list[dict]]) -> int | None:
+        """Generic inline-keyboard message. buttons: rows of {"text","callback_data"} dicts."""
+        kb = {"inline_keyboard": buttons}
+        res = self.api("sendMessage", chat_id=self.chat_id, text=text[:4000],
+                       reply_markup=kb, disable_web_page_preview=True)
+        return (res or {}).get("message_id")
+
+    def send_autofill_card(self, text: str, run_id: int, label: str, callback_data: str) -> int | None:
+        """One-button autofill card (Mark Applied / Autofill Form)."""
+        return self.send_inline(text, [[{"text": label, "callback_data": callback_data}]])
+
     def answer(self, callback_query_id: str, text: str = ""):
         self.api("answerCallbackQuery", callback_query_id=callback_query_id, text=text[:180])
 

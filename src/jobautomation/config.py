@@ -16,7 +16,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 try:
     from dotenv import load_dotenv
     # Real environment variables win over .env (important for schedulers & tests).
-    for candidate in (REPO_ROOT / ".env", Path.cwd() / ".env", Path.home() / ".config" / "jobautomation" / ".env"):
+    # JOB_AUTO_CONFIG overrides the .env location entirely (e.g. non-repo installs).
+    _env_override = os.environ.get("JOB_AUTO_CONFIG", "").strip()
+    _candidates = ([Path(_env_override).expanduser()] if _env_override else []) + [
+        REPO_ROOT / ".env",
+        Path.cwd() / ".env",
+        Path.home() / ".config" / "jobautomation" / ".env",
+    ]
+    for candidate in _candidates:
         if candidate.exists():
             load_dotenv(candidate, override=False)
 except Exception:  # dotenv optional at import time

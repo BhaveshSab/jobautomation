@@ -79,7 +79,13 @@ Every new source below already works without any API key (`jobauto run --dry-run
 
 ## 7. Gmail OAuth (sending / Gmail drafts + reply, bounce & OOO checks)  [~8 min]
 1. https://console.cloud.google.com → create project → **APIs & Services → Library** → enable **Gmail API**.
-2. **OAuth consent screen** → External → add yourself under **Test users** (scopes requested at sign-in: `gmail.send`, `gmail.compose`, `gmail.readonly`).
+2. **OAuth consent screen** → External → add yourself under **Test users**.
+2a. **Data Access** (Google Auth Platform sidebar → **Data Access** → **Add or remove scopes**) — add EXACTLY these three (same as what the app requests at sign-in; do NOT add `gmail.modify` or `https://mail.google.com/` — the app never writes/deletes mail):
+    - `https://www.googleapis.com/auth/gmail.send` — **Sensitive** — send mail as you, only after you tap Approve (`SEND_MODE=send`).
+    - `https://www.googleapis.com/auth/gmail.compose` — **Restricted** — create/edit drafts (the default `SEND_MODE=draft` flow). Can also send; jobauto sends only on your explicit Approve.
+    - `https://www.googleapis.com/auth/gmail.readonly` — **Restricted** — reply/bounce/OOO detection and the `Outreach/Alerts` digest lane. Read-only.
+    You will see an "unverified app" warning: proceed via **Advanced → Go to <app> (unsafe)** — a single-user personal app with ≤100 users is expected to stay unverified; removing it requires Google's OAuth verification (and eventually a third-party security assessment for Restricted scopes), which is overkill for personal use.
+2b. **Publish the app** (important!): **Audience / Publishing status** → **Publish app** → Confirm. In "Testing" mode Google expires refresh tokens after **7 days** and `jobauto` silently stops sending — you would have to re-run `jobauto gmail-auth` weekly. Publishing an unverified personal app keeps it working; you are the only user.
 3. **Credentials → Create Credentials → OAuth client ID → Desktop app** → **Download JSON** → save to `~/.config/jobautomation/client_secret.json` (Windows: `C:\Users\<you>\.config\jobautomation\client_secret.json`).
 4. Run `jobauto gmail-auth` → browser opens → sign in → allow → token saved (chmod 600 on POSIX).
 5. **Draft mode (default, `SEND_MODE=draft`):** approving a card saves a Gmail *draft* and marks lead `status='gmail_draft'` (not sent). After you review and click Send in Gmail, the next `jobauto followups` or `jobauto check-replies` run detects it in your Sent folder and flips it to `status='sent'` with the **real send timestamp**.
@@ -149,7 +155,31 @@ On Linux/macOS cron:
 0 9 * * * cd /path/to/jobautomation && ./.venv/bin/jobauto run >> data/run.log 2>&1
 30 9 * * * cd /path/to/jobautomation && ./.venv/bin/jobauto followups >> data/followups.log 2>&1
 ```
-Docker note: if running via `docker compose`, set `JOB_AUTO_DB=/app/data/jobautomation.db` in `.env` (or compose environment) so the container writes inside the mounted `./data` volume.
+Docker note: if running via `docker compose`, set `JOB_AUTO_DB=/app/data/jobautomation.db` in `.env` (or compose environment) so the container writes inside the mounted `./data` volume. The compose file now also mounts `${JOB_AUTO_HOME:-~/.config/jobautomation}` read-only at `/root/.config/jobautomation` so the Gmail OAuth files are visible inside the container — previously the container could not see `client_secret.json`/`token.json` and OAuth could never complete there. Set `JOB_AUTO_HOME` if your config dir lives elsewhere.
 
 ## 12. When to flip to SEND_MODE=send
 Only after a clean week in `SEND_MODE=draft` with low bounce rates. Keep `DAILY_SEND_CAP=10`. `jobauto check-replies` (or automatic pre-follow-up checks) marks `replied` / `bounced` and cancels pending follow-ups automatically.
+
+## 13. Autofill (`jobauto fill`) — optional, ~10 min
+
+Universal form autofiller for job-application pages. Opens a **visible** browser, fills what it can from verified facts, and **stops before the final submit — always** (it never clicks Submit/Apply/Confirm; a code-level guard blocks it).
+
+1. Install the extra + browser:
+   ```bash
+   pip install -e '.[autofill]'
+   python -m playwright install chromium   # or skip if you have Google Chrome (default channel=chrome)
+   ```
+2. On Windows: Chrome works out of the box. If Playwright can't find it, set `AUTOFILL_CHROME_CHANNEL=` (empty) in `.env` to use Playwright's bundled Chromium instead. First run creates `./data/browser_profile/` (persistent cookies/SSO — gitignored). Don't delete it mid-flow; close the browser window when you're done reviewing.
+3. **Fill in your real contact details** — they are intentionally blank in `config/profile.yaml` (`autofill.identity`): `email`, `phone`, `pincode`, and optional `linkedin_url`. Blank stays blank on forms (flagged for you); nothing is ever invented.
+4. Optional knobs in the same `autofill:` section: `education.gpa` (blank → GPA is skipped), `work_preferences.sponsorship_needed` / `compensation_expectation` (null → skipped), `sensitive_eeo` (all null → EEO fields left blank, outlined red for you), `custom_qa_rules.mention_prior_employers`.
+5. Set `AUTOFILL_RESUME_PATH` to your resume PDF (default `./resumes/ai-resume.pdf`) — used only for upload fields.
+6. Smoke-test without touching any live form:
+   ```bash
+   jobauto fill --profile-check            # validates the autofill profile section
+   jobauto fill <application-url> --dry-run   # computes the field map, types NOTHING
+   jobauto fill <application-url>           # visible browser; fills; overlay; YOU submit
+   ```
+7. Telegram: `/fill <application-url>` (live progress + ✅ Mark Applied button). Apply-manually jobs with URLs get a 🤖 Autofill Form button (a separate local `jobauto autofill-worker` can also process the queued runs).
+8. The browser is always left OPEN for your review. Resuming after a login/2FA/CAPTCHA pause: complete it in the window, then re-run the same `jobauto fill <url>` command (the persistent profile keeps you signed in).
+9. Safety model: never auto-submits; never types passwords/OTPs; never solves CAPTCHAs; never accepts terms/NDAs; never invents facts/metrics (missing facts → blank + flagged); page content is treated as untrusted data (prompt-injection safe); browser-use fallback is disabled unless you opt in with `AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true` and `--agent`.
+10. Tests: `pytest tests/test_autofill_unit.py` (no browser needed) and `pytest tests/test_autofill_browser.py` (needs Chrome/Chromium — integration fixtures, local HTML only, never a real submission).

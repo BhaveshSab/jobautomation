@@ -42,7 +42,8 @@ def cmd_run(args):
     print(f"\nPending your approval: {len(pending)}  →  run: jobauto review")
     if held:
         print(f"Held catch-all (manual review, NOT auto-sendable): {len(held)}  →  jobauto list --status held_accept_all")
-    print("Manual-apply board jobs (never cold-emailed):  jobauto manual-apply")
+    print("Autofill a job form (never auto-submits):  jobauto fill <url> [--dry-run]")
+    print("Apply-track board jobs (never cold-emailed):  jobauto manual-apply")
     return 0
 
 
@@ -503,7 +504,7 @@ def cmd_doctor(args):
         try:
             from .gemini import GeminiClient
             g = GeminiClient(settings)
-            out = g.generate_json('Return {"pong": true}', max_output_tokens=20)
+            out = g.generate_json('Return {"pong": true}', max_output_tokens=200)
             check(f"Gemini model reachable ({g.model})", bool(out and out.get("pong")), required=False)
         except Exception as e:  # noqa: BLE001
             check("Gemini model reachable", False, str(e), required=False)
@@ -652,10 +653,168 @@ def cmd_doctor(args):
     check(f"daily caps sane (draft {settings.daily_draft_cap}/day, send {settings.daily_send_cap}/day)",
           settings.daily_draft_cap <= 20 and settings.daily_send_cap <= 20,
           "keep ≤ 20/day to protect deliverability")
+    # Autofill — informational only, never flips doctor's exit code
+    try:
+        import shutil
+        from .autofill.env import AutofillConfig
+        afcfg = AutofillConfig.from_env()
+        check("AUTOFILL_ENABLED understood", True, required=False)
+        try:
+            import playwright  # noqa: F401
+            check("Playwright installed (pip install -e '.[autofill]')", True, required=False)
+        except Exception:
+            check("Playwright installed (pip install -e '.[autofill]')", False,
+                  "pip install -e '.[autofill]' && python -m playwright install chromium", required=False)
+        chrome_ok = bool(shutil.which("google-chrome") or shutil.which("chrome")
+                         or shutil.which("chromium") or shutil.which("chromium-browser"))
+        check(f"Chrome/Chromium binary found (AUTOFILL_CHROME_CHANNEL={afcfg.chrome_channel or 'bundled'})",
+              chrome_ok or not afcfg.chrome_channel,
+              "install Google Chrome or set AUTOFILL_CHROME_CHANNEL='' for Playwright's bundled Chromium", required=False)
+        pd = Path(afcfg.profile_dir)
+        check(f"AUTOFILL_PROFILE_DIR usable ({afcfg.profile_dir})", pd.exists() or pd.parent.exists(),
+              "point AUTOFILL_PROFILE_DIR at a writable directory", required=False)
+        resume_env = os.environ.get("AUTOFILL_RESUME_PATH", "").strip()
+        if resume_env:
+            check(f"AUTOFILL_RESUME_PATH exists ({resume_env})", Path(resume_env).exists(),
+                  "drop the resume PDF there or fix AUTOFILL_RESUME_PATH", required=False)
+        try:
+            p2 = load_profile()
+            bank = ((p2.get("autofill") or {}).get("project_proof_bank") or {})
+            need = ("AssetFlow", "VendorBridge", "AuditLens", "CueBolt")
+            complete = all(bank.get(k) and bank[k].get("key_mechanism") and bank[k].get("allowed_claims")
+                           and bank[k].get("stack") for k in need)
+            check("project_proof_bank complete (AssetFlow/VendorBridge/AuditLens/CueBolt)", complete,
+                  "complete the autofill.project_proof_bank section in config/profile.yaml", required=False)
+            eeo_set = any(((p2.get("autofill") or {}).get("sensitive_eeo") or {}).values())
+            print(f"       sensitive_eeo: {'values set' if eeo_set else 'all blank → EEO fields are left BLANK on forms (by design)'}")
+        except Exception as e:  # noqa: BLE001
+            check("profile.yaml autofill section loads", False, str(e), required=False)
+        if afcfg.browser_use_fallback:
+            try:
+                from importlib.metadata import version as _pkgver
+                print(f"       browser-use fallback requested: installed={_pkgver('browser-use')}")
+            except Exception:
+                print("       browser-use fallback requested but NOT installed — --agent will refuse to run")
+        else:
+            print("       browser-use fallback: disabled (default; enable with AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true only if you know you need it)")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [!] autofill doctor checks could not run: {e}")
+
     print(f"\nsend mode: {settings.send_mode} (approve → Gmail draft by default; SEND_MODE=send sends directly on your tap).")
     print(f"Repository root: {REPO_ROOT}")
     print("doctor result:", "OK (code & config healthy; [!] items above are your manual credential/resume steps)" if ok else "ISSUES FOUND above")
     return 0 if ok else 1
+
+
+def cmd_fill(args):
+    """Open a job form URL with a visible browser, fill what's known, STOP before submit — always."""
+    import json as _json
+    import os
+    settings = load_settings()
+    db = _db(settings)
+    if not args.url and not getattr(args, "profile_check", False):
+        print("✗ missing URL — usage: jobauto fill <application-url> [--dry-run] [--resume FILE] | jobauto fill --profile-check")
+        return 2
+    from .profile import load_profile
+    try:
+        profile = load_profile()
+    except Exception as e:  # noqa: BLE001
+        print(f"✗ could not load config/profile.yaml: {e}")
+        return 2
+
+    from .autofill.env import AutofillConfig
+    cfg = AutofillConfig.from_env()
+
+    if args.profile_check:
+        af = (profile or {}).get("autofill") or {}
+        bank = af.get("project_proof_bank") or {}
+        ok = True
+        print("autofill profile check\n")
+        for key in ("AssetFlow", "VendorBridge", "AuditLens", "CueBolt"):
+            b = bank.get(key) or {}
+            complete = bool(b.get("key_mechanism") and b.get("allowed_claims") and b.get("stack"))
+            print(f"  [{'✓' if complete else '✗'}] project_proof_bank.{key}: mechanism, stack, allowed_claims present")
+            ok = ok and complete
+        eeo = af.get("sensitive_eeo") or {}
+        eeo_vals = {k: v for k, v in eeo.items() if v}
+        print(f"  [{'i' if not eeo_vals else '✓'}] sensitive_eeo: {'all blank — will be left blank on forms (by design)' if not eeo_vals else 'some values set — will be used on forms'}")
+        resume = cfg.resume_path or str((af.get("links_and_assets") or {}).get("resume_pdf", "") or "")
+        from .config import resolve_path
+        rp = resolve_path(resume) if resume else None
+        r_ok = bool(rp and os.path.exists(rp))
+        print(f"  [{'✓' if r_ok else '!'}] resume PDF: {resume or '(not configured)'}{'' if r_ok else ' — missing'}")
+        print(f"  [✓] AUTOFILL_ENABLED={int(cfg.enabled)}  AUTOFILL_CHROME_CHANNEL={cfg.chrome_channel!r}  max_landing_rounds={cfg.max_landing_rounds}  max_steps={cfg.max_steps}")
+        print("\nprofile check:", "OK" if ok else "ISSUES (see [✗] above)")
+        return 0 if ok else 1
+
+    resume_override = ""
+    if args.resume:
+        rp = Path(args.resume).expanduser()
+        if not rp.exists():
+            print(f"✗ --resume file not found: {rp}")
+            return 2
+        resume_override = str(rp.resolve())
+
+    if args.agent:
+        if not cfg.browser_use_fallback:
+            print("✗ --agent requires AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true in .env plus:\n"
+                  "  pip install browser-use==1.0.12\n"
+                  "The agent path is experimental, opt-in only, and still never submits. Refusing to run.")
+            return 2
+        from .autofill import browser_use_fallback
+        key = settings.gemini_api_key or getattr(settings, "gemini_api_key2", "") or getattr(settings, "gemini_api_key3", "")
+        try:
+            out = browser_use_fallback.run_agent_fallback(args.url, gemini_api_key=key)
+        except browser_use_fallback.FallbackRefused as e:
+            print(f"✗ agent fallback refused to run:\n{e}")
+            return 2
+        print(out.get("note", "done"))
+        print(out.get("result", "")[:1500])
+        return 0
+
+    if not args.url.startswith(("http://", "https://")):
+        print(f"✗ missing/invalid URL: {args.url!r} — usage: jobauto fill <application-url> [--dry-run]")
+        return 2
+    notify = _notify(settings)
+    from .autofill.runner import run_fill
+    print(f"Opening {args.url} in a visible browser (never headless). I will fill what I can, then STOP — you finish and submit yourself.\n")
+    res = run_fill(args.url, cfg=cfg, profile=profile, db=db, notify=notify,
+                   dry_run=args.dry_run, resume_path=resume_override, wait_human=True,
+                   screenshot=bool(getattr(args, "screenshot", False)))
+
+    if res.status == "dry_run":
+        print("=== DRY RUN — map computed, NOTHING typed ===")
+        if not res.dry_run_actions:
+            print("(no form fields detected — is this the application page, or still a landing page?)")
+        for a in res.dry_run_actions:
+            flag = "  ← needs you" if a.get("needs_human") else ""
+            print(f"  [{a.get('confidence', 0):>3}%] {a.get('ja_id', '?'):>10} {a.get('action', ''):<16}{flag}"
+                  + (f"  {a.get('reason', '')}" if a.get("reason") else ""))
+        print("\nRun without --dry-run to actually fill. Nothing is ever submitted by automation.")
+        return 0
+
+    print(f"\n=== fill result ({res.status}) ===")
+    print(f"  filled: {res.filled}   needs attention: {res.needs_review}   landing rounds: {res.landing_rounds}   domain: {res.domain}   job_id: {res.job_id or '—'}")
+    for a in res.attention:
+        print(f"  ⚑ {a.get('label') or a.get('ja_id')}: {a.get('reason', '')}")
+    for w in res.page_errors[:5]:
+        print(f"  ! form says: {w}")
+    for w in (res.qa_lint_warnings or [])[:8]:
+        print(f"  ! qa-lint: {w}")
+    if res.note:
+        print(f"  {res.note}")
+    print(f"  run id: {res.run_id} (autofill_runs table; status tracked there)")
+    if res.status in ("ready_for_review", "paused_human", "dry_run"):
+        return 0
+    return 1
+
+
+def cmd_autofill_worker(args):
+    settings = load_settings()
+    db = _db(settings)
+    from .autofill.worker import run_worker
+    return 0 if run_worker(settings, db, poll_seconds=args.poll_seconds,
+                           once=args.once, max_runs=args.max_runs) is not None else 1
 
 
 def main(argv=None):
@@ -737,6 +896,21 @@ def main(argv=None):
     p.add_argument("id", type=int)
     p.add_argument("--allow-catchall", action="store_true", help="explicitly allow sending to this catch-all on approval (per-lead override)")
     p.set_defaults(func=cmd_release_held)
+
+    p = sub.add_parser("fill", help="open an application form URL in a VISIBLE browser, fill known fields, STOP before submit (never auto-submits)")
+    p.add_argument("url", nargs="?", default="", help="application form URL (http/https) — omit with --profile-check")
+    p.add_argument("--dry-run", action="store_true", help="compute the field map + actions without typing anything")
+    p.add_argument("--resume", default="", help="resume PDF for this run (default: AUTOFILL_RESUME_PATH / profile links_and_assets.resume_pdf)")
+    p.add_argument("--agent", action="store_true", help="experimental browser-use agent (requires AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true and 'pip install browser-use==1.0.12')")
+    p.add_argument("--profile-check", action="store_true", help="sanity-check the autofill section of config/profile.yaml and exit")
+    p.add_argument("--screenshot", action="store_true", help="save a final screenshot to ./data/autofill_runs/")
+    p.set_defaults(func=cmd_fill)
+
+    p = sub.add_parser("autofill-worker", help="poll SQLite for queued autofill runs (from the Telegram 🤖 Autofill Form button) and execute them")
+    p.add_argument("--poll-seconds", type=float, default=5.0)
+    p.add_argument("--once", action="store_true", help="process at most one queued run then exit")
+    p.add_argument("--max-runs", type=int, default=None, help="stop after N runs")
+    p.set_defaults(func=cmd_autofill_worker)
 
     p = sub.add_parser("manual-apply", help="list manual-only jobs (Gmail Outreach/Alerts digests, JSearch, PrepNPlaced, GitHub/Algora bounties) — never cold-emailed")
     p.add_argument("--limit", type=int, default=40)

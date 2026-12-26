@@ -100,3 +100,136 @@ routing_rules: |
   5. Zero em-dashes (—) anywhere in subject or body. Plain text only (no **bold**, no HTML). No placeholders ([Insert...], {{...}}, TBD). Never mention UTC offsets. Never use banned AI filler phrases (see system prompt list). Do not use the word "LinkedIn" in cold lanes (only in linkedin_post lane).
   6. Sign-off: end strictly with "Bhavesh" or "Bhavesh Sabnani". Greeting: "Hi <First>," when contact/poster first name is known, else "Hi team,".
   7. Output fit="skip" (with empty subject/body) if the post/company fails the scam / paid-program / unpaid / non-software legitimacy check.
+
+# ============================================================================
+# AUTOFILL (jobauto fill) — VERIFIED facts only. Anything not listed here is
+# NEVER sent to a page or the LLM. sensitive_eeo stays null unless YOU fill it in;
+# null => the field is left BLANK and flagged for you to pick manually. Never guessed.
+# ============================================================================
+autofill:
+  identity:
+    full_name: "Bhavesh Sabnani"
+    first_name: "Bhavesh"
+    last_name: "Sabnani"
+    email: ""            # intentionally blank: your real email lives in .env/GMAIL_TOKEN; set it here if you want autofill to use it
+    phone: ""            # not in repo — left blank on purpose
+    city: "Chandigarh"
+    state: "Chandigarh"
+    country: "India"
+    pincode: ""          # not in repo — left blank on purpose
+    linkedin_url: ""     # not present in repo profile — left blank, never invented
+    github_url: "https://github.com/BhaveshSab"
+    portfolio_url: "https://bhaveshsabnani.tech"
+
+  education:
+    university: "Punjab Engineering College (PEC), Chandigarh"
+    degree: "B.Tech"
+    major: "Electrical Engineering"
+    graduation_year: 2028
+    current_year: "3rd year"
+    gpa: null            # not present in repo — never invented; left blank on forms
+
+  links_and_assets:
+    resume_pdf: "./resumes/ai-resume.pdf"   # override with AUTOFILL_RESUME_PATH
+    project_links:
+      - "https://bhaveshsabnani.tech"        # VendorBridge / portfolio
+      - "https://bhaveshsabnani.tech/assetflow"  # AssetFlow
+      - "https://github.com/BhaveshSab/auditlens"  # AuditLens
+      - "https://github.com/BhaveshSab/cuebolt"    # CueBolt
+      - "https://github.com/BhaveshSab"      # GitHub profile
+
+  work_preferences:
+    remote_preference: "Remote only (India timezone compatible)"
+    availability: "Remote intern, flexible with 2027 placement cycle"
+    timezone: "Asia/Kolkata / UTC+05:30"
+    compensation_expectation: null   # unspecified — leave blank on forms, flagged for you
+    work_authorization: "India (citizen)"
+    sponsorship_needed: null         # unspecified for remote-India roles; forms asking this flag for you
+    relocation_willingness: "No (remote only)"
+
+  sensitive_eeo:          # ALL null by default — opt in per key by writing a value
+    gender: null
+    ethnicity: null
+    disability: null
+    veteran_status: null
+
+  certifications:
+    - "Oracle Agentic AI Foundations Associate (95%)"
+    - "Redis Associate Developer (JS)"
+    - "250+ LeetCode (C++)"
+
+  # Single source of truth for every open-ended answer. Numbers below are the
+  # EXACT verified ones already documented in resume_facts — never invent others.
+  project_proof_bank:
+    AssetFlow:
+      name: "AssetFlow"
+      url: "https://bhaveshsabnani.tech/assetflow"
+      domains: ["backend", "fullstack", "reliability", "devops"]
+      stack: ["NestJS", "TypeScript", "PostgreSQL", "Terraform", "AWS EC2", "S3"]
+      problem: "Asset/maintenance ERP needed trustworthy state and recoverability"
+      key_mechanism: "NestJS + PostgreSQL ERP deployed with Terraform on AWS EC2; row-verified S3 restore of the database"
+      tradeoff_or_challenge: "Making restore correctness provable instead of hopeful — restores are row-verified, not just file-level"
+      verified_metrics: ["451 tests", "14 s row-verified S3 restore"]
+      allowed_claims:
+        - "NestJS + PostgreSQL asset/maintenance ERP"
+        - "Terraform on AWS EC2"
+        - "451 automated tests"
+        - "14 s row-verified S3 restore"
+    VendorBridge:
+      name: "VendorBridge"
+      url: "https://bhaveshsabnani.tech"
+      domains: ["backend", "fullstack", "fintech", "integrity"]
+      stack: ["Node.js", "Express 5", "React 19", "PostgreSQL", "Prisma", "Stripe"]
+      problem: "ERP money flow needs ledger integrity end to end"
+      key_mechanism: "Row-locked append-only double-entry ledger with signed Stripe webhook settlement"
+      tradeoff_or_challenge: "Optimistic shortcuts corrupt balances; ledger uses row locking + double-entry appends instead"
+      verified_metrics: ["692 automated checks"]
+      allowed_claims:
+        - "Node.js/Express 5 + PostgreSQL/Prisma ERP"
+        - "React 19 frontend"
+        - "Append-only double-entry ledger with row locks"
+        - "Signed Stripe webhook settlement"
+        - "692 automated checks"
+    AuditLens:
+      name: "AuditLens"
+      url: "https://github.com/BhaveshSab/auditlens"
+      domains: ["genai", "rag", "mcp", "agents", "python"]
+      stack: ["FastAPI", "Python", "PostgreSQL", "pgvector", "MCP"]
+      problem: "Audit investigation needed grounded, citable answers (no fluent hallucination in compliance)"
+      key_mechanism: "MCP read-only tools + PostgreSQL/pgvector RAG retrieval with verbatim citations"
+      tradeoff_or_challenge: "Precision over recall — refusing with a citation beats a confident wrong answer in audit"
+      verified_metrics: []   # no numbers verified in-repo; cite only mechanisms above
+      allowed_claims:
+        - "FastAPI audit investigation platform"
+        - "MCP read-only tool surface"
+        - "PostgreSQL/pgvector RAG with verbatim citations"
+    CueBolt:
+      name: "CueBolt"
+      url: "https://github.com/BhaveshSab/cuebolt"
+      domains: ["genai", "rag", "mcp", "agents"]
+      stack: ["TypeScript", "LLM tool use", "concurrent agent loops"]
+      problem: "Computer-use agents need to survive mid-stream user intent changes without stray actions"
+      key_mechanism: "Concurrent async agent loops with intent/UI fencing that fenced 3 queued clicks mid-stream"
+      tradeoff_or_challenge: "Speed vs safety — fence queues aggressively when intent shifts instead of executing stale actions"
+      verified_metrics: ["929 ms p95 time-to-first-command", "3 queued clicks fenced mid-stream", "0 stray clicks"]
+      allowed_claims:
+        - "TypeScript computer-use AI agent"
+        - "Concurrent async agent loops"
+        - "Intent/UI fencing, 3 queued clicks fenced mid-stream"
+        - "0 stray clicks"
+        - "929 ms p95 time-to-first-command"
+
+  custom_qa_rules:
+    truth_rules:
+      - "GenAI-only: RAG, MCP, vector DBs, agentic workflows, n8n. NEVER claim model training, fine-tuning, PyTorch/TensorFlow/scikit-learn, CV/OpenCV/OCR, or audio pipelines unless this file explicitly enables them."
+      - "NEVER claim any prior employer or internship unless explicitly configured in this file."
+      - "Never invent metrics. Use only verified_metrics above or numbers already present in this file or the job description."
+      - "If a question needs a fact not in this file (GPA, passport, notice period, exact salary, EEO, legal attestations) -> action=skip, needs_human=true."
+    allow_traditional_ml: false
+    mention_prior_employers: false
+    voice_rules:
+      - "Zero em-dashes anywhere. Plain text. Natural contractions (I'm, I've, it's, didn't)."
+      - "Hook-first: sentence 1 must name a concrete problem, constraint, shipped system, or JD detail. No throat-clearing."
+      - "No AI clichés (full lint list in code: passionate, leverage, delve, tapestry, cutting-edge, seamless, robust, fast-paced, hit the ground running...)."
+      - "Word tiers: compact box 35-75w, standard 75-130w, cover letter 130-190w (hard cap ~200)."
+      - "Rotate lead projects across open-ended boxes on the same form; never reuse an opening sentence."

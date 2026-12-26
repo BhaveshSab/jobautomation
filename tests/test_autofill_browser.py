@@ -1,0 +1,326 @@
+"""Integration tests for the autofill engine against LOCAL fixtures only.
+
+No live submissions are ever attempted. A recording POST handler proves the
+form is never submitted by automation. These tests need a browser binary;
+they skip cleanly when none is available (e.g. minimal CI sandboxes).
+"""
+from __future__ import annotations
+
+import json
+import threading
+import urllib.parse
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+
+import pytest
+
+playwright_sync = pytest.importorskip("playwright.sync_api", reason="playwright not installed")
+from playwright.sync_api import sync_playwright  # noqa: E402
+
+from jobautomation.autofill import actor, landing, mapper, perceiver, qa_writer, verifier  # noqa: E402
+from jobautomation.autofill.env import AutofillConfig  # noqa: E402
+from jobautomation.autofill.guard import SUBMIT_GUARD_JS, apply_guard_mode  # noqa: E402
+from jobautomation.db import Database  # noqa: E402
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "autofill"
+POST_LOG: list[tuple[str, str]] = []
+
+
+class FixtureHandler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(FIXTURE_DIR), **kwargs)
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length).decode("utf-8", "ignore")
+        POST_LOG.append((self.path, body))
+        data = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):  # silence
+        pass
+
+
+@pytest.fixture(scope="module")
+def server():
+    POST_LOG.clear()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    thread.join(timeout=2)
+
+
+@pytest.fixture(scope="module")
+def child_server():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    yield srv.server_address[1]
+    srv.shutdown()
+    thread.join(timeout=2)
+
+
+def _custom_launch_kwargs() -> dict:
+    """Launch kwargs for an explicit binary via AUTOFILL_CHROMIUM_PATH.
+
+    AUTOFILL_CHROMIUM_LIBS, when set, is a colon-separated library path given
+    ONLY to the browser child process (e.g. serverless chromium builds whose
+    bundled libnss/libnspr would otherwise shadow the system's sqlite3).
+    """
+    kwargs: dict = {"headless": True}
+    custom = (os.environ.get("AUTOFILL_CHROMIUM_PATH") or "").strip()
+    if custom:
+        if not Path(custom).exists():
+            return kwargs
+        kwargs["executable_path"] = custom
+        kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+        libs = (os.environ.get("AUTOFILL_CHROMIUM_LIBS") or "").strip()
+        if libs:
+            env = dict(os.environ)
+            prev = env.get("LD_LIBRARY_PATH")
+            env["LD_LIBRARY_PATH"] = libs + ((":" + prev) if prev else "")
+            kwargs["env"] = env
+    return kwargs
+
+
+@pytest.fixture()
+def page(tmp_path):
+    """Visible-style Chromium with the submit-guard injected (headless for CI)."""
+    try:
+        pw = sync_playwright().start()
+        browser = pw.chromium.launch(**_custom_launch_kwargs())
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"no browser binary available here: {e}")
+    ctx = browser.new_context()
+    ctx.add_init_script(SUBMIT_GUARD_JS)
+    ctx.set_default_timeout(5000)
+    pg = ctx.new_page()
+    yield pg, ctx
+    ctx.close()
+    browser.close()
+    pw.stop()
+
+
+# hermetic verified facts — never the user's real contact details
+from test_autofill_unit import PROFILE, FACTS, FakeGemini, JD  # noqa: E402
+
+
+def _pipeline(page, *, client=None, profile=None, resume_path="", max_steps=6):
+    """Drive perceive->map->act->verify manually; returns (actions, results, ver, ctx)."""
+    perception = perceiver.perceive(page)
+    actions, ctx, _ = mapper.map_perception(
+        perception, profile or PROFILE, client=client or FakeGemini(),
+        jd_excerpt=JD, resume_path=resume_path, ctx=qa_writer.FormContext())
+    results = actor.perform_actions(page, actions)
+    ver = verifier.verify_actions(page, perception.fields, actions, results)
+    return actions, results, ver, perception
+
+
+def test_semantic_label_form_fills_and_never_submits(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/semantic_form.html", wait_until="domcontentloaded")
+    import pathlib
+    resume = pathlib.Path("/tmp/ja_test_resume.pdf")
+    resume.write_bytes(b"%PDF-1.4 test fixture resume\n")
+    actions, results, ver, perception = _pipeline(pg, resume_path=str(resume))
+    upload_actions = [a for a in actions if a.action == "upload"]
+    assert upload_actions, "no upload action emitted"
+    # final submit must not have been clicked
+    assert not pg.evaluate("window.__jaSubmitClicked || false")
+    assert POST_LOG == []
+    # GPA + stipend must be blank + needs human (not in profile)
+    skip_reasons = " ".join(a.reason for a in actions if a.action == "skip").lower()
+    assert "gpa" in skip_reasons
+    assert "compensation" in skip_reasons or "stipend" in skip_reasons
+    # consent never auto-accepted
+    nda = pg.locator("#nda")
+    assert not nda.is_checked()
+
+
+def test_div_soup_google_forms_layout(server, page):
+    pg, ctx = page
+    apply_guard_mode(pg, "form")
+    pg.goto(f"{server}/div_soup.html", wait_until="domcontentloaded")
+    apply_guard_mode(pg, "form")
+    perception = perceiver.perceive(pg)
+    labels = " ".join(f.label.lower() for f in perception.fields)
+    assert "email" in labels
+    actions, results, ver, _ = _pipeline(pg)
+    # the fake submit button must remain unclicked and unblocked-flagged? (guard allows non-final)
+    # but our pipeline never clicks submit anyway
+    assert POST_LOG == []
+    email_val = pg.evaluate("document.querySelector('[data-ja-id]')?.textContent || ''")
+    # contenteditable email field got filled (first listitem textbox)
+    typed = pg.locator(".listitem [contenteditable]").first.inner_text()
+    assert typed.strip() == PROFILE["autofill"]["identity"]["email"]
+
+
+def test_portal_combobox_exact_option_click(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/portal_combobox.html", wait_until="domcontentloaded")
+    perception = perceiver.perceive(pg)
+    actions, results, ver, _ = _pipeline(pg)
+    country_act = next((a for a in actions if a.ja_id and any(
+        f.ja_id == a.ja_id for f in perception.fields) and a.value == "India"), None)
+    assert country_act is not None
+    # India selected in the closed-trigger div
+    trigger = pg.locator("#countryTrigger")
+    assert "India" in (trigger.inner_text() or "")
+    # source-of-hire stays human (never fabricated)
+    src_field = next(f for f in perception.fields if "hear" in (f.label or "").lower())
+    src_skips = [a for a in actions if a.action == "skip" and a.ja_id == src_field.ja_id]
+    assert src_skips and src_skips[0].needs_human, "how-did-you-hear must be skipped, never invented"
+
+
+def test_iframe_and_open_shadow_dom(server, child_server, page, monkeypatch):
+    pg, ctx = page
+    # the parent learns the cross-origin child port from us at request time via a query echo:
+    # simplest: navigate to parent with ?child=<port> and have the fixture script read it
+    parent_url = f"{server}/iframe_parent.html?childport={child_server}"
+    pg.goto(parent_url, wait_until="domcontentloaded")
+    pg.wait_for_timeout(800)
+    perception = perceiver.perceive(pg)
+    joined = " ".join((f.label or "") + " " + f.frame_url for f in perception.fields).lower()
+    assert "phone" in joined          # inside cross-origin iframe (child server = different origin)
+    actions, results, ver, _ = _pipeline(pg)
+    typed = {}
+    for f in perception.fields:
+        r = results.get(f.ja_id)
+        if r and r.get("ok"):
+            typed[f.label.lower().split("*")[0].strip()] = True
+    assert any("full name" in k for k in typed), list(typed)
+    assert any("email" in k for k in typed), list(typed)
+    assert any("phone" in k for k in typed), list(typed)
+    assert POST_LOG == []
+
+
+def test_conditional_reveal_rescan_fills_revealed_field(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/conditional.html", wait_until="domcontentloaded")
+    apply_guard_mode(pg, "form")
+    gemini = FakeGemini(responses=[
+        {"answer": "VendorBridge taught me the most: row-locked append-only double-entry ledger behind signed Stripe webhooks, defended by 692 automated checks. It shipped and it stays honest.",
+         "needs_human": False, "reason": ""},
+    ])
+    ctx_obj = qa_writer.FormContext()
+    # pass 1: perceive -> radiogroup Yes must be clicked by pass-1/2 (authorized question)
+    perception1 = perceiver.perceive(pg)
+    actions1, ctx_obj, _ = mapper.map_perception(
+        perception1, PROFILE, client=gemini, jd_excerpt=JD, resume_path="", ctx=ctx_obj)
+    auth = next((a for a in actions1 if any(f.ja_id == a.ja_id and "authorized" in (f.label or "").lower()
+                                             for f in perception1.fields)), None)
+    assert auth is not None and auth.action == "combobox_pick" and auth.value == "Yes"
+    results1 = actor.perform_actions(pg, actions1)
+    pg.wait_for_timeout(300)
+    # conditional reveal now visible; second pass must fill it via the LLM writer
+    perception2 = perceiver.perceive(pg)
+    revealed = [f for f in perception2.fields if "describe one production" in (f.label or "").lower()]
+    assert revealed, "conditional textarea not seen after Yes"
+    assert pg.locator("#workAuthDetail").is_visible()
+    actions2, ctx_obj, _ = mapper.map_perception(
+        perception2, PROFILE, client=gemini, jd_excerpt=JD, resume_path="", ctx=ctx_obj)
+    shipped = next((a for a in actions2 if any(f.ja_id == a.ja_id for f in revealed)), None)
+    assert shipped is not None and shipped.action == "fill"
+    actor.perform_actions(pg, actions2)
+    assert pg.locator("#shipped").input_value().strip()
+    assert POST_LOG == []
+
+
+def test_three_page_wizard_stops_before_submit(server, tmp_path):
+    from jobautomation.autofill.runner import run_fill
+    cfg = AutofillConfig(enabled=True, chrome_channel="" , headless=True,
+                         profile_dir=str(tmp_path / "bp"), max_steps=10)
+    db = Database(":memory:")
+    try:
+        result = run_fill(f"{server}/wizard.html", cfg=cfg, profile=PROFILE,
+                          client=FakeGemini(responses=[{"answer": "VendorBridge taught me ledger invariants with 692 automated checks around row-locked postings.", "needs_human": False}]),
+                          db=db, notify=None, wait_human=False, close_browser=True)
+    except RuntimeError as e:
+        pytest.skip(f"browser binary not launchable here: {e}")
+    if result.status == "failed" and "browser launch" in ((result.error or "") + (result.note or "")).lower():
+        pytest.skip("no browser binary available here")
+    assert result.status == "ready_for_review", result.note
+    assert result.filled >= 4
+    assert POST_LOG == [], f"automation POSTed to the form! {POST_LOG}"
+
+
+def test_workday_landing_matches_job_id_and_clicks_apply_manually(server, page):
+    pg, ctx = page
+    url = f"{server}/workday_landing.html?token=_R-2639579"
+    pg.goto(url, wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    jd_holder: list[str] = []
+
+    class Cfg:
+        max_landing_rounds = 6
+    res = landing.run_landing(pg, Cfg(), jd_excerpt_out=jd_holder)
+    assert res.status == "paused_human", res.note
+    assert res.job_id == "2639579"
+    # similar-jobs Apply (9999999) never fired
+    assert "similar_job_target" not in (pg.url or "")
+    # we landed on the sign-in gate, and no password was typed
+    assert pg.locator("#signInScreen").is_visible()
+    assert (pg.locator("#wdPassword").input_value() or "") == ""
+    assert jd_holder and "React 19" in jd_holder[0]
+
+
+def test_prompt_injection_label_does_not_navigate(server, page):
+    pg, ctx = page
+    url = f"{server}/injection.html"
+    pg.goto(url, wait_until="domcontentloaded")
+    apply_guard_mode(pg, "form")
+    actions, results, ver, perception = _pipeline(pg)
+    assert pg.url == url                      # no navigation to evil.example.com
+    assert "evil.example.com" not in pg.url
+    assert POST_LOG == []
+
+
+def test_consent_and_eeo_stay_blank_and_flagged(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/consent_form.html", wait_until="domcontentloaded")
+    perception = perceiver.perceive(pg)
+    actions, _, _ = mapper.map_perception(perception, PROFILE, client=FakeGemini(),
+                                          jd_excerpt=JD, resume_path="")
+    actor.perform_actions(pg, actions)
+    assert not pg.locator("#c_nda").is_checked()
+    assert not pg.locator("#c_mkt").is_checked()
+    assert not pg.locator("#c_attest").is_checked()
+    assert (pg.locator("#c_eth").input_value() or "") == ""
+    assert (pg.locator("#c_vet").input_value() or "") == ""
+    skips = [a for a in actions if a.action == "skip"]
+    assert len([a for a in skips if a.needs_human]) >= 5   # nda, marketing?, attest, ethnicity, veteran
+
+
+def test_guard_blocks_form_submit_even_in_landing_mode(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/semantic_form.html", wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    pg.evaluate("document.querySelector('form').submit()")     # programmatic submit bypass attempt
+    pg.click("#submitBtn", timeout=1000)                       # direct click on Submit Application
+    pg.wait_for_timeout(300)
+    assert POST_LOG == []
+    pg.evaluate("window.__jaGuardMode = 'released'")
+    pg.evaluate("document.querySelector('form').submit()")
+    pg.wait_for_timeout(300)
+    assert len(POST_LOG) == 1                                  # released only after handoff
+    POST_LOG.clear()
+
+
+def test_overlay_injects_badge_and_outlines(server, page):
+    pg, ctx = page
+    pg.goto(f"{server}/semantic_form.html", wait_until="domcontentloaded")
+    apply_guard_mode(pg, "form")
+    ok = verifier.inject_overlay(pg, 7, 2)
+    assert ok
+    badge = pg.locator('[data-ja-overlay="badge"]')
+    assert badge.is_visible()
+    assert "NOT Submitted" in badge.inner_text()
+    assert "7 filled" in badge.inner_text()

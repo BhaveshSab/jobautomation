@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Google Forms style</title>
+<style>body{font-family:Arial}.listitem{border:1px solid #ddd;border-radius:8px;padding:12px;margin:10px}.q-title{font-weight:600}</style>
+</head>
+<body>
+<div class="main-outer">
+  <div role="heading" aria-level="1">Intern application — Northwind</div>
+
+  <div role="listitem" class="listitem">
+    <div class="q-title" id="q1">Email *</div>
+    <div role="textbox" aria-labelledby="q1" contenteditable="true" data-required="true"></div>
+  </div>
+
+  <div role="listitem" class="listitem">
+    <div class="q-title" id="q2">Your GitHub URL</div>
+    <input type="text" aria-labelledby="q2">
+  </div>
+
+  <div role="listitem" class="listitem">
+    <div class="q-title" id="q3">Are you currently authorized to work in India? *</div>
+    <div role="radiogroup" aria-labelledby="q3">
+      <div role="radio" aria-checked="false" tabindex="0" aria-label="Yes">Yes</div>
+      <div role="radio" aria-checked="false" tabindex="0" aria-label="No">No</div>
+    </div>
+  </div>
+
+  <div role="listitem" class="listitem">
+    <div class="q-title" id="q4">Tell us about yourself</div>
+    <div role="textbox" aria-labelledby="q4" contenteditable="true"></div>
+  </div>
+
+  <div role="button" id="fakeSubmit" class="listitem" style="text-align:center;cursor:pointer">Submit</div>
+</div>
+<script>
+  document.querySelectorAll('[role=radiogroup]').forEach(group => {
+    group.addEventListener('click', function (ev) {
+      const radio = ev.target.closest('[role=radio]');
+      if (!radio) return;
+      for (const r of group.querySelectorAll('[role=radio]')) r.setAttribute('aria-checked', 'false');
+      radio.setAttribute('aria-checked', 'true');
+    });
+  });
+  document.getElementById('fakeSubmit').addEventListener('click', function () {
+    window.__jaSubmitClicked = true; // guard must stop this before it means anything
+  });
+</script>
+</body></html>

@@ -470,6 +470,29 @@ def telegram_review(settings, db: Database, bot, *, watch: bool = True):
                 except ValueError:
                     bot.answer(cq["id"], "bad payload")
                     continue
+                if kind == "ja":
+                    from .autofill.telegram_cards import mark_applied, enqueue_for_url
+                    if action == "mark":
+                        ok = mark_applied(db, ident_i)
+                        bot.answer(cq["id"], "Marked Applied ✓" if ok else "Could not update")
+                    elif action == "fill":
+                        try:
+                            row = db.conn.execute(
+                                "SELECT application_link FROM manual_jobs WHERE id=?",
+                                (ident_i,)).fetchone()
+                        except Exception:
+                            row = None
+                        url = (row["application_link"] if row else "") or ""
+                        if not url.startswith("http"):
+                            bot.answer(cq["id"], "That job has no application URL")
+                        else:
+                            rid = enqueue_for_url(db, url)
+                            bot.answer(cq["id"],
+                                       "Queued ✓ — `jobauto autofill-worker` will open it and STOP before submit"
+                                       if rid else "Could not queue — check logs")
+                    else:
+                        bot.answer(cq["id"], "unknown autofill action")
+                    continue
                 if kind == "lead":
                     if action == "approve":
                         ok, msg = approve_lead(ident_i, settings, db)

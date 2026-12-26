@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Portal combobox</title></head>
+<body>
+<main>
+<form action="/submit" method="post">
+  <label id="countryLabel" for="countryTrigger">Which country are you based in?</label>
+  <div id="countryTrigger" role="combobox" aria-haspopup="listbox" aria-expanded="false" tabindex="0" aria-labelledby="countryLabel">Select country…</div>
+
+  <label id="srcLabel" for="sourceInput">How did you hear about us?</label>
+  <input id="sourceInput" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="srcLabel" autocomplete="off">
+
+  <button type="submit">Submit Application</button>
+</form>
+</main>
+<script>
+  const countries = ["India", "United States", "Singapore", "Germany", "United Kingdom"];
+  const trigger = document.getElementById('countryTrigger');
+  const sourceInput = document.getElementById('sourceInput');
+
+  function openListbox(anchor, items) {
+    closeListbox();
+    const lb = document.createElement('div');
+    lb.setAttribute('role', 'listbox');
+    lb.id = 'portalListbox';
+    lb.style.cssText = 'position:absolute;top:120px;left:20px;background:#fff;border:1px solid #ccc;z-index:9999;min-width:200px';
+    for (const item of items) {
+      const o = document.createElement('div');
+      o.setAttribute('role', 'option');
+      o.setAttribute('aria-label', item);
+      o.textContent = item;
+      o.style.cssText = 'padding:8px;cursor:pointer';
+      o.addEventListener('click', () => {
+        anchor.textContent = item;
+        anchor.setAttribute('data-value', item);
+        closeListbox();
+      });
+      lb.appendChild(o);
+    }
+    document.body.appendChild(lb);
+    anchor.setAttribute('aria-expanded', 'true');
+  }
+  function closeListbox() {
+    const lb = document.getElementById('portalListbox');
+    if (lb) lb.remove();
+    trigger.setAttribute('aria-expanded', 'false');
+    sourceInput.setAttribute('aria-expanded', 'false');
+  }
+  trigger.addEventListener('click', () => openListbox(trigger, countries));
+  sourceInput.addEventListener('focus', () => openListbox(sourceInput, ["LinkedIn", "Referral", "Job board", "Other"]));
+  sourceInput.addEventListener('input', () => {
+    const q = sourceInput.value.trim().toLowerCase();
+    closeListbox();
+    openListbox(sourceInput, ["LinkedIn", "Referral", "Job board", "Other"].filter(x => x.toLowerCase().includes(q)));
+  });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeListbox(); });
+</script>
+</body></html>

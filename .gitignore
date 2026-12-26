@@ -26,3 +26,7 @@ resumes/*.pdf
 .DS_Store
 .idea/
 .vscode/
+
+# Autofill: local browser profile & run artifacts
+data/browser_profile/
+data/autofill_runs/
