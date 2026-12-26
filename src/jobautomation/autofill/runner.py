@@ -327,7 +327,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         blocker_labels: list[str] = []
         status = "ready_for_review"
         for _step in range(1, steps_limit + 1):
-            page = sess.context.pages[-1] if sess.context.pages else page
+            page = browser.session_page(sess)
             sess.page = page
 
             if not domain_allowed(page.url or "", domain):

@@ -81,6 +81,8 @@ def load_facts(profile: dict) -> Facts:
         json.dumps(af.get("work_preferences") or {}, ensure_ascii=False),
         json.dumps(af.get("certifications") or [], ensure_ascii=False),
         json.dumps(af.get("links_and_assets") or {}, ensure_ascii=False),
+        json.dumps(af.get("experience") or [], ensure_ascii=False),
+        json.dumps(af.get("projects") or [], ensure_ascii=False),
         json.dumps(rules, ensure_ascii=False),
     ]
     for proj in bank.values():

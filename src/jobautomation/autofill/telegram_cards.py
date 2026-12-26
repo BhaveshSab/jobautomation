@@ -22,7 +22,7 @@ def send_result_card(bot, result) -> int | None:
         lines.append("Needs you: " + labels)
     if result.note:
         lines.append(result.note[:300])
-    lines.append(f"Run #{result.run_id} · submit the form yourself in the browser window.")
+    lines.append(f"Run #{result.run_id} · window stays open until you close it — submit the form yourself in the browser window.")
     return bot.send_autofill_card("\n".join(lines), result.run_id or 0,
                                   "✅ Mark Applied", f"ja:mark:{result.run_id or 0}")
 

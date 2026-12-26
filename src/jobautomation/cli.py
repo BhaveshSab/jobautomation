@@ -837,6 +837,13 @@ def cmd_fill(args):
     if res.note:
         print(f"  {res.note}")
     print(f"  run id: {res.run_id} (autofill_runs table; status tracked there)")
+    if getattr(res, "browser_session", None) is not None and not getattr(args, "no_hold", False):
+        # Keep the browser window open: the human reviews, fills the flagged fields, and
+        # clicks the final Submit themselves. The window only closes when THEY close it
+        # (or press Enter here).
+        from .autofill.browser import hold_session
+        hold_session(res.browser_session, interactive=True)
+        print("Browser closed. Nothing was submitted by automation.")
     if res.status in ("ready_for_review", "paused_human", "dry_run"):
         return 0
     return 1
@@ -979,6 +986,7 @@ def main(argv=None):
     p.add_argument("--agent", action="store_true", help="experimental browser-use agent (requires AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true and 'pip install browser-use==1.0.12')")
     p.add_argument("--profile-check", action="store_true", help="sanity-check the autofill section of config/profile.yaml and exit")
     p.add_argument("--screenshot", action="store_true", help="save a final screenshot to ./data/autofill_runs/")
+    p.add_argument("--no-hold", action="store_true", help="return immediately after the run instead of keeping the browser window open for review/submit")
     p.set_defaults(func=cmd_fill)
 
     p = sub.add_parser("autofill-worker", help="poll SQLite for queued autofill runs (from the Telegram 🤖 Autofill Form button) and execute them")

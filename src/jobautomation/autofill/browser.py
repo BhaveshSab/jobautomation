@@ -29,8 +29,13 @@ class BrowserSession:
     blocked_last: list = field(default_factory=list)
 
     def set_guard(self, mode: str) -> None:
-        for p in self.context.pages:
-            apply_guard_mode(p, mode)
+        # Only this session's own page(s): never touch a tab that another (still-open)
+        # session handed to the human for review — re-arming the guard there would block
+        # their manual Submit click.
+        try:
+            apply_guard_mode(self.page, mode)
+        except Exception:
+            pass
 
     def bring_to_front(self) -> None:
         try:
@@ -160,13 +165,99 @@ def attach_cdp(cfg: AutofillConfig) -> BrowserSession:
     return sess
 
 
+# Sessions kept alive after a run so the human can review the filled form and click the
+# final Submit themselves. If nothing holds a reference to the Playwright session, Python's
+# GC stops the driver and the browser window closes before the user can look at it.
+_RETAINED: list[BrowserSession] = []
+
+
+def pages_alive(sess: BrowserSession | None) -> bool:
+    """True when the session still has at least one open browser tab."""
+    if sess is None:
+        return False
+    try:
+        ctx = getattr(sess, "context", None)
+        if ctx is None:
+            return False
+        return any(not p.is_closed() for p in ctx.pages)
+    except Exception:
+        return False
+
+
+def retain_session(sess: BrowserSession | None) -> BrowserSession | None:
+    """Keep a session (and its browser window) alive until the human closes it."""
+    if sess is not None and sess not in _RETAINED:
+        _RETAINED.append(sess)
+    return sess
+
+
+def retained_sessions() -> list[BrowserSession]:
+    return list(_RETAINED)
+
+
+def release_session(sess: BrowserSession | None, *, close: bool = True) -> None:
+    """Drop a retained session and (by default) close its browser window."""
+    if sess is None:
+        return
+    try:
+        _RETAINED.remove(sess)
+    except ValueError:
+        pass
+    if close:
+        close_session(sess)
+
+
+def _prune_dead() -> None:
+    for s in list(_RETAINED):
+        if not pages_alive(s):
+            release_session(s)
+
+
+def _find_reusable(cfg: AutofillConfig) -> BrowserSession | None:
+    """Return a still-open retained launch session using the same profile dir (if any)."""
+    _prune_dead()
+    want_dir = str(Path(cfg.profile_dir))
+    want_channel = (cfg.chrome_channel or "").strip()
+    for s in reversed(_RETAINED):
+        if getattr(s, "mode", "") != "launch":
+            continue
+        if getattr(s, "profile_dir", "") != want_dir:
+            continue
+        if want_channel and (getattr(s, "channel", "") or "").strip() != want_channel:
+            continue
+        if pages_alive(s):
+            return s
+    return None
+
+
 def open_session(cfg: AutofillConfig) -> BrowserSession:
     if cfg.cdp_url:
         return attach_cdp(cfg)
-    return launch_session(cfg)
+    reuse = _find_reusable(cfg)
+    if reuse is not None:
+        # A previous autofill window is still open (the human is reviewing/submitting).
+        # Open the new run in a fresh tab of the same browser instead of relaunching on a
+        # locked profile dir — and never navigate the tab they are working on.
+        try:
+            page = reuse.context.new_page()
+            sess = BrowserSession(mode="launch", playwright=reuse.playwright, context=reuse.context,
+                                  page=page, profile_dir=reuse.profile_dir, channel=reuse.channel)
+            sess.set_guard("landing")
+            retain_session(sess)
+            return sess
+        except Exception as e:  # noqa: BLE001
+            log.warning("reusing open autofill browser failed (%s) — launching a new one", e)
+            release_session(reuse)
+    sess = launch_session(cfg)
+    retain_session(sess)
+    return sess
 
 
 def close_session(sess: BrowserSession) -> None:
+    try:
+        _RETAINED.remove(sess)
+    except ValueError:
+        pass
     try:
         sess.context.close()
     except Exception:
@@ -177,15 +268,77 @@ def close_session(sess: BrowserSession) -> None:
         pass
 
 
-def current_page(sess: BrowserSession):
-    """Return the most recently opened active page (handles ATS popups)."""
+def _enter_pressed() -> bool:
+    """Non-blocking check for Enter on the terminal (Windows + POSIX)."""
     try:
-        pages = [p for p in sess.context.pages if not p.is_closed()]
+        if os.name == "nt":
+            import msvcrt
+            hit = False
+            while msvcrt.kbhit():
+                ch = msvcrt.getwch()
+                if ch in ("\r", "\n"):
+                    hit = True
+            return hit
+        import select
+        r, _, _ = select.select([sys.stdin], [], [], 0)
+        if r:
+            sys.stdin.readline()
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def hold_session(sess: BrowserSession | None, *, interactive: bool = True,
+                 prompt: str | None = None, poll_ms: int = 300) -> None:
+    """Block until the human closes the browser window (or presses Enter in a TTY).
+
+    Used by the CLI so the window stays open after the run for review + manual submit.
+    When stdin is not a TTY (daemon/bot), the session is simply retained and this returns
+    immediately — the daemon process keeps the window open.
+    """
+    if sess is None:
+        return
+    keep_open_notice(sess)
+    tty = bool(interactive and sys.stdin is not None and getattr(sys.stdin, "isatty", lambda: False)())
+    if tty:
+        print(prompt or (">>> Browser stays OPEN for your review. Fill any remaining fields and click the final "
+                         "Submit yourself. Press Enter here (or close the window) when you're done…"))
+    else:
+        print(">>> Browser stays OPEN for your review — fill remaining fields and click Submit yourself, "
+              "then close the window.")
+    try:
+        while pages_alive(sess):
+            if tty and _enter_pressed():
+                break
+            try:
+                sess.page.wait_for_timeout(poll_ms)
+            except Exception:
+                time.sleep(poll_ms / 1000.0)
+    except KeyboardInterrupt:
+        pass
+    release_session(sess)
+
+
+def session_page(sess: BrowserSession):
+    """Return this session's active page.
+
+    A popup opened during this run wins, but tabs that belong to another still-open retained
+    session (a form the human is reviewing) are never hijacked.
+    """
+    try:
+        others = {id(s.page) for s in _RETAINED if s is not sess and getattr(s, "page", None) is not None}
+        pages = [p for p in sess.context.pages if not p.is_closed() and id(p) not in others]
         if pages and pages[-1] is not sess.page:
             sess.page = pages[-1]
     except Exception:
         pass
     return sess.page
+
+
+def current_page(sess: BrowserSession):
+    """Return the most recently opened active page (handles ATS popups)."""
+    return session_page(sess)
 
 
 def keep_open_notice(sess: BrowserSession) -> None:

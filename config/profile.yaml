@@ -18,6 +18,8 @@ candidate:
   certifications:
     - "Oracle Agentic AI Foundations Associate (95%)"
     - "Redis Associate Developer (JS)"
+    - "Microsoft Certified: SQL AI Developer Associate (Exam DP-800)"
+    - "Programming in Modern C++, Elite (NPTEL / IIT Kharagpur, 2025, top 5% of 26,183)"
     - "250+ LeetCode (C++)"
 
 resume_facts: |
@@ -115,13 +117,13 @@ autofill:
     full_name: "Bhavesh Sabnani"
     first_name: "Bhavesh"
     last_name: "Sabnani"
-    email: ""            # intentionally blank: your real email lives in .env/GMAIL_TOKEN; set it here if you want autofill to use it
-    phone: ""            # not in repo — left blank on purpose
+    email: "bhavesh.sabnani2005@gmail.com"   # extracted from resume PDFs (Videos/Bhavesh_Sabnani_Resume_*.pdf)
+    phone: "+91 9664320613"                  # extracted from resume PDFs
     city: "Chandigarh"
     state: "Chandigarh"
     country: "India"
-    pincode: ""          # not in repo — left blank on purpose
-    linkedin_url: ""     # not present in repo profile — left blank, never invented
+    pincode: ""          # not on resume — left blank on purpose
+    linkedin_url: "https://www.linkedin.com/in/bhavesh-sabnani-256946372"   # from resume header
     github_url: "https://github.com/BhaveshSab"
     portfolio_url: "https://bhaveshsabnani.tech"
 
@@ -130,17 +132,92 @@ autofill:
     degree: "B.Tech"
     major: "Electrical Engineering"
     graduation_year: 2028
+    graduation_month: "May 2028"
+    start_year: 2024
     current_year: "3rd year"
-    gpa: null            # not present in repo — never invented; left blank on forms
+    gpa: "7.69/10"       # from resume PDFs (GPA: 7.69/10)
+    jee_mains_percentile: "98.04 percentile (1.6M+ candidates)"
+    class_xii: "XII, RBSE Board, Jaipur — 87% (90% PCM & English), 2023"
+    class_x: "X, RBSE Board, Jaipur — 92%, 2021"
 
   links_and_assets:
     resume_pdf: "./resumes/ai-resume.pdf"   # override with AUTOFILL_RESUME_PATH
     project_links:
-      - "https://bhaveshsabnani.tech"        # VendorBridge / portfolio
+      - "https://bhaveshsabnani.tech"        # portfolio / VendorBridge
       - "https://bhaveshsabnani.tech/assetflow"  # AssetFlow
+      - "https://github.com/BhaveshSab"      # GitHub profile
+      - "https://github.com/BhaveshSab/assetflow"
       - "https://github.com/BhaveshSab/auditlens"  # AuditLens
       - "https://github.com/BhaveshSab/cuebolt"    # CueBolt
-      - "https://github.com/BhaveshSab"      # GitHub profile
+      - "https://www.linkedin.com/in/bhavesh-sabnani-256946372"
+
+  # Extracted verbatim from Videos/Bhavesh_Sabnani_Resume_{AI,Backend,DevOps,Frontend}.pdf.
+  # Cold-email drafting still forbids naming any employer (mention_prior_employers=false) and
+  # the cold-outreach config stays employer-free by design; this block only feeds autofill
+  # answer context and the verified-numbers whitelist.
+  experience:
+    - role: "Full Stack Developer Intern (remote internship)"
+      start: "Oct 2026"
+      end: "Nov 2026"
+      project: "VendorBridge ERP"
+      highlights:
+        - "Append-only double-entry AP ledger on a 25-model Prisma/PostgreSQL schema with 66 REST endpoints"
+        - "Stripe test-mode Checkout settled via signed webhooks and SELECT ... FOR UPDATE row locks"
+        - "Fixed-point DECIMAL(14,2) money, 17 triggers and 37 CHECK constraints guard totals"
+        - "692 automated checks across 8 suites, httpOnly JWT, vendor-scoped RBAC, Redis rate limiting"
+        - "React 19 SPA with 23 routes, route-level code splitting, 76-check and 106-check Chromium suites"
+        - "Deployed on Vercel + Neon PostgreSQL + Upstash Redis with 15 Prisma migrations"
+      certificate: "Internship Certificate (Nov 2026), ID KGN-CERT-26-FS-G38541"
+
+  projects:
+    - name: "AssetFlow"
+      role: "Full-Stack Asset Management"
+      timeline: "Jul 2026 - Dec 2026"
+      stack: ["React", "TypeScript", "NestJS", "PostgreSQL", "Prisma", "Redis", "BullMQ", "Docker", "Nginx", "Terraform", "AWS EC2/S3/IAM", "Prometheus", "Grafana", "GitHub Actions", "k6"]
+      highlights:
+        - "NestJS platform with 100 HTTP handlers across 18 controllers and 4-role authorization"
+        - "Row locks, GiST exclusion constraint and transactional outbox prevent conflicting allocations and overlapping bookings"
+        - "451 Jest and Vitest checks against embedded PostgreSQL (PGlite); 12-job GitHub Actions CI pipeline"
+        - "k6: p95 35.4 ms and 0.00% errors over 4,392 requests at 25 VUs"
+        - "14 s row-verified S3 restore, 48 s automatic rollback on failed deploy, 39.4 min full host rebuild"
+        - "Terraform for EC2, security group, Elastic IP, S3 bucket and IAM role; 18 Prometheus alert rules"
+      links: ["https://github.com/BhaveshSab/assetflow", "https://bhaveshsabnani.tech/assetflow"]
+    - name: "AuditLens"
+      role: "Evidence-Grounded Policy Review"
+      timeline: "Nov 2026 - Dec 2026"
+      stack: ["Python", "FastAPI", "React", "PostgreSQL", "pgvector", "MCP", "Redis", "Docker", "GitHub Actions"]
+      highlights:
+        - "MCP stdio server with six read-only tools; evidence, policy and adjudicator agents with strict JSON-schema output"
+        - "Hybrid retrieval (PostgreSQL full-text + pgvector, reciprocal-rank fusion), refusal gate, claim-level verbatim citations"
+        - "62-case synthetic harness with 3 live repeats (558 rows): 88.2% single-agent and 86.0% multi-agent accuracy"
+        - "recall@5 0.796 and $0.00169 cost per non-error finding (single-agent)"
+        - "17 prompt-injection cases (153 rows) with 0 wrong non-refusal verdicts; 118 passing tests and 3 CI jobs"
+      links: ["https://github.com/BhaveshSab/auditlens"]
+    - name: "Cuebolt"
+      role: "Concurrent Computer-Use Agent"
+      timeline: "Dec 2026 - Present"
+      stack: ["TypeScript", "Node.js", "React 19", "WebRTC", "DeepSeek", "Deepgram", ".NET 8 UI Automation"]
+      highlights:
+        - "Four async loops (observe, listen, infer, execute) with latest-frame backpressure and intent/UI fencing"
+        - "Time to first command p95 974 ms sequential / 929 ms concurrent; 19.0% lower mean final-intent-to-action latency over 30 paired trials"
+        - "Allowlisted click, wait and screenshot actions hash-validated against a fresh UI snapshot; 30/30 acknowledged clicks, 0 wrong clicks"
+        - "Mid-stream focus switch: 1 click executed, 3 queued clicks fenced, 0 stray clicks"
+      links: ["https://github.com/BhaveshSab/cuebolt"]
+    - name: "VendorBridge"
+      role: "ERP with double-entry ledger (internship project)"
+      timeline: "Oct 2026 - Nov 2026"
+      stack: ["Node.js 22", "Express 5", "React 19", "PostgreSQL", "Prisma", "Redis", "Stripe", "Zod", "Vercel", "Neon"]
+      highlights:
+        - "Append-only double-entry AP ledger on a 25-model Prisma/PostgreSQL schema"
+        - "692 automated checks across 8 suites; 17 triggers and 37 CHECK constraints"
+        - "Signed Stripe webhook settlement with row-locked approval-to-invoice flow"
+      links: ["https://github.com/BhaveshSab"]
+    - name: "Smart Energy Monitor"
+      role: "EE minor project"
+      timeline: ""
+      stack: ["ESP32", "PZEM-004T", "MQTT", "relay"]
+      highlights: ["ESP32 + PZEM-004T metering, live MQTT telemetry, relay overload protection"]
+      links: ["https://github.com/BhaveshSab"]
 
   work_preferences:
     remote_preference: "Remote only (India timezone compatible)"
@@ -160,6 +237,8 @@ autofill:
   certifications:
     - "Oracle Agentic AI Foundations Associate (95%)"
     - "Redis Associate Developer (JS)"
+    - "Microsoft Certified: SQL AI Developer Associate (Exam DP-800)"
+    - "Programming in Modern C++, Elite (NPTEL / IIT Kharagpur, 2025, top 5% of 26,183)"
     - "250+ LeetCode (C++)"
 
   # Single source of truth for every open-ended answer. Numbers below are the

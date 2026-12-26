@@ -144,6 +144,7 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 - Opens the application URL in a **visible** Chrome window with a dedicated persistent profile (`./data/browser_profile/`), reads the whole page (iframes, open shadow DOM, Google-Forms-style `role=listitem` layouts), and fills identity, education, links and open-ended answers from **verified facts only** (`config/profile.yaml` → `autofill:` — resume bank, no invented metrics, EEO stays blank unless you set it).
 - Handles ATS landing flows: job-ID-matched **Apply** clicks (Similar-jobs cards are never clicked), Workday **Apply Manually** (never "Autofill with Resume"), cookie-consent banners (never terms/NDA), and stops dead on review/submit screens, login, 2FA or CAPTCHAs — those always pause for you. Slow JS-rendered boards (Ashby, Greenhouse) are waited on until real form controls paint; **invisible** reCAPTCHA iframes (`size=invisible`) are ignored (not a human challenge), visible challenge frames still pause.
 - **Never clicks the final Submit/Apply/Confirm** — a code-level guard blocks it (plus `<form>` POSTs) until you take over the window; a non-blocking overlay marks green = filled, red = needs you.
+- **The browser window stays open after the run** for your review: the session is retained (CLI: blocks until you close the window or press Enter in the terminal; `--no-hold` skips this; Telegram `/fill`: the daemon keeps the window open). You fill any flagged fields and click the final Submit yourself. A second run while a window is still open opens a new tab in that same browser (never navigates away from the form you are reviewing, and never re-arms the guard on your review tab).
 - Open-ended answers are written from your verified project bank (word-tiered, anti-cliché lint, cross-field rotation) and flagged when a fact isn't in your profile.
 - Telegram: `/fill <url>` runs it with live progress + a **✅ Mark Applied** button (SQLite `autofill_runs`). Apply-manually jobs with URLs get a **🤖 Autofill Form** button.
 - Optional, off by default: `--agent` browser-use fallback (`AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true`, `browser-use==1.0.12`).
@@ -169,7 +170,7 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 | `jobauto gmail-auth` | One-time Gmail OAuth (scopes: gmail.send, gmail.compose, gmail.readonly) |
 | `jobauto discover-slugs [--max N] [--query Q]` | Run ATS slug discovery now (Google CSE / Brave / Bing `site:` queries, validated via public ATS JSON) and store new slugs in `ats_discovered` |
 | `jobauto gullyhire [--city remote] [--limit N] [--max-jobs N]` | Pull GullyHire MCP (`search_jobs`) startup roles for Indian interns/freshers |
-| `jobauto fill <url> [--dry-run]` | Edge/Chrome visible autofill (set `AUTOFILL_CHROME_CHANNEL=msedge` to use Edge); fills known fields, never submits |
+| `jobauto fill <url> [--dry-run] [--no-hold]` | Edge/Chrome visible autofill (set `AUTOFILL_CHROME_CHANNEL=msedge` to use Edge); fills known fields, never submits; keeps the window open until you close it (or press Enter) so you can review and submit |
 
 ## Granular lifecycle states & migrations
 

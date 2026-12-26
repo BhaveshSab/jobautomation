@@ -532,3 +532,110 @@ def test_launch_session_restarts_driver_after_connection_closed(tmp_path, monkey
     assert state["starts"] == 2          # first driver died, a fresh one was started
     assert state["launches"] == 2
     assert state["stops"] == 1
+
+
+def test_hold_session_waits_for_window_close_and_releases(monkeypatch):
+    from jobautomation.autofill import browser as br
+
+    state = {"closed": False, "ticks": 0, "closes": 0}
+
+    class _P:
+        def is_closed(self):
+            return state["closed"]
+
+        def wait_for_timeout(self, ms):
+            state["ticks"] += 1
+            if state["ticks"] >= 3:
+                state["closed"] = True
+
+    class _C:
+        pages = [_P()]
+
+    sess = br.BrowserSession(mode="launch", playwright=None, context=_C(), page=_C.pages[0],
+                             profile_dir="x", channel="msedge")
+    br.retain_session(sess)
+    monkeypatch.setattr(br, "close_session", lambda s: state.__setitem__("closes", state["closes"] + 1))
+    br.hold_session(sess, interactive=False, poll_ms=1)
+    assert state["closed"] is True and state["ticks"] == 3
+    assert sess not in br._RETAINED and state["closes"] == 1
+
+
+def test_open_session_reuses_open_window_in_new_tab_and_keeps_other_tab_released(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    calls = {"launch": 0, "new_tabs": 0, "guard": []}
+
+    class _P:
+        def __init__(self):
+            self._closed = False
+
+        def is_closed(self):
+            return self._closed
+
+    class _C:
+        def __init__(self):
+            self.pages = [_P()]
+
+        def new_page(self):
+            calls["new_tabs"] += 1
+            p = _P()
+            self.pages.append(p)
+            return p
+
+    ctx = _C()
+    old = br.BrowserSession(mode="launch", playwright=object(), context=ctx, page=ctx.pages[0],
+                            profile_dir=str(tmp_path / "profile"), channel="msedge")
+    br.retain_session(old)
+
+    def _no_launch(cfg):
+        calls["launch"] += 1
+        raise AssertionError("must reuse the open window, not launch a second browser")
+
+    monkeypatch.setattr(br, "launch_session", _no_launch)
+    monkeypatch.setattr(br, "apply_guard_mode", lambda page, mode: calls["guard"].append((page, mode)))
+    try:
+        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+        sess = br.open_session(cfg)
+        assert calls["launch"] == 0 and calls["new_tabs"] == 1
+        assert sess.context is ctx and sess.page is not old.page
+        assert calls["guard"] == [(sess.page, "landing")]
+
+        calls["guard"].clear()
+        sess.set_guard("released")
+        # guard applies to THIS session's page only — the older review tab is never re-armed
+        assert calls["guard"] == [(sess.page, "released")]
+    finally:
+        br._RETAINED.clear()
+
+
+def test_open_session_launches_fresh_when_old_window_closed(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    class _P:
+        def is_closed(self):
+            return True
+
+    class _C:
+        pages = [_P()]
+
+    old = br.BrowserSession(mode="launch", playwright=object(), context=_C(), page=_C.pages[0],
+                            profile_dir=str(tmp_path / "profile"), channel="msedge")
+    br.retain_session(old)
+    fresh = object()
+    launched = {"n": 0}
+
+    def _fake_launch(cfg):
+        launched["n"] += 1
+        return fresh
+
+    monkeypatch.setattr(br, "launch_session", _fake_launch)
+    monkeypatch.setattr(br, "close_session", lambda s: None)
+    try:
+        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+        got = br.open_session(cfg)
+        assert got is fresh and launched["n"] == 1
+        assert old not in br._RETAINED and fresh in br._RETAINED
+    finally:
+        br._RETAINED.clear()
