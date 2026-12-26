@@ -60,18 +60,18 @@ templates: |
   - Open with ONE concrete product/docs/GitHub/founder detail from <target_data>; mention the round casually in 2-4 words ("after the seed round", "post-seed").
   - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to engineering problem + 2 matched projects (lead 25-35 words + second 12-20 words), DROP the Week-1 task line completely. Body 80-115 words (ceiling 125).
   - Default (product/docs detail available): 2 matched projects + grounded humble Week-1 line ("Happy to take something scoped like <task tied to their docs> off your plate as a remote intern."). Body 95-140 words (ceiling 150).
-  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). Exactly 1 portfolio/project URL (https://bhaveshsabnani.tech preferred for VendorBridge).
+  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). EXACTLY 2 distinct URLs: one matched project URL + portfolio https://bhaveshsabnani.tech (never repeat the same URL twice; if the lead project is VendorBridge, use another verified project URL as the project link).
 
   --- TEMPLATE 2: Product Hunt / Show HN Launch (launch lane) ---
   Cold lane mode: product_launch. Open with a specific feature/stack detail from their launch/docs inside <target_data>.
   - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), optional humble Week-1 line when grounded.
-  - Say "remote intern" once (no "paid"). 1 URL. attach_resume=false. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once (no "paid"). 2 distinct URLs (1 project + portfolio https://bhaveshsabnani.tech). attach_resume=false. Body 95-140 words (ceiling 150).
 
   --- TEMPLATE 3: Open Remote Role (open_role lane: HN Who's Hiring, ATS, job boards, Gmail job alerts) ---
   Cold lane mode: open_role. Reference exact stack/requirements from the role post in <target_data>.
   - Match verified requirements only; stay honest about missing bonus items (never claim OpenCV/OCR/ML).
   - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), 1 humble Week-1 line if grounded.
-  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 1 URL. attach_resume=false. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 2 distinct URLs (1 project + portfolio https://bhaveshsabnani.tech). attach_resume=false. Body 95-140 words (ceiling 150).
 
   --- LINKEDIN POST REPLY (linkedin_post lane) ---
   Write from scratch per the post (never reuse cold templates). Follow section 4 of the drafting system prompt: poster type (peer builder vs crisp HR), answer EVERY screening question concretely, obey attachment/GitHub asks, attach_resume=true when post asks for resume, <=50 char subject with zero em-dashes and no internal project names, 80-145 words (max 160 for screening question / HR stack), companion linkedin_comment, linkedin_dm (60-100 words with portfolio + GitHub URLs) and linkedin_connect_note (<=280 chars).

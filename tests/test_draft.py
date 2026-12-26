@@ -10,7 +10,7 @@ GOOD = {
              "Your changelog mentions idempotent ledger retries for billing events, which is close to what I have built.\n"
              "In VendorBridge I built an append-only double-entry AP ledger on PostgreSQL and Prisma with row locks, "
              "signed Stripe webhooks, and 692 automated checks. I also built AssetFlow in NestJS with a 14 s row-verified S3 restore. "
-             "Link: https://bhaveshsabnani.tech\n\n"
+             "AssetFlow: https://bhaveshsabnani.tech/assetflow | Portfolio: https://bhaveshsabnani.tech\n\n"
              "Happy to take a scoped ledger or migration task off your plate as a remote intern. "
              "Want me to send my resume PDF over?\n\nBhavesh"),
     "matched_project": "VendorBridge",
@@ -165,6 +165,10 @@ def test_validate_rejects_kagnus_emdash_and_bad_urls():
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, subject="Ledger — backend intern"))
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech", "https://vendor-bridge-kagnus.vercel.app")))
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech/assetflow", "https://vendor-bridge-kagnus.vercel.app")))
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech", "https://a.com https://b.com")))
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech/assetflow", "https://a.com")))
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | Portfolio: https://bhaveshsabnani.tech", "")))  # only 1 URL
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech/assetflow", "https://bhaveshsabnani.tech")))  # duplicate URL

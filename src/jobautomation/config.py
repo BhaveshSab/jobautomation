@@ -187,6 +187,8 @@ class Settings:
     funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
+    # Resolve missing company website from funding-news headlines via web search before enrichment
+    resolve_company_domain: bool = field(default_factory=lambda: _bool("RESOLVE_COMPANY_DOMAIN", True))
 
     send_mode: str = field(default_factory=lambda: os.environ.get("SEND_MODE", "draft").strip().lower())
     sender_display_name: str = field(default_factory=lambda: os.environ.get("SENDER_DISPLAY_NAME", "Bhavesh Sabnani").strip() or "Bhavesh Sabnani")

@@ -80,6 +80,13 @@ BLOCKED_DOMAINS = {
     "cutshort.io", "myinternships.in", "instahyre.com", "prepnplaced.com", "tryremote.com",
     "algora.io", "indeed.com", "indeed.co.in", "glassdoor.com", "ziprecruiter.com", "monster.com", "naukri.com",
     "internshala.com", "simplyhired.com", "dice.com", "jobs2careers.com",
+    # Social share / analytics / data-provider links in news articles (never the startup's site)
+    "whatsapp.com", "wa.me", "t.me", "telegram.me", "telegram.org", "threads.net",
+    "pinterest.com", "reddit.com", "quora.com", "thekredible.com", "tracxn.com",
+    "pitchbook.com", "cbinsights.com", "owler.com", "zoominfo.com", "apollo.io",
+    "rocketreach.co", "lusha.co", "signalhire.com", "zaubacorp.com", "tofler.in",
+    "instafinancials.com", "gstatic.com", "googleusercontent.com",
+    "googletagmanager.com", "doubleclick.net", "ampproject.org", "publive.online",
     # Bluesky social hosts (permalink host != employer domain)
     "bsky.app", "bsky.social",
     # ATS hosts (board host != company domain)

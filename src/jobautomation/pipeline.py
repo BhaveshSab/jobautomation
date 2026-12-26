@@ -247,6 +247,15 @@ class DraftValidationError(Exception):
 VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
 
 
+_VERIFIED_URLS = {
+    "https://bhaveshsabnani.tech",
+    "https://bhaveshsabnani.tech/assetflow",
+    "https://github.com/bhaveshsab/auditlens",
+    "https://github.com/bhaveshsab/cuebolt",
+    "https://github.com/bhaveshsab",
+}
+
+
 def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "") -> dict:
     fit = str(parsed.get("fit", "skip")).lower()
     if fit not in ("ai", "backend", "devops", "frontend", "hw_ai"):
@@ -292,8 +301,17 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "")
     urls = re.findall(r"https?://[^\s)<>]+", body)
     if is_linkedin and not (1 <= len(urls) <= 2):
         raise DraftValidationError(f"LinkedIn body must contain 1-2 verified URLs (found {len(urls)})")
-    if not is_linkedin and len(urls) != 1:
-        raise DraftValidationError(f"cold body must contain EXACTLY 1 portfolio/project URL (found {len(urls)})")
+    if not is_linkedin:
+        if len(urls) != 2:
+            raise DraftValidationError(f"cold body must contain EXACTLY 2 URLs (one project + one portfolio, found {len(urls)})")
+        norm = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:")).lower() for u in urls]
+        if len(set(norm)) != 2:
+            raise DraftValidationError("cold body must contain 2 distinct URLs (one project + one portfolio)")
+        if "https://bhaveshsabnani.tech" not in norm:
+            raise DraftValidationError("cold body must include portfolio URL https://bhaveshsabnani.tech")
+        for u, n in zip(urls, norm):
+            if n not in _VERIFIED_URLS:
+                raise DraftValidationError(f"unverified URL in cold body: {u}")
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     if not lines or lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
         raise DraftValidationError("body must end strictly with 'Bhavesh' or 'Bhavesh Sabnani' on the last line (no title block)")

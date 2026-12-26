@@ -2550,6 +2550,34 @@ class Enricher:
         domain = canonical_company_domain(getattr(lead, "company_domain", "") or "") or normalize_domain(getattr(lead, "domain", "") or "")
         if domain and is_blocked_domain(domain):
             domain = ""
+        # Funding-news articles rarely link to the startup's own site (only share buttons / data sites).
+        # Recover the official domain before running the finder waterfall, otherwise every finder
+        # gets an empty domain and the lead dies with `no_email_found`.
+        if (not domain and getattr(self.settings, "resolve_company_domain", True)
+                and (getattr(lead, "company", "") or "").strip()):
+            from .company_search import resolve_company_domain
+            ctx = " ".join([str(getattr(lead, "funding_summary", "") or ""),
+                            (getattr(lead, "raw_text", "") or "")[:240]])
+            resolved = resolve_company_domain(
+                lead.company, context=ctx,
+                article_url=getattr(lead, "source_url", "") or "",
+                gemini=self.gemini,
+            )
+            if resolved:
+                domain = canonical_company_domain(resolved) or resolved
+                lead.domain = domain
+                lead.company_domain = domain
+                lead.site_fetched = False
+                lead.site_text = ""
+                try:
+                    drafted = self.db.find_leads_by_domain(
+                        domain, statuses=("drafted", "pending_approval", "approved", "sent", "gmail_draft"), limit=5)
+                    if drafted:
+                        lead.status = STATUS_REJECTED_HARD
+                        lead.last_error = f"duplicate company domain already drafted ({domain})"
+                        return lead
+                except Exception:  # noqa: BLE001
+                    pass
         lead.company_domain = domain or lead.company_domain
 
         tried: set[str] = set()
