@@ -419,6 +419,11 @@ def cmd_stats(args):
           f"(fallback on miss: {int(settings.datagma_fallback_on_miss)}; Most Probable/catch-all = 0)")
     print(f"  zerobounce_{month_key()} credits: {db.zerobounce_credits_used_this_month()}/{settings.zerobounce_monthly_cap} "
           f"(unknown = 0, non-unknown = 1)")
+    from .db import ist_today
+    print(f"  snov_{ist_today()} lookups: {db.snov_daily_used()}/{settings.snov_daily_cap} "
+          f"(IST daily rollover; fallback after Hunter + Datagma; {'enabled' if (settings.snov_client_id and settings.snov_client_secret) else 'keys not set — disabled'})")
+    print(f"  tomba_{ist_today()} lookups: {db.tomba_daily_used()}/{settings.tomba_daily_cap} "
+          f"(IST daily rollover; fallback after Snov.io; {'enabled' if (settings.tomba_api_key and settings.tomba_secret_key) else 'keys not set — disabled'})")
     print(f"  manual_jobs (apply_manual pool): {db.conn.execute('SELECT COUNT(*) c FROM manual_jobs').fetchone()['c']}")
     for r in db.conn.execute("SELECT source, COUNT(*) c FROM manual_jobs GROUP BY source ORDER BY c DESC LIMIT 10").fetchall():
         print(f"     manual_jobs[{r['source'] or '?'}]: {r['c']}")
@@ -545,6 +550,26 @@ def cmd_doctor(args):
     else:
         print(f"  [-] ZeroBounce verifier: ZEROBOUNCE_API_KEY not set (disabled — optional; Hunter Verifier fallback / MX will be used) "
               f"— local zerobounce_{month_key()}: {zb_local}/{settings.zerobounce_monthly_cap}")
+
+    # Snov.io & Tomba.io optional fallback finders (after Hunter + Datagma). No network calls here.
+    from .db import ist_today
+    snov_on = bool(settings.snov_client_id and settings.snov_client_secret)
+    snov_used = db.snov_daily_used() if db is not None else 0
+    if snov_on:
+        print(f"  [{'!' if snov_used >= settings.snov_daily_cap else '✓'}] Snov.io finder: SNOV_CLIENT_ID + SNOV_CLIENT_SECRET set — enabled "
+              f"(OAuth token cached ~3500s, 60 req/min) | daily ledger snov_{ist_today()}: {snov_used}/{settings.snov_daily_cap}")
+    else:
+        print(f"  [-] Snov.io finder: SNOV_CLIENT_ID / SNOV_CLIENT_SECRET not set (disabled — optional fallback after Hunter + Datagma) | "
+              f"daily ledger snov_{ist_today()}: {snov_used}/{settings.snov_daily_cap}")
+    tomba_on = bool(settings.tomba_api_key and settings.tomba_secret_key)
+    tomba_used = db.tomba_daily_used() if db is not None else 0
+    if tomba_on:
+        print(f"  [{'!' if tomba_used >= settings.tomba_daily_cap else '✓'}] Tomba.io finder: TOMBA_API_KEY + TOMBA_SECRET_KEY set — enabled "
+              f"(timeout {settings.tomba_timeout_seconds}s; rotate at https://app.tomba.io/api) | daily ledger tomba_{ist_today()}: {tomba_used}/{settings.tomba_daily_cap}")
+    else:
+        print(f"  [-] Tomba.io finder: TOMBA_API_KEY / TOMBA_SECRET_KEY not set (disabled — optional fallback after Snov.io) | "
+              f"daily ledger tomba_{ist_today()}: {tomba_used}/{settings.tomba_daily_cap}")
+    print(f"       MAX_CONTACTS_PER_COMPANY={settings.max_contacts_per_company} (waterfall stops once reached; downstream backup finders skipped)")
 
     print(f"  [-] Himalayas source: works KEYLESS (HIMALAYAS_API_KEY {'set (optional)' if settings.himalayas_api_key else 'not set — fine, keyless used'})")
     print(f"  [-] Bluesky source: {'authenticated bsky.social cursor search (BLUESKY_HANDLE + BLUESKY_APP_PASSWORD set)' if (settings.bluesky_handle and settings.bluesky_app_password) else 'unauth api.bsky.app page-1/until keyset mode (cursor avoided to prevent 403; optional BLUESKY_HANDLE + BLUESKY_APP_PASSWORD in .env for auth mode)'}")

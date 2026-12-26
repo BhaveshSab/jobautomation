@@ -108,7 +108,7 @@ class Lead:
     is_genuine: Optional[bool] = None
     genuineness_confidence: int = 0
     classification_json: str = ""
-    email_provider: str = ""        # post_inline | site_inline | hunter | datagma | pattern | manual
+    email_provider: str = ""        # post_inline | site_inline | hunter | datagma | snov | tomba | pattern | manual
     email_verifier: str = ""        # hunter_finder | zerobounce | hunter_verifier | datagma | mx_only | none
     email_verification_status: str = ""
     manual_override: bool = False

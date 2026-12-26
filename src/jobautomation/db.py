@@ -183,6 +183,15 @@ def month_key() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
+# Daily caps roll over at midnight IST (Asia/Kolkata, UTC+05:30).
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def ist_today() -> str:
+    """Current date in IST (Asia/Kolkata) — used for daily provider ledgers."""
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
 def _parse_dt(s: str) -> datetime | None:
     if not s:
         return None
@@ -608,3 +617,47 @@ class Database:
 
     def zerobounce_credit_spend(self, n: int = 1) -> int:
         return int(self.kv_incr(f"zerobounce_{month_key()}", int(n)))
+
+    # ---- Snov.io / Tomba.io fallback finder daily ledgers (IST date rollover) ----
+    def snov_daily_used(self) -> int:
+        try:
+            return int(float(self.kv_get(f"snov_{ist_today()}", "0")))
+        except ValueError:
+            return 0
+
+    def snov_daily_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"snov_{ist_today()}", int(n)))
+
+    def tomba_daily_used(self) -> int:
+        try:
+            return int(float(self.kv_get(f"tomba_{ist_today()}", "0")))
+        except ValueError:
+            return 0
+
+    def tomba_daily_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"tomba_{ist_today()}", int(n)))
+
+    def count_verified_named_contacts(self, domain: str, exclude_lead_id: int | None = None) -> int:
+        """Count already-saved verified named contacts for a company (excludes role mailboxes, catch-all, bounced)."""
+        cdom = canonical_company_domain(domain or "")
+        if not cdom:
+            return 0
+        try:
+            from .verify import is_role_account
+        except Exception:  # noqa: BLE001
+            def is_role_account(email: str) -> bool:  # type: ignore[misc]
+                local = (email or "").split("@")[0].lower()
+                return local in {"info", "hello", "support", "sales", "contact", "admin", "team", "careers", "jobs", "hr"}
+        rows = self.conn.execute(
+            "SELECT id, contact_email FROM leads WHERE (company_domain = ? OR domain = ?) "
+            "AND contact_email != '' AND verify_status = 'valid' AND status != 'bounced'",
+            (cdom, cdom),
+        ).fetchall()
+        n = 0
+        for r in rows:
+            if exclude_lead_id is not None and r["id"] == exclude_lead_id:
+                continue
+            em = (r["contact_email"] or "").strip().lower()
+            if em and "@" in em and not is_role_account(em):
+                n += 1
+        return n

@@ -61,6 +61,7 @@ _SECRET_ENV_KEYS = (
     "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3",
     "HUNTER_API_KEY", "HUNTER_API_KEY2", "HUNTER_API_KEY3",
     "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
+    "SNOV_CLIENT_ID", "SNOV_CLIENT_SECRET", "TOMBA_API_KEY", "TOMBA_SECRET_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
     "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
@@ -106,6 +107,17 @@ class Settings:
     zerobounce_api_key: str = field(default_factory=lambda: os.environ.get("ZEROBOUNCE_API_KEY", "").strip())
     zerobounce_monthly_cap: int = field(default_factory=lambda: _int("ZEROBOUNCE_MONTHLY_CAP", 95))
     zerobounce_base_url: str = field(default_factory=lambda: os.environ.get("ZEROBOUNCE_BASE_URL", "https://api.zerobounce.net").strip().rstrip("/") or "https://api.zerobounce.net")
+    # Optional fallback email finders (enabled only when their credentials are set): Snov.io -> Tomba.io
+    snov_client_id: str = field(default_factory=lambda: os.environ.get("SNOV_CLIENT_ID", "").strip())
+    snov_client_secret: str = field(default_factory=lambda: os.environ.get("SNOV_CLIENT_SECRET", "").strip())
+    snov_daily_cap: int = field(default_factory=lambda: _int("SNOV_DAILY_CAP", 5))
+    tomba_api_key: str = field(default_factory=lambda: os.environ.get("TOMBA_API_KEY", "").strip())
+    tomba_secret_key: str = field(default_factory=lambda: os.environ.get("TOMBA_SECRET_KEY", "").strip())
+    tomba_daily_cap: int = field(default_factory=lambda: _int("TOMBA_DAILY_CAP", 2))
+    # Tomba requests can be slow: timeout is clamped to >= 180s (configurable, respects pipeline limits).
+    tomba_timeout_seconds: int = field(default_factory=lambda: max(180, _int("TOMBA_TIMEOUT_SECONDS", 180)))
+    # Max verified named contacts to collect per company (1-2). Downstream backup providers are skipped once reached.
+    max_contacts_per_company: int = field(default_factory=lambda: max(1, min(2, _int("MAX_CONTACTS_PER_COMPANY", 2))))
     prospeo_api_key: str = field(default_factory=lambda: os.environ.get("PROSPEO_API_KEY", "").strip())
     prospeo_verify_url: str = field(default_factory=lambda: os.environ.get("PROSPEO_VERIFY_URL", "https://api.prospeo.io/email-verifier").strip())
     jina_api_key: str = field(default_factory=lambda: os.environ.get("JINA_API_KEY", "").strip())

@@ -4,7 +4,14 @@ Finding missing emails:
   Hunter Email Finder (1.0 credit incl. built-in verification -> email_verifier='hunter_finder',
   skip ZeroBounce AND Hunter Verifier on verified hits)
   -> Datagma `/v6/findEmail` fallback (verified emails cost +1 local credit; Most Probable/catch-all
-     cost 0 and are held at `held_accept_all` when ALLOW_ACCEPT_ALL_SEND=0).
+     cost 0 and are held at `held_accept_all` when ALLOW_ACCEPT_ALL_SEND=0)
+  -> Snov.io fallback (optional: SNOV_CLIENT_ID + SNOV_CLIENT_SECRET; OAuth Bearer token cached ~3500s,
+     async v2 start -> poll result, 60 req/min, SNOV_DAILY_CAP per IST day)
+  -> Tomba.io fallback (optional: TOMBA_API_KEY + TOMBA_SECRET_KEY; X-Tomba-Key/X-Tomba-Secret headers,
+     >=180s timeout, 429 Retry-After, api_key_expired circuit breaker, TOMBA_DAILY_CAP per IST day).
+  The waterfall stops once the company reaches MAX_CONTACTS_PER_COMPANY (1-2) verified named contacts:
+  downstream backup finders are never called once reached; role mailboxes and catch-all/unverified
+  guesses are never counted or accepted as verified contacts.
 
 Verifying known / inline / unverified-finder emails:
   ZeroBounce `/v2/validate` (primary standalone verifier; `unknown` costs 0 and is not sendable)
@@ -849,8 +856,595 @@ def prospeo_verify_factory(settings):
     return _verify
 
 
+# ------------------------- Snov.io (fallback finder #1) -------------------------
+class SnovClient:
+    """Snov.io fallback email finder (OAuth client_credentials + async v2 start -> poll result).
+
+    Enabled only when BOTH SNOV_CLIENT_ID and SNOV_CLIENT_SECRET are set. Daily cap SNOV_DAILY_CAP
+    (IST date rollover). Bearer token cached in memory ~3500s (expires in 3600s) and refreshed on
+    expiry or HTTP 401. Requests are paced to <= 60/min. Secrets are never logged.
+    """
+    BASE = "https://api.snov.io"
+    TOKEN_URL = "https://api.snov.io/v1/oauth/access_token"
+    START_NAME = "https://api.snov.io/v2/emails-by-domain-by-name/start"
+    RESULT_NAME = "https://api.snov.io/v2/emails-by-domain-by-name/result"
+    START_PROSPECTS = "https://api.snov.io/v2/domain-search/prospects/start"
+    RESULT_PROSPECTS = "https://api.snov.io/v2/domain-search/prospects/result/{task_hash}"
+    START_DOMAIN_EMAILS = "https://api.snov.io/v2/domain-search/domain-emails/start"
+    RESULT_DOMAIN_EMAILS = "https://api.snov.io/v2/domain-search/domain-emails/result/{task_hash}"
+    TOKEN_TTL_SECONDS = 3500
+    MIN_REQUEST_INTERVAL = 1.0  # 60 requests per minute
+
+    def __init__(self, settings, db):
+        self.client_id = getattr(settings, "snov_client_id", "") or ""
+        self.client_secret = getattr(settings, "snov_client_secret", "") or ""
+        self.settings = settings
+        self.db = db
+        self.disabled = False
+        self.cap = max(0, int(getattr(settings, "snov_daily_cap", 5) if getattr(settings, "snov_daily_cap", 5) is not None else 5))
+        self.poll_attempts = max(1, int(getattr(settings, "snov_poll_attempts", 8) or 8))
+        self.poll_interval = float(getattr(settings, "snov_poll_interval_seconds", 1.5) or 1.5)
+        self._token = ""
+        self._token_expires_at = 0.0
+        self._last_request_at = 0.0
+
+    @property
+    def available(self) -> bool:
+        return bool(self.client_id and self.client_secret) and not self.disabled and not self.cap_reached()
+
+    def cap_reached(self) -> bool:
+        return self.db.snov_daily_used() >= self.cap
+
+    def _pace(self):
+        """Respect 60 req/min: at most one request per second."""
+        now = time.monotonic()
+        if self._last_request_at:
+            wait = self.MIN_REQUEST_INTERVAL - (now - self._last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_request_at = time.monotonic()
+
+    @staticmethod
+    def _retry_after(r, default: float = 2.0) -> float:
+        try:
+            val = float(getattr(r, "headers", {}).get("Retry-After", default) or default)
+        except (TypeError, ValueError):
+            val = default
+        return max(0.0, min(val, 15.0))
+
+    def _get_token(self, force_refresh: bool = False) -> str:
+        """POST /v1/oauth/access_token. Cached in memory ~3500s; refreshed on expiry or 401."""
+        now = time.monotonic()
+        if not force_refresh and self._token and now < self._token_expires_at:
+            return self._token
+        self._pace()
+        try:
+            r = http.post(self.TOKEN_URL, json={
+                "grant_type": "client_credentials",
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+            }, timeout=25)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Snov.io token request failed: %s", redact_secrets(type(e).__name__))
+            return ""
+        if r.status_code in (400, 401, 403):
+            self.disabled = True
+            log.warning("Snov.io OAuth failed HTTP %s — disabling Snov.io for rest of run. Check SNOV_CLIENT_ID / SNOV_CLIENT_SECRET.",
+                        r.status_code)
+            return ""
+        if r.status_code != 200:
+            log.warning("Snov.io OAuth HTTP %s", r.status_code)
+            return ""
+        try:
+            body = r.json() or {}
+        except Exception:  # noqa: BLE001
+            return ""
+        token = ""
+        ttl = self.TOKEN_TTL_SECONDS
+        if isinstance(body, dict):
+            token = str(body.get("access_token") or (body.get("data") or {}).get("access_token") or "").strip()
+            try:
+                exp = int(body.get("expires_in") or (body.get("data") or {}).get("expires_in") or 3600)
+                ttl = max(60, min(self.TOKEN_TTL_SECONDS, exp - 100))
+            except (TypeError, ValueError):
+                ttl = self.TOKEN_TTL_SECONDS
+        if not token:
+            return ""
+        self._token = token
+        self._token_expires_at = time.monotonic() + ttl
+        return token
+
+    def _request(self, method: str, url: str, *, params: dict | None = None, json_body: dict | None = None):
+        """Authenticated request with one forced token refresh on HTTP 401. Returns response or None."""
+        for attempt in range(2):
+            token = self._get_token(force_refresh=(attempt > 0))
+            if not token:
+                return None
+            self._pace()
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"}
+            try:
+                if method == "POST":
+                    r = http.post(url, json=json_body or {}, headers=headers, timeout=30)
+                else:
+                    r = http.get(url, params=params or None, headers=headers, timeout=30)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Snov.io request failed (%s): %s", url.rsplit("/", 1)[-1], redact_secrets(type(e).__name__))
+                return None
+            if r.status_code == 401 and attempt == 0:
+                log.info("Snov.io HTTP 401 — refreshing access token")
+                self._token = ""
+                self._token_expires_at = 0.0
+                continue
+            if r.status_code in (401, 403):
+                self.disabled = True
+                log.warning("Snov.io auth failed HTTP %s — disabling Snov.io for rest of run.", r.status_code)
+                return None
+            return r
+        return None
+
+    @staticmethod
+    def _find_key(node, keys: tuple[str, ...], depth: int = 0) -> str:
+        if depth > 4 or node is None:
+            return ""
+        if isinstance(node, dict):
+            for k in keys:
+                v = node.get(k)
+                if isinstance(v, (str, int)) and str(v).strip():
+                    return str(v).strip()
+            for v in node.values():
+                if isinstance(v, dict):
+                    got = SnovClient._find_key(v, keys, depth + 1)
+                    if got:
+                        return got
+        return ""
+
+    @classmethod
+    def _extract_items(cls, body) -> list[dict]:
+        """Collect every email-bearing dict (or bare email string) from any Snov response envelope."""
+        out: list[dict] = []
+        seen: set[str] = set()
+
+        def email_of(d: dict) -> str:
+            for k in ("email", "value", "address", "emailAddress", "email_address"):
+                v = d.get(k)
+                if isinstance(v, str) and "@" in v and "." in v.split("@")[-1]:
+                    return v.strip().lower()
+            return ""
+
+        def walk(node, depth: int = 0):
+            if depth > 6 or node is None:
+                return
+            if isinstance(node, dict):
+                em = email_of(node)
+                if em:
+                    if em not in seen:
+                        seen.add(em)
+                        out.append(node)
+                    return
+                # Snov name+domain results: {"people": "Ada Lovelace", "result": [{"email": ...}]}
+                people_name = node.get("people") if isinstance(node.get("people"), str) else ""
+                if people_name and isinstance(node.get("result"), list):
+                    for child in node["result"]:
+                        if isinstance(child, dict):
+                            child.setdefault("people", people_name)
+                for v in node.values():
+                    if isinstance(v, (dict, list)):
+                        walk(v, depth + 1)
+            elif isinstance(node, list):
+                for it in node:
+                    if isinstance(it, str) and "@" in it and "." in it.split("@")[-1]:
+                        em = it.strip().lower()
+                        if em not in seen:
+                            seen.add(em)
+                            out.append({"email": em})
+                    elif isinstance(it, (dict, list)):
+                        walk(it, depth + 1)
+
+        walk(body)
+        return out
+
+    @staticmethod
+    def _normalize_item(item: dict) -> dict:
+        def pick(*keys: str) -> str:
+            for k in keys:
+                v = item.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return ""
+
+        email = pick("email", "value", "address", "emailAddress", "email_address").lower()
+        first = pick("first_name", "firstName", "first")
+        last = pick("last_name", "lastName", "last")
+        name = pick("full_name", "fullName", "name", "people")
+        if not name and (first or last):
+            name = f"{first} {last}".strip()
+        if not first and name:
+            first = name.split()[0]
+        if not last and len(name.split()) > 1:
+            last = name.split()[-1]
+        pos = pick("position", "title", "role", "job_title")
+        ver = item.get("verification")
+        raw_st = ""
+        if isinstance(ver, dict):
+            raw_st = str(ver.get("status") or "")
+        if not raw_st:
+            # Snov name+domain results use smtp_status; domain-emails items have no status at all
+            raw_st = pick("smtp_status", "status", "verification_status", "verificationStatus", "email_status")
+        reason = pick("unknown_status_reason", "unknownStatusReason", "reason").lower()
+        st = VERIFY_UNKNOWN
+        if raw_st:
+            sl = raw_st.lower().replace("-", "_").replace(" ", "_")
+            if "catch" in sl or "catchall" in reason or "accept_all" in sl or "acceptall" in sl or "probable" in sl:
+                st = VERIFY_CATCH_ALL
+            elif "unverified" in sl or "not_verified" in sl or "not_found" in sl:
+                st = VERIFY_UNKNOWN
+            elif "invalid" in sl or "bounce" in sl or "spamtrap" in sl:
+                st = VERIFY_INVALID
+            elif "verified" in sl or sl in ("valid", "deliverable", "safe"):
+                st = VERIFY_VALID
+            else:
+                st = VERIFY_UNKNOWN
+        if item.get("is_valid_format") is False or item.get("is_disposable") is True or item.get("is_gibberish") is True:
+            st = VERIFY_INVALID
+        return {"email": email, "first": first, "last": last, "name": name,
+                "position": pos, "verification_status": st or None}
+
+    def _start_and_poll(self, start_url: str, result_url: str, payload: dict, *, result_mode: str = "query",
+                        raw_body: bool = False):
+        """POST start -> task_hash -> GET result until completed.
+
+        Returns raw email item dicts (or the final response body when raw_body=True).
+        Empty list/None on error/empty. 'not_enough_credits' disables Snov.io for the rest of the run.
+        """
+        empty = None if raw_body else []
+
+        def _no_credits():
+            self.disabled = True
+            log.warning("Snov.io reports not_enough_credits — disabling Snov.io for the rest of this run")
+
+        r = self._request("POST", start_url, json_body=payload)
+        if r is None:
+            return empty
+        if r.status_code == 429:
+            delay = self._retry_after(r)
+            log.info("Snov.io HTTP 429 on start — backing off %.1fs once", delay)
+            time.sleep(delay)
+            r = self._request("POST", start_url, json_body=payload)
+            if r is None:
+                return empty
+        if r.status_code != 200:
+            log.warning("Snov.io start HTTP %s — skipping lookup", r.status_code)
+            return empty
+        try:
+            body = r.json() or {}
+        except Exception:  # noqa: BLE001
+            return empty
+        if self._find_key(body, ("status", "state")).lower() in ("not_enough_credits", "no_credits", "insufficient_credits"):
+            _no_credits()
+            return empty
+        task_hash = self._find_key(body, ("task_hash", "taskHash", "hash", "task_id", "taskId"))
+        if not task_hash:
+            # Some responses return results inline (no async task)
+            return body if raw_body else self._extract_items(body)
+        items: list[dict] = []
+        last_body = body
+        for attempt in range(self.poll_attempts):
+            if attempt:
+                time.sleep(self.poll_interval)
+            if result_mode == "path":
+                rr = self._request("GET", result_url.format(task_hash=task_hash))
+            else:
+                rr = self._request("GET", result_url, params={"task_hash": task_hash})
+            if rr is None:
+                return last_body if raw_body else items
+            if rr.status_code == 429:
+                delay = self._retry_after(rr)
+                log.info("Snov.io HTTP 429 on result poll — backing off %.1fs", delay)
+                time.sleep(delay)
+                continue
+            if rr.status_code != 200:
+                log.warning("Snov.io result poll HTTP %s", rr.status_code)
+                return last_body if raw_body else items
+            try:
+                rbody = rr.json() or {}
+            except Exception:  # noqa: BLE001
+                return last_body if raw_body else items
+            last_body = rbody
+            items = self._extract_items(rbody)
+            status = self._find_key(rbody, ("status", "state")).lower()
+            if status in ("not_enough_credits", "no_credits", "insufficient_credits"):
+                _no_credits()
+                return empty
+            if status in ("failed", "error", "canceled", "cancelled"):
+                return empty
+            if items or status in ("completed", "complete", "finished", "done", "success", "successed"):
+                return rbody if raw_body else items
+        return last_body if raw_body else items
+
+    @staticmethod
+    def _find_list(node, keys: tuple[str, ...], depth: int = 0):
+        if depth > 4 or node is None:
+            return None
+        if isinstance(node, dict):
+            for k in keys:
+                v = node.get(k)
+                if isinstance(v, list):
+                    return v
+            for v in node.values():
+                if isinstance(v, dict):
+                    got = SnovClient._find_list(v, keys, depth + 1)
+                    if got is not None:
+                        return got
+        return None
+
+    def _spend_lookup(self):
+        if self.db.snov_daily_used() < self.cap:
+            self.db.snov_daily_spend(1)
+
+    def find_by_name(self, first: str, last: str, domain: str) -> list[dict]:
+        """POST /v2/emails-by-domain-by-name/start (body: rows[]) -> poll GET .../result?task_hash=..."""
+        domain = normalize_domain(domain)
+        if not self.available or not domain:
+            return []
+        first, last = (first or "").strip(), (last or "").strip()
+        if not first:
+            return []
+        row = {"first_name": first, "domain": domain}
+        if last:
+            row["last_name"] = last
+        payload = {"rows": [row]}
+        raw = self._start_and_poll(self.START_NAME, self.RESULT_NAME, payload, result_mode="query")
+        hits = [self._normalize_item(it) for it in raw]
+        hits = [h for h in hits if h["email"]]
+        if any(h["verification_status"] != VERIFY_INVALID for h in hits):
+            self._spend_lookup()
+        return hits
+
+    def _prospects_search(self, domain: str, limit: int) -> list[dict]:
+        """Prospects search: domain-search/prospects/start -> result/{task_hash} -> per-prospect search-emails."""
+        body = self._start_and_poll(self.START_PROSPECTS, self.RESULT_PROSPECTS,
+                                    {"domain": domain}, result_mode="path", raw_body=True)
+        prospects = self._find_list(body, ("data", "prospects", "result", "items")) or []
+        out: list[dict] = []
+        for p in prospects[:max(1, int(limit or 1))]:
+            if not isinstance(p, dict):
+                continue
+            start_url = str(p.get("search_emails_start") or "").strip()
+            if "/search-emails/start/" not in start_url:
+                continue
+            result_url = start_url.split("/search-emails/start/")[0] + "/search-emails/result/{task_hash}"
+            for it in self._start_and_poll(start_url, result_url, {}, result_mode="path") or []:
+                if isinstance(it, dict):
+                    it = dict(it)
+                    it.setdefault("first_name", p.get("first_name") or "")
+                    it.setdefault("last_name", p.get("last_name") or "")
+                    it.setdefault("position", p.get("position") or "")
+                    out.append(it)
+            if len(out) >= limit:
+                break
+        return out
+
+    def domain_search(self, domain: str, limit: int = 5) -> list[dict]:
+        """Domain email search (unverified emails) — ONLY used when no name is known yet.
+
+        Tries domain-emails/start + result/{task_hash} first (returns emails directly); falls back to
+        domain-search/prospects/start + per-prospect search-emails when no emails come back.
+        """
+        domain = normalize_domain(domain)
+        if not self.available or not domain:
+            return []
+        lim = max(1, int(limit or 1))
+        body = self._start_and_poll(self.START_DOMAIN_EMAILS, self.RESULT_DOMAIN_EMAILS,
+                                    {"domain": domain}, result_mode="path", raw_body=True)
+        items = self._extract_items(body or {})
+        if not items:
+            items = self._prospects_search(domain, lim)
+        hits = [self._normalize_item(it) for it in items]
+        hits = [h for h in hits if h["email"]][:lim]
+        if any(h["verification_status"] != VERIFY_INVALID for h in hits):
+            self._spend_lookup()
+        return hits
+
+
+# ------------------------- Tomba.io (fallback finder #2) -------------------------
+class TombaClient:
+    """Tomba.io fallback email finder. Auth via X-Tomba-Key / X-Tomba-Secret headers (never in URL).
+
+    Enabled only when BOTH TOMBA_API_KEY and TOMBA_SECRET_KEY are set. Daily cap TOMBA_DAILY_CAP
+    (IST date rollover). HTTP timeout clamped to >= 180s. Honors 429 Retry-After; an HTTP 400 with
+    errors.type == 'api_key_expired' logs a rotation warning (https://app.tomba.io/api) and disables
+    Tomba for the rest of the run (no retry).
+    """
+    BASE = "https://api.tomba.io/v1"
+    ROTATE_URL = "https://app.tomba.io/api"
+
+    def __init__(self, settings, db):
+        self.key = getattr(settings, "tomba_api_key", "") or ""
+        self.secret = getattr(settings, "tomba_secret_key", "") or ""
+        self.settings = settings
+        self.db = db
+        self.disabled = False
+        self.cap = max(0, int(getattr(settings, "tomba_daily_cap", 2) if getattr(settings, "tomba_daily_cap", 2) is not None else 2))
+        self.timeout = max(180, int(getattr(settings, "tomba_timeout_seconds", 180) or 180))
+
+    @property
+    def headers(self) -> dict:
+        return {"X-Tomba-Key": self.key, "X-Tomba-Secret": self.secret, "Accept": "application/json"}
+
+    @property
+    def available(self) -> bool:
+        return bool(self.key and self.secret) and not self.disabled and not self.cap_reached()
+
+    def cap_reached(self) -> bool:
+        return self.db.tomba_daily_used() >= self.cap
+
+    @staticmethod
+    def _retry_after(r, default: float = 5.0) -> float:
+        try:
+            val = float(getattr(r, "headers", {}).get("Retry-After", default) or default)
+        except (TypeError, ValueError):
+            val = default
+        return max(0.0, min(val, 60.0))
+
+    @staticmethod
+    def _is_expired_key(r) -> bool:
+        if r.status_code != 400:
+            return False
+        body = None
+        try:
+            body = r.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if isinstance(body, dict):
+            errs = body.get("errors")
+            if isinstance(errs, list):
+                for e in errs:
+                    if isinstance(e, dict) and str(e.get("type") or "").strip().lower() == "api_key_expired":
+                        return True
+            if isinstance(errs, dict) and str(errs.get("type") or "").strip().lower() == "api_key_expired":
+                return True
+            if "api_key_expired" in str(body).lower():
+                return True
+        return "api_key_expired" in str(getattr(r, "text", "") or "").lower()
+
+    def _get(self, path: str, params: dict):
+        """GET with 429 Retry-After backoff + api_key_expired circuit breaker. Returns response or None."""
+        url = f"{self.BASE}/{path.lstrip('/')}"
+        for attempt in range(3):
+            try:
+                r = http.get(url, params=params, headers=self.headers, timeout=self.timeout)
+            except Exception as e:  # noqa: BLE001
+                log.warning("Tomba request failed (%s): %s", path, redact_secrets(type(e).__name__))
+                return None
+            if r.status_code == 429:
+                delay = self._retry_after(r)
+                log.info("Tomba HTTP 429 on %s — honoring Retry-After %.1fs (attempt %d/3)", path, delay, attempt + 1)
+                if attempt < 2:
+                    time.sleep(delay)
+                    continue
+                log.warning("Tomba still rate-limited after retries — skipping for this lead")
+                return None
+            if self._is_expired_key(r):
+                self.disabled = True
+                log.warning("Tomba API key EXPIRED (errors.type=api_key_expired) — rotate it at %s ; Tomba disabled for the rest of this run (no retry).",
+                            self.ROTATE_URL)
+                return None
+            if r.status_code in (401, 403):
+                self.disabled = True
+                log.warning("Tomba auth failed HTTP %s — check TOMBA_API_KEY / TOMBA_SECRET_KEY (rotate at %s); Tomba disabled for the rest of this run.",
+                            r.status_code, self.ROTATE_URL)
+                return None
+            if r.status_code != 200:
+                log.warning("Tomba %s HTTP %s — skipping", path, r.status_code)
+                return None
+            return r
+        return None
+
+    @staticmethod
+    def _normalize_data(data: dict) -> dict:
+        def pick(*keys: str) -> str:
+            for k in keys:
+                v = data.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return ""
+
+        email = pick("email", "value", "address").lower()
+        first = pick("first_name", "firstName", "first")
+        last = pick("last_name", "lastName", "last")
+        name = pick("full_name", "fullName", "name")
+        if not name and (first or last):
+            name = f"{first} {last}".strip()
+        if not first and name:
+            first = name.split()[0]
+        if not last and len(name.split()) > 1:
+            last = name.split()[-1]
+        pos = pick("position", "title", "role", "job_title")
+        ver = data.get("verification")
+        raw_st = ""
+        if isinstance(ver, dict):
+            raw_st = str(ver.get("status") or "")
+        if not raw_st:
+            raw_st = pick("status", "verification_status", "verificationStatus")
+        st = VERIFY_UNKNOWN
+        if raw_st:
+            sl = raw_st.lower().replace("-", "_").replace(" ", "_")
+            if sl in ("valid", "verified", "deliverable", "safe"):
+                st = VERIFY_VALID
+            elif "catch" in sl or "accept_all" in sl or "acceptall" in sl:
+                st = VERIFY_CATCH_ALL
+            elif "invalid" in sl or "bounce" in sl or "spamtrap" in sl or "disposable" in sl:
+                st = VERIFY_INVALID
+            else:
+                st = VERIFY_UNKNOWN
+        if data.get("accept_all") is True:
+            st = VERIFY_CATCH_ALL  # catch-all domain -> never treated as a verified contact
+        return {"email": email, "first": first, "last": last, "name": name,
+                "position": pos, "score": data.get("score"),
+                "generic": str(data.get("type") or "").strip().lower() == "generic",
+                "verification_status": st or None}
+
+    def _spend_lookup(self):
+        if self.db.tomba_daily_used() < self.cap:
+            self.db.tomba_daily_spend(1)
+
+    def find_email(self, first: str, last: str, domain: str) -> dict | None:
+        """GET /v1/email-finder?domain=&first_name=&last_name="""
+        domain = normalize_domain(domain)
+        if not self.available or not domain:
+            return None
+        first, last = (first or "").strip(), (last or "").strip()
+        if not first and not last:
+            return None
+        params = {"domain": domain}
+        if first:
+            params["first_name"] = first
+        if last:
+            params["last_name"] = last
+        r = self._get("email-finder", params)
+        if r is None:
+            return None
+        try:
+            body = r.json() or {}
+        except Exception:  # noqa: BLE001
+            return None
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            return None
+        hit = self._normalize_data(data)
+        if not hit["email"]:
+            return None
+        # Tomba charges only when an address is returned with a status other than unknown
+        if hit.get("verification_status") != VERIFY_UNKNOWN:
+            self._spend_lookup()
+        return hit
+
+    def domain_search(self, domain: str, limit: int = 5) -> list[dict]:
+        """GET /v1/domain-search — ONLY used when no named founder exists."""
+        domain = normalize_domain(domain)
+        if not self.available or not domain:
+            return []
+        lim = max(1, int(limit or 1))
+        r = self._get("domain-search", {"domain": domain, "limit": lim})
+        if r is None:
+            return []
+        try:
+            body = r.json() or {}
+        except Exception:  # noqa: BLE001
+            return []
+        data = body.get("data") if isinstance(body, dict) else None
+        emails = data.get("emails") if isinstance(data, dict) else None
+        if not isinstance(emails, list):
+            return []
+        hits = [self._normalize_data(e) for e in emails if isinstance(e, dict)]
+        hits = [h for h in hits if h["email"]][:lim]
+        if hits:
+            self._spend_lookup()
+        return hits
+
+
 # ------------------------- Enricher waterfall -------------------------
-_KNOWN_PROVIDERS = {"post_inline", "site_inline", "hunter", "datagma", "pattern", "manual"}
+_KNOWN_PROVIDERS = {"post_inline", "site_inline", "hunter", "datagma", "snov", "tomba", "pattern", "manual"}
 
 
 class Enricher:
@@ -859,6 +1453,8 @@ class Enricher:
         self.db = db
         self.hunter = HunterClient(settings, db)
         self.datagma = DatagmaClient(settings, db)
+        self.snov = SnovClient(settings, db)
+        self.tomba = TombaClient(settings, db)
         self.zerobounce = ZeroBounceClient(settings, db)
         self.prospeo_verify = prospeo_verify_factory(settings)
         self.gemini = gemini or GeminiClient(settings)
@@ -1089,6 +1685,28 @@ class Enricher:
                                        "datagma", "datagma", "datagma catch_all / Most Probable (0 Datagma credits)")
             # loop continues in case one of the people had verified while another was catch-all
 
+        # --- 3b) Snov.io fallback (after existing providers; never called once company has enough contacts) ---
+        max_contacts = max(1, int(getattr(self.settings, "max_contacts_per_company", 2) or 2))
+        existing_named = self.db.count_verified_named_contacts(domain, exclude_lead_id=getattr(lead, "id", None)) if domain else 0
+        found_named: list[str] = []
+
+        def _named_reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if domain and not _named_reached() and self.snov.available:
+            self._snov_fallback(lead, domain, people, tried, found_named, existing_named,
+                                max_contacts, _remember_catchall)
+
+        # --- 3c) Tomba.io fallback (after Snov.io; skipped immediately once MAX_CONTACTS_PER_COMPANY reached) ---
+        if domain and not _named_reached() and self.tomba.available:
+            self._tomba_fallback(lead, domain, people, tried, found_named, existing_named,
+                                 max_contacts, _remember_catchall)
+
+        # Snov.io / Tomba.io produced an acceptable verified contact -> stop the waterfall here
+        # (never fall through to role-account last resort / pattern guessing when a good contact exists).
+        if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+            return lead
+
         # --- 4) Inline role accounts (info@/careers@/jobs@ etc.) as free last resort ---
         if _try_inline(post_emails, "post_inline", True):
             return lead
@@ -1150,6 +1768,140 @@ class Enricher:
             lead.status = STATUS_REJECTED_HARD
         lead.last_error = lead.last_error or ("no_email_found" if not site_text else "no_deliverable_email_found")
         return lead
+
+    def _record_extra_contact(self, lead, email: str, name: str, first: str, last: str,
+                              role: str, provider: str, verifier: str, status: str):
+        """Persist an additional verified named contact (beyond lead.contact_email) on the lead."""
+        dms = list(getattr(lead, "decision_makers", None) or [])
+        for dm in dms:
+            if isinstance(dm, dict) and str(dm.get("email") or "").lower() == email:
+                return
+        dms.append({"name": name or f"{first} {last}".strip(), "role": role or "unknown",
+                    "first": first, "last": last, "email": email,
+                    "email_provider": provider, "email_verifier": verifier,
+                    "verify_status": status, "verified": True})
+        lead.decision_makers = dms
+
+    def _accept_finder_hit(self, lead, hit: dict, provider: str, tried: set[str],
+                           found_named: list[str], remember_catchall) -> bool:
+        """Accept one fallback-finder hit ONLY when it is a verified named contact.
+
+        Skips generic role mailboxes, bounced addresses, accept_all/catch_all (unless
+        ALLOW_ACCEPT_ALL_SEND=1), invalid and unverified guesses. Returns True when accepted.
+        """
+        email = (hit.get("email") or "").strip().lower()
+        if not email or not clean_email_address(email) or email in tried or self.db.email_bounced(email):
+            return False
+        tried.add(email)
+        if is_role_account(email) or hit.get("generic") is True:
+            return False  # generic role mailboxes are never named decision-makers
+        first = str(hit.get("first") or "").strip()
+        last = str(hit.get("last") or "").strip()
+        name = str(hit.get("name") or f"{first} {last}".strip()).strip()
+        if not first and name:
+            first = name.split()[0]
+        if not last and len(name.split()) > 1:
+            last = name.split()[-1]
+        pos = str(hit.get("position") or hit.get("title") or "").strip()
+        role = str(hit.get("role") or "").strip().lower()
+        if role in ("", "unknown", "generic") and pos and pos.lower() != "unknown":
+            role = pos.lower()
+        role = role or "unknown"
+        vs = normalize_verify_status(hit.get("verification_status")) if hit.get("verification_status") else ""
+        if vs == VERIFY_VALID:
+            st, det, verifier = VERIFY_VALID, f"{provider} finder built-in verification:valid (1 credit)", provider
+        elif vs == VERIFY_CATCH_ALL:
+            if self.settings.allow_accept_all_send:
+                st, det, verifier = VERIFY_CATCH_ALL, f"{provider} finder built-in status:catch_all", provider
+            else:
+                remember_catchall(email, first, last, name, role, provider, provider,
+                                  f"{provider} finder status:catch_all (NOT verified)")
+                return False
+        elif vs in (VERIFY_INVALID, "spamtrap", "abuse", "do_not_mail"):
+            return False
+        else:
+            # Missing/unverified status -> verify with existing chain (ZeroBounce -> Hunter Verifier -> MX)
+            st, det, verifier = self._verify_with_meta(email)
+            if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
+                remember_catchall(email, first, last, name, role, provider, verifier, det)
+                return False
+            if st not in self.settings.sendable_verify_statuses:
+                return False
+        found_named.append(email)
+        if not (getattr(lead, "contact_email", "") or "").strip() or \
+                getattr(lead, "verify_status", "") not in self.settings.sendable_verify_statuses:
+            self._stamp(lead, email, provider, det, status=st, verifier=verifier, role=role,
+                        name=name, first=first, last=last)
+        else:
+            self._record_extra_contact(lead, email, name, first, last, role, provider, verifier, st)
+        return True
+
+    def _snov_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                       found_named: list[str], existing_named: int, max_contacts: int,
+                       remember_catchall) -> None:
+        """Snov.io: name+domain async lookup when people are known; domain prospect search only when not."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if not self.snov.available or _reached():
+            return
+        if people:
+            for person in people[:max(1, max_contacts)]:
+                if _reached() or not self.snov.available:
+                    break
+                first = person.get("first") or (person.get("name") or "").split(" ")[0]
+                if not first:
+                    continue
+                hits = self.snov.find_by_name(first, person.get("last", ""), domain)
+                for hit in hits or []:
+                    if _reached():
+                        break
+                    if not hit.get("role"):
+                        hit["role"] = person.get("role") or "unknown"
+                    if not hit.get("position") and person.get("role"):
+                        hit["position"] = person.get("role")
+                    if not hit.get("name"):
+                        hit["name"] = person.get("name") or f"{first} {person.get('last', '')}".strip()
+                    self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall)
+        else:
+            # Domain prospect/email search is ONLY used when no name is known yet
+            for hit in self.snov.domain_search(domain, limit=max(1, max_contacts)) or []:
+                if _reached():
+                    break
+                self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall)
+
+    def _tomba_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                        found_named: list[str], existing_named: int, max_contacts: int,
+                        remember_catchall) -> None:
+        """Tomba.io: email-finder for known people; Domain Search ONLY when no named founder exists."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if not self.tomba.available or _reached():
+            return
+        if people:
+            for person in people[:max(1, max_contacts)]:
+                if _reached() or not self.tomba.available:
+                    break
+                first = person.get("first") or (person.get("name") or "").split(" ")[0]
+                if not first:
+                    continue
+                hit = self.tomba.find_email(first, person.get("last", ""), domain)
+                if not hit:
+                    continue
+                if not hit.get("role"):
+                    hit["role"] = person.get("role") or "unknown"
+                if not hit.get("position") and person.get("role"):
+                    hit["position"] = person.get("role")
+                if not hit.get("name"):
+                    hit["name"] = person.get("name") or f"{first} {person.get('last', '')}".strip()
+                self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall)
+        else:
+            # Domain Search fallback ONLY when no named founder exists
+            for hit in self.tomba.domain_search(domain, limit=max(1, max_contacts)) or []:
+                if _reached():
+                    break
+                self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall)
 
     def _stamp(self, lead, email: str, provider: str = "site_inline", detail: str = "",
                *, status: str | None = None, verifier: str = "", role: str = "",
