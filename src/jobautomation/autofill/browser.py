@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,13 +57,16 @@ def _import_playwright():
 
 
 def launch_session(cfg: AutofillConfig) -> BrowserSession:
-    """Visible Chromium/Chrome with a dedicated persistent profile dir."""
+    """Visible Chromium/Chrome with a dedicated persistent profile dir.
+
+    Retries once with a fresh Playwright driver if the driver/transport dies on launch
+    ("Connection closed while reading from the driver" — seen transiently when a long-running
+    daemon such as the Telegram bot launches its first browser).
+    """
     sync_playwright = _import_playwright()
     profile_dir = Path(cfg.profile_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    pw = sync_playwright().start()
-    context = None
     channel = (cfg.chrome_channel or "").strip()
     custom_path = (os.environ.get("AUTOFILL_CHROMIUM_PATH") or "").strip()
     custom_args = [a for a in (os.environ.get("AUTOFILL_CHROMIUM_ARGS") or "").split() if a]
@@ -70,41 +74,56 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
     # (e.g. serverless-optimized chromium builds): an explicit binary path.
     attempts = ([channel] if channel else []) + (["<custom>"] if custom_path else []) + [""]
     last_err: Exception | None = None
-    for ch in attempts:
-        try:
-            kwargs = dict(
-                user_data_dir=str(profile_dir),
-                headless=bool(cfg.headless),
-                args=["--start-maximized"],
-                ignore_default_args=["--enable-automation"],
-            )
-            if ch == "<custom>":
-                kwargs.pop("ignore_default_args", None)
-                kwargs["executable_path"] = custom_path
-                kwargs["args"] = ["--start-maximized", "--no-sandbox", "--disable-dev-shm-usage",
-                                  *custom_args]
-                libs = (os.environ.get("AUTOFILL_CHROMIUM_LIBS") or "").strip()
-                if libs:  # child-only library path (never poison the parent process)
-                    child_env = dict(os.environ)
-                    prev = child_env.get("LD_LIBRARY_PATH")
-                    child_env["LD_LIBRARY_PATH"] = libs + ((":" + prev) if prev else "")
-                    kwargs["env"] = child_env
-            elif ch:
-                kwargs["channel"] = ch
-            context = pw.chromium.launch_persistent_context(**kwargs)
-            channel = ch if ch != "<custom>" else f"custom:{custom_path}"
-            last_err = None
+    context = None
+    pw = None
+    for round_no in range(2):
+        pw = sync_playwright().start()
+        for ch in attempts:
+            try:
+                kwargs = dict(
+                    user_data_dir=str(profile_dir),
+                    headless=bool(cfg.headless),
+                    args=["--start-maximized"],
+                    ignore_default_args=["--enable-automation"],
+                )
+                if ch == "<custom>":
+                    kwargs.pop("ignore_default_args", None)
+                    kwargs["executable_path"] = custom_path
+                    kwargs["args"] = ["--start-maximized", "--no-sandbox", "--disable-dev-shm-usage",
+                                      *custom_args]
+                    libs = (os.environ.get("AUTOFILL_CHROMIUM_LIBS") or "").strip()
+                    if libs:  # child-only library path (never poison the parent process)
+                        child_env = dict(os.environ)
+                        prev = child_env.get("LD_LIBRARY_PATH")
+                        child_env["LD_LIBRARY_PATH"] = libs + ((":" + prev) if prev else "")
+                        kwargs["env"] = child_env
+                elif ch:
+                    kwargs["channel"] = ch
+                context = pw.chromium.launch_persistent_context(**kwargs)
+                channel = ch if ch != "<custom>" else f"custom:{custom_path}"
+                last_err = None
+                break
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                log.warning("launch_persistent_context(channel=%s) failed: %s", ch or "<bundled>", e)
+                context = None
+                if "connection closed" in str(e).lower() or "driver" in str(e).lower():
+                    break   # driver process died — restarting Playwright below is the only fix
+                continue
+        if context is not None:
             break
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            log.warning("launch_persistent_context(channel=%s) failed: %s", ch or "<bundled>", e)
-            context = None
-            continue
-    if context is None:
         try:
             pw.stop()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
+        pw = None
+        if round_no == 0:
+            log.warning("browser launch failed (%s) — restarting the Playwright driver and retrying once", last_err)
+            try:
+                time.sleep(1.5)
+            except Exception:  # noqa: BLE001
+                pass
+    if context is None or pw is None:
         raise RuntimeError(f"Could not launch any browser (tried {attempts}): {last_err}")
 
     context.add_init_script(SUBMIT_GUARD_JS)

@@ -128,7 +128,8 @@ def test_semantic_label_form_fills_and_never_submits(server, page):
     pg, ctx = page
     pg.goto(f"{server}/semantic_form.html", wait_until="domcontentloaded")
     import pathlib
-    resume = pathlib.Path("/tmp/ja_test_resume.pdf")
+    import tempfile
+    resume = pathlib.Path(tempfile.gettempdir()) / "ja_test_resume.pdf"
     resume.write_bytes(b"%PDF-1.4 test fixture resume\n")
     actions, results, ver, perception = _pipeline(pg, resume_path=str(resume))
     upload_actions = [a for a in actions if a.action == "upload"]

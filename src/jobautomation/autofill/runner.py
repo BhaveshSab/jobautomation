@@ -90,6 +90,32 @@ def _db_update(db, run_id: int | None, **fields) -> None:
         log.warning("autofill_runs update failed: %s", e)
 
 
+def _wait_for_dom_ready(page, timeout_ms: int = 25000) -> None:
+    """Wait for slow JS-rendered ATS pages (Ashby/Greenhouse SPAs) to paint their form.
+
+    Some boards take several seconds to download their JS bundle + GraphQL data; the old
+    fixed 1.2s wait saw an empty spinner and failed with 'no Apply trigger found'. We poll
+    until real controls exist (fillable inputs or buttons), not merely body text — Ashby
+    paints the job header first and the application form a few seconds later.
+    """
+    import time as _time
+    deadline = _time.monotonic() + max(1.0, timeout_ms / 1000.0)
+    while _time.monotonic() < deadline:
+        try:
+            fillable = page.locator(
+                "input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select").count()
+            buttons = page.locator("button, [role=button], input[type=submit]").count()
+            if fillable >= 2 or buttons >= 1:
+                page.wait_for_timeout(600)  # let the first paint settle
+                return
+        except Exception:
+            pass
+        try:
+            page.wait_for_timeout(400)
+        except Exception:
+            return
+
+
 def _find_safe_nav(page):
     """Locate a visible safe wizard-navigation button (never a final submit)."""
     import re as _re
@@ -229,7 +255,7 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             notify(f"🌐 Opened {domain} — scanning for the apply flow…")
         page = sess.page
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        page.wait_for_timeout(1200)
+        _wait_for_dom_ready(page, timeout_ms=25000)
     except Exception as e:  # noqa: BLE001
         _db_update(db, run_id, status="failed", error=str(e)[:300])
         if notify:

@@ -419,3 +419,116 @@ def test_verifier_correction_attempts():
 def test_browser_use_fallback_refuses_without_package():
     with pytest.raises(FallbackRefused):
         run_agent_fallback("https://boards.example.com/apply/9", gemini_api_key="x")
+
+
+# ---------------- blocker detection: invisible reCAPTCHA vs real challenge ----------------
+
+class _FakeFrameEl:
+    def __init__(self, visible=True, box=None):
+        self._visible = visible
+        self._box = box
+
+    def is_visible(self):
+        return self._visible
+
+    def bounding_box(self):
+        return self._box
+
+
+class _FakeFrame:
+    def __init__(self, url, visible=True, box=None, raise_on_el=False):
+        self.url = url
+        self._visible = visible
+        self._box = box
+        self._raise = raise_on_el
+
+    def frame_element(self):
+        if self._raise:
+            raise RuntimeError("detached")
+        return _FakeFrameEl(self._visible, self._box)
+
+
+class _FakePage:
+    def __init__(self, text="", frames=()):
+        self._text = text
+        self.frames = list(frames)
+
+    def inner_text(self, *a, **k):
+        return self._text
+
+    def locator(self, *a, **k):
+        class _L:
+            def count(self_inner):
+                return 0
+        return _L()
+
+
+def test_detect_blocker_ignores_invisible_recaptcha_frame():
+    """Ashby embeds an invisible reCAPTCHA (size=invisible, hidden iframe) — not a human challenge."""
+    from jobautomation.autofill.detect import detect_blocker
+    page = _FakePage(
+        text="Intern - Agentic AI Application Resume Upload File or drag and drop here Submit Application",
+        frames=[_FakeFrame("https://www.recaptcha.net/recaptcha/enterprise/anchor?ar=1&k=x&size=invisible",
+                           visible=False, box={"width": 0, "height": 0})],
+    )
+    assert detect_blocker(page) is None
+
+
+def test_detect_blocker_flags_visible_captcha_frame():
+    from jobautomation.autofill.detect import detect_blocker
+    page = _FakePage(
+        text="Application form",
+        frames=[_FakeFrame("https://www.recaptcha.net/recaptcha/enterprise/anchor?k=x",
+                           visible=True, box={"width": 300, "height": 78})],
+    )
+    assert detect_blocker(page) == "captcha"
+
+
+def test_detect_blocker_flags_captcha_text():
+    from jobautomation.autofill.detect import detect_blocker
+    assert detect_blocker(_FakePage(text="Please verify you are human to continue")) == "captcha"
+
+
+# ---------------- browser launch: retry after a dead Playwright driver ----------------
+
+def test_launch_session_restarts_driver_after_connection_closed(tmp_path, monkeypatch):
+    from jobautomation.autofill import browser as br
+    from jobautomation.autofill.env import AutofillConfig
+
+    state = {"starts": 0, "launches": 0, "stops": 0}
+
+    class _FakePage:
+        url = "about:blank"
+
+    class _FakeCtx:
+        def __init__(self):
+            self.pages = []
+        def add_init_script(self, s):
+            pass
+        def new_page(self):
+            return _FakePage()
+
+    class _Chromium:
+        def launch_persistent_context(self, **kw):
+            state["launches"] += 1
+            if state["launches"] == 1:
+                raise RuntimeError("Connection closed while reading from the driver")
+            return _FakeCtx()
+
+    class _PW:
+        chromium = _Chromium()
+        def stop(self):
+            state["stops"] += 1
+
+    class _Starter:
+        def start(self):
+            state["starts"] += 1
+            return _PW()
+
+    monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    sess = br.launch_session(cfg)
+    assert sess.mode == "launch"
+    assert state["starts"] == 2          # first driver died, a fresh one was started
+    assert state["launches"] == 2
+    assert state["stops"] == 1

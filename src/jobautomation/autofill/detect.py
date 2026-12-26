@@ -27,6 +27,26 @@ def _visible_text(page, cap: int = 4000) -> str:
     return re.sub(r"\s+", " ", t)[:cap]
 
 
+def _frame_is_visible_challenge(f) -> bool:
+    """True only for a CAPTCHA/challenge iframe a human can actually see and must solve."""
+    fu = (f.url or "").lower()
+    if not any(s in fu for s in ("recaptcha", "hcaptcha", "challenges.cloudflare", "turnstile")):
+        return False
+    if "size=invisible" in fu:
+        return False
+    try:
+        el = f.frame_element()
+        if not el.is_visible():
+            return False
+        box = el.bounding_box()
+        if box and (box.get("width", 0) < 20 or box.get("height", 0) < 20):
+            return False
+    except Exception:
+        # detached / not inspectable — stay conservative and treat as a blocker
+        return True
+    return True
+
+
 def detect_blocker(page) -> str | None:
     """Return 'captcha' | '2fa' | 'login' | None (priority: captcha > 2fa > login)."""
     try:
@@ -35,13 +55,16 @@ def detect_blocker(page) -> str | None:
         text = ""
     tl = text.lower()
 
-    # CAPTCHA: visible text or known challenge iframes
+    # CAPTCHA: visible text or visible challenge iframes.
+    # NOTE: many ATS pages (Ashby, Greenhouse, ...) embed an *invisible* reCAPTCHA
+    # (iframe URL has size=invisible, 0x0 / hidden element). That is not a human
+    # challenge — the form is fully usable — so only count frames that are actually
+    # shown on the page.
     if _CAPTCHA_RX.search(tl):
         return "captcha"
     try:
         for f in page.frames:
-            fu = (f.url or "").lower()
-            if any(s in fu for s in ("recaptcha", "hcaptcha", "challenges.cloudflare", "turnstile")):
+            if _frame_is_visible_challenge(f):
                 return "captcha"
     except Exception:
         pass
