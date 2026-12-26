@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 
 from . import http
-from .autodraft import draft_notification_text, run_auto_draft_batch
+from .autodraft import compact_sent_line, daily_company_list_text, run_auto_draft_batch
 from .models import DRAFT_PENDING_STATUSES
 from .sources import collect_paste_text
 from .sources import paste as paste_mod
@@ -30,10 +30,13 @@ HELP_TEXT = (
     "for it, and save it in your Gmail Drafts (resume PDF attached if the post asks for it), plus send you companion LinkedIn comment/DM text.\n"
     "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
     "• Or paste a full job post text here directly.\n"
-    "• /run — start today's daily draft batch right now (cold startups + remote internships from your Gmail alerts).\n"
+    "• /run — start today's daily draft batch right now (5 startups × 2 people = up to 10 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
+    "• /today — today's list: which companies I wrote to and the one-line reason I picked each.\n"
     "• /list — show your recent Gmail drafts.\n\n"
+    "Telegram only gets one-line receipts like 'Sent to the - [company, founder, website link]' — never the full email text.\n"
     "Initial emails are NEVER auto-sent: review in Gmail → Drafts at night and hit Send yourself.\n"
-    "Day-4 and Day-10 follow-ups ARE sent automatically (in-thread, 30-50 words, after checking for replies/bounces/OOO) once an email you sent is 4+ / 10+ days old. You get a Telegram receipt for each."
+    "Follow-ups (Day 4 and Day 10 after the real send, configurable via FOLLOWUP_DAY_1 / FOLLOWUP_DAY_2) ARE sent automatically "
+    "in-thread (30-50 words, after checking for replies/bounces/OOO). You get a one-line Telegram receipt for each."
 )
 
 
@@ -79,10 +82,8 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
         ensure_gmail_draft(row["id"], settings, db)
         row = db.get_lead(row["id"])
     if row is not None and row["status"] == "gmail_draft":
-        head = ("✅ Draft saved in your Gmail Drafts (NOT sent) — matching resume PDF attached. Review & hit Send yourself.\n\n"
-                if row["attach_resume"] else
-                "✅ Draft saved in your Gmail Drafts (NOT sent) — resume offered on reply (attach PDF yourself in Gmail if you prefer). Review & hit Send.\n\n")
-        send_msg(bot, head + draft_notification_text(row, settings))
+        # Compact one-line receipt only — never the full email text in Telegram
+        send_msg(bot, compact_sent_line(row))
         return "gmail_draft"
     if status == "duplicate" or (row is not None and row["status"] == "duplicate"):
         send_msg(bot, "ℹ️ Looks like we already contacted or drafted this company recently (company cooldown). Not creating a duplicate.")
@@ -162,9 +163,13 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
             [f"#{r['id']} {r['company']} — {r['subject']} (track={r['resume_track']})" for r in rows] if rows else ["none yet"])
         send_msg(bot, "\n".join(lines))
         return "list"
+    if low == "/today":
+        txt = daily_company_list_text(db.today_cold_drafted_rows())
+        send_msg(bot, txt or "No cold-outreach drafts yet today.")
+        return "today"
     if low == "/run":
-        send_msg(bot, "⏳ Starting your daily draft batch now (cold startups + Gmail job-alert remote internships). "
-                      "I'll message you here with each draft as soon as it's saved in Gmail Drafts…")
+        send_msg(bot, "⏳ Starting your daily draft batch now (cold startups: 5 companies × 2 people = up to 10 unique emails, "
+                      "plus Gmail job-alert internships if slots remain). I'll send one short line per email and today's company list…")
         res = run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
         send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")
         return "run"

@@ -220,6 +220,10 @@ def build_draft_prompt(lead, profile: dict) -> str:
             f"Posting date: {lead.pub_date or '(not stated)'}\n"
             f"Post URL: {lead.source_url}\n"
         )
+    elif contact_name:
+        # Recipient of this specific email (matters when a company gets 2 separate emails to 2 people)
+        _role_txt = lead.contact_role if lead.contact_role and lead.contact_role not in ("unknown", "generic") else ""
+        linkedin_meta = f"Recipient: {contact_name}" + (f" ({_role_txt})" if _role_txt else "") + "\n"
 
     # Everything scraped or pasted from outside lives inside <target_data> as untrusted data.
     target_data_inner = (
@@ -284,9 +288,9 @@ PRE-DRAFT LEGITIMACY CHECK (MANDATORY — DO THIS BEFORE WRITING ANY EMAIL):
 {json_contract}"""
 
 
-def build_followup_prompt(lead, which: int, profile: dict) -> str:
+def build_followup_prompt(lead, which: int, profile: dict, day: int | None = None) -> str:
     facts_followup = profile.get("followup_templates", "")
-    day = 4 if which == 1 else 10
+    day = int(day or (4 if which == 1 else 10))
     contact = (lead.contact_name or "").strip()
     first = lead.contact_first or (contact.split(" ")[0] if contact and contact not in ("", "?") else "")
     greeting_rule = f"Hi {first}," if first else "Hi team,"

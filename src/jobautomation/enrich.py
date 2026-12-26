@@ -2555,6 +2555,11 @@ class Enricher:
                                   "verifier": verifier, "detail": detail}
 
         # --- 0) Pre-supplied contact email ---
+        # Target model is 2 people per company: when a primary email is found inline/site and
+        # MAX_CONTACTS_PER_COMPANY > 1, keep going into the finder waterfall to collect the 2nd
+        # verified named contact (it is stored as an extra contact on the lead).
+        want_second = self._max_contacts_for(lead, self.settings) > 1
+        primary_from_inline = False
         pre_email = (getattr(lead, "contact_email", "") or "").strip().lower()
         if pre_email and clean_email_address(pre_email):
             st, det, verifier = self._verify_with_meta(pre_email)
@@ -2563,7 +2568,10 @@ class Enricher:
             if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
                 _remember_catchall(pre_email, lead.contact_first, lead.contact_last, lead.contact_name, role, prov, verifier, det)
             elif _acceptable(st):
-                return self._stamp(lead, pre_email, prov, det, status=st, verifier=verifier, role=role)
+                self._stamp(lead, pre_email, prov, det, status=st, verifier=verifier, role=role)
+                primary_from_inline = True
+                if not want_second:
+                    return lead
             tried.add(pre_email)
 
         # Site text: reuse pipeline's already-fetched text; fetch only if pipeline didn't
@@ -2612,10 +2620,15 @@ class Enricher:
             return False
 
         # --- 1) Inline personal emails (verified by ZeroBounce -> Hunter Verifier -> MX) ---
-        if _try_inline(post_emails, "post_inline", False):
-            return lead
-        if _try_inline(site_emails, "site_inline", False):
-            return lead
+        if not primary_from_inline:
+            if _try_inline(post_emails, "post_inline", False):
+                primary_from_inline = True
+                if not want_second:
+                    return lead
+            elif _try_inline(site_emails, "site_inline", False):
+                primary_from_inline = True
+                if not want_second:
+                    return lead
 
         # --- 2) Finder waterfall (strict fail-through; every provider isolated in try/except) ---
         # Hunter -> Datagma -> Snov.io -> Tomba.io -> SalesQL MCP (FINDER_WATERFALL_ORDER overridable).
@@ -2625,6 +2638,8 @@ class Enricher:
         people = self._people_for_lead(lead)
         max_contacts = self._max_contacts_for(lead, self.settings)
         existing_named = self.db.count_verified_named_contacts(domain, exclude_lead_id=getattr(lead, "id", None)) if domain else 0
+        if primary_from_inline:
+            existing_named += 1  # primary inline contact already covers one of the company's slots
         found_named: list[str] = []
 
         def _named_reached() -> bool:

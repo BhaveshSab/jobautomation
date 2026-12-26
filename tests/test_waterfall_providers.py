@@ -135,7 +135,7 @@ def test_datagma_on_miss_zero_only_runs_after_hunter_cap(settings, db, monkeypat
     assert lead2.email_provider == "datagma"
 
 
-def test_inline_email_uses_zerobounce_first_saving_hunter(settings, db, monkeypatch):
+def test_inline_email_uses_zerobounce_first_then_searches_second_contact(settings, db, monkeypatch):
     _settings(settings)
     calls = {"zb": 0, "hunter": 0}
 
@@ -160,7 +160,18 @@ def test_inline_email_uses_zerobounce_first_saving_hunter(settings, db, monkeypa
     assert lead.email_verifier == "zerobounce"
     assert lead.email_provider == "post_inline"
     assert db.zerobounce_credits_used_this_month() == 1
-    assert calls == {"zb": 1, "hunter": 0}
+    # MAX_CONTACTS_PER_COMPANY=2: inline primary is verified by ZeroBounce first (saving Hunter
+    # verifier credits), then the finder waterfall looks for a 2nd person at the same company.
+    assert calls["zb"] == 1 and calls["hunter"] >= 1
+
+    # With MAX_CONTACTS_PER_COMPANY=1 one inline email is enough -> zero finder calls
+    calls["hunter"] = 0
+    settings.max_contacts_per_company = 1
+    lead2 = _dm_lead(contact_email="founder2@acme.ai")
+    Enricher(settings, db).enrich(lead2)
+    assert lead2.contact_email == "founder2@acme.ai"
+    assert lead2.email_verifier == "zerobounce"
+    assert calls["hunter"] == 0
 
 
 def test_zerobounce_transient_error_falls_back_to_hunter_verifier(settings, db, monkeypatch):

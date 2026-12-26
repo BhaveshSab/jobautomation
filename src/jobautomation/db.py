@@ -468,12 +468,42 @@ class Database:
         return {r["status"]: r["c"] for r in rows}
 
     def drafts_made_today(self) -> int:
-        """Count drafts actually created today (drafted_at when present, else created_at for legacy rows)."""
+        """Count unique cold-outreach drafts created today (IST day; LinkedIn-post lane excluded).
+
+        The daily cap targets 10 unique cold emails/day (2 people per company = 5 companies), so
+        LinkedIn-post drafts never consume a slot and the same recipient email is only counted once.
+        Drafts without a recipient (portal alerts) count individually.
+        """
         row = self.conn.execute(
-            "SELECT COUNT(*) c FROM leads WHERE date(COALESCE(NULLIF(drafted_at,''), created_at)) = date('now') AND "
-            "status IN ('drafted','pending_approval','approved','sent','gmail_draft','skipped') AND subject != ''",
+            "SELECT COUNT(DISTINCT CASE WHEN contact_email != '' THEN lower(contact_email) "
+            "ELSE 'row:' || id END) c FROM leads "
+            "WHERE COALESCE(lane, '') != 'paste' AND COALESCE(source, '') != 'linkedin' "
+            "AND date(COALESCE(NULLIF(drafted_at, ''), created_at), '+5 hours', '+30 minutes') "
+            "  = date('now', '+5 hours', '+30 minutes') "
+            "AND status IN ('drafted','pending_approval','approved','sent','gmail_draft','skipped') "
+            "AND subject != ''",
         ).fetchone()
         return int(row["c"])
+
+    def today_cold_drafted_rows(self):
+        """Cold-outreach drafts created today (IST day; LinkedIn-post lane excluded), oldest first."""
+        return self.conn.execute(
+            "SELECT * FROM leads WHERE subject != '' "
+            "AND COALESCE(lane, '') != 'paste' AND COALESCE(source, '') != 'linkedin' "
+            "AND status IN ('drafted','pending_approval','approved','sent','gmail_draft') "
+            "AND date(COALESCE(NULLIF(drafted_at, ''), created_at), '+5 hours', '+30 minutes') "
+            "  = date('now', '+5 hours', '+30 minutes') "
+            "ORDER BY id ASC",
+        ).fetchall()
+
+    def lead_exists_for_email(self, email: str) -> bool:
+        """True when any lead row (any status) already targets this recipient email."""
+        if not (email or "").strip():
+            return False
+        return self.conn.execute(
+            "SELECT 1 FROM leads WHERE lower(contact_email) = lower(?) LIMIT 1",
+            (email.strip(),),
+        ).fetchone() is not None
 
     def sends_made_today(self) -> int:
         row = self.conn.execute(

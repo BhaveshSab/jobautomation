@@ -71,7 +71,15 @@ def sync_gmail_drafts(settings, db: Database) -> int:
     return synced
 
 
-def due_leads(db: Database, now: datetime | None = None) -> list[tuple]:
+def _followup_days(settings) -> tuple[float, float]:
+    """(day_1, day_2) after the original send when follow-ups become due (FOLLOWUP_DAY_1/2)."""
+    d1 = max(1.0, float(getattr(settings, "followup_day_1", 4) or 4))
+    d2 = max(d1 + 1.0, float(getattr(settings, "followup_day_2", 10) or 10))
+    return d1, d2
+
+
+def due_leads(db: Database, now: datetime | None = None, *, day1: float = 4.0,
+              day2: float = 10.0) -> list[tuple]:
     """Returns [(lead_row, next_stage)] for sent leads old enough for their next follow-up."""
     now = now or datetime.now(timezone.utc)
     out = []
@@ -82,9 +90,9 @@ def due_leads(db: Database, now: datetime | None = None) -> list[tuple]:
         age_days = (now - sent).total_seconds() / 86400.0
         stage = int(row["followup_stage"] or 0)
         cand = None
-        if stage == 0 and age_days >= 4.0:
+        if stage == 0 and age_days >= day1:
             cand = 1
-        elif stage <= 1 and age_days >= 10.0:
+        elif stage <= 1 and age_days >= day2:
             cand = 2
         if cand is None:
             continue
@@ -105,6 +113,7 @@ def queue_followups(settings, db: Database, *, dry_run: bool = False, check_repl
     gemini = gemini or GeminiClient(settings)
     profile = load_profile()
     now = datetime.now(timezone.utc)
+    day1, day2 = _followup_days(settings)
     created = replied_marked = bounced_marked = auto_deferred = unchecked = 0
     details: list[str] = []
 
@@ -116,7 +125,7 @@ def queue_followups(settings, db: Database, *, dry_run: bool = False, check_repl
         except Exception as e:  # noqa: BLE001
             log.info("draft-to-sent sync skipped: %s", type(e).__name__)
 
-    for row, stage in due_leads(db):
+    for row, stage in due_leads(db, day1=day1, day2=day2):
         if row["status"] != "sent":
             continue
         if db.has_active_or_handled_followup(row["id"], stage):
@@ -155,14 +164,15 @@ def queue_followups(settings, db: Database, *, dry_run: bool = False, check_repl
                 details.append(f"UNCHECKED thread → skipped follow-up for {row['company']} (run jobauto gmail-auth, or pass --no-check to override): {insp.get('detail', '')[:100]}")
                 continue
 
+        day_label = int(day1) if stage == 1 else int(day2)
         if dry_run:
-            details.append(f"would queue day-{4 if stage == 1 else 10} follow-up for {row['company']} <{row['contact_email']}>")
+            details.append(f"would queue day-{day_label} follow-up for {row['company']} <{row['contact_email']}>")
             created += 1
             continue
 
         lead = Lead.from_row(row)
         lead.id = row["id"]
-        prompt = build_followup_prompt(lead, stage, profile)
+        prompt = build_followup_prompt(lead, stage, profile, day=day_label)
         parsed = gemini.draft_followup(prompt) if gemini.available else None
         if not parsed or not parsed.get("body"):
             details.append(f"gemini failed to draft follow-up for {row['company']} — skipped")
@@ -172,7 +182,7 @@ def queue_followups(settings, db: Database, *, dry_run: bool = False, check_repl
         base_subj = str(parsed.get("subject") or f"Following up: {row['company']}").replace("—", ",")[:120]
         db.insert_followup(row["id"], stage, base_subj, str(parsed["body"]).replace("—", ","))
         created += 1
-        details.append(f"queued day-{4 if stage == 1 else 10} follow-up for {row['company']}")
+        details.append(f"queued day-{day_label} follow-up for {row['company']}")
 
     return {"created": created, "replied_marked": replied_marked, "bounced_marked": bounced_marked,
             "auto_deferred": auto_deferred, "unchecked": unchecked, "details": details, "dry_run": dry_run}
@@ -225,6 +235,7 @@ def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_
     gemini = gemini or GeminiClient(settings)
     profile = load_profile()
     now = datetime.now(timezone.utc)
+    day1, day2 = _followup_days(settings)
     sent = replied_marked = bounced_marked = auto_deferred = unchecked = skipped = 0
     details: list[str] = []
 
@@ -240,7 +251,7 @@ def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_
     send_cap = max(0, int(getattr(settings, "daily_send_cap", 10) or 0))
     effective_cap = min(fu_cap, send_cap) if send_cap else fu_cap
 
-    for row, stage in due_leads(db):
+    for row, stage in due_leads(db, day1=day1, day2=day2):
         if sent >= effective_cap:
             details.append(f"follow-up daily cap ({effective_cap}) reached — remaining due next run")
             break
@@ -293,7 +304,7 @@ def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_
             thread_id = insp.get("thread_id") or thread_id
             rfc_id = insp.get("rfc_message_id") or ""
 
-        day_label = 4 if stage == 1 else 10
+        day_label = int(day1) if stage == 1 else int(day2)
         if dry_run:
             sent += 1
             details.append(f"would AUTO-SEND day-{day_label} follow-up to {row['contact_email']} ({row['company']})")
@@ -308,7 +319,7 @@ def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_
         body_clean = ""
         note = ""
         for _attempt in range(2):
-            prompt = build_followup_prompt(lead, stage, profile)
+            prompt = build_followup_prompt(lead, stage, profile, day=day_label)
             if note:
                 prompt += f"\nFIX REQUIRED: {note}\n"
             parsed = gemini.draft_followup(prompt) if gemini.available else None
@@ -354,11 +365,11 @@ def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_
         sent += 1
         details.append(f"AUTO-SENT Day-{day_label} follow-up -> {row['contact_email']} ({row['company']})")
         if notify:
+            # Telegram gets a one-line receipt only (never the full email body)
+            from .autodraft import compact_sent_line
             _send_telegram_note(
                 settings,
-                f"📤 Auto-sent Day-{day_label} follow-up (sent directly, not a draft)\n"
-                f"To: {row['contact_name'] or ''} <{row['contact_email']}>\n"
-                f"Company: {row['company']}\nSubject: {subject}\n\n{body_clean}",
+                compact_sent_line(row, prefix=f"Follow-up Day-{day_label} sent to the - "),
             )
 
     return {"sent": sent, "created": sent, "replied_marked": replied_marked,

@@ -271,7 +271,10 @@ def test_bot_linkedin_url_drafts_and_saves_gmail_draft(settings, db, monkeypatch
                                         gemini=object(), enricher=object(), profile={})
     assert st == "gmail_draft"
     joined = "\n".join(b.sent)
-    assert "saved in your Gmail Drafts (NOT sent)" in joined and "backend-resume.pdf" in joined
+    # Telegram gets ONLY the compact one-line receipt (company, founder, website) — never the email body
+    assert "Sent to the - " in joined
+    assert "Hiring Full Stack AI Engineer Intern" in joined
+    assert "Remote AI work." not in joined and "Hi Samiksha" not in joined
 
 
 def test_maybe_run_scheduled_daily_runs_once_per_day(settings, db, monkeypatch):

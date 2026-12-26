@@ -12,7 +12,7 @@ def _offline_and_clean_env(monkeypatch):
     """Tests NEVER touch real network APIs or ambient user keys, and never sleep."""
     for key in (
         "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3",
-        "FOLLOWUP_AUTO_SEND",
+        "FOLLOWUP_AUTO_SEND", "FOLLOWUP_DAY_1", "FOLLOWUP_DAY_2",
         "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
         "SNOV_CLIENT_ID", "SNOV_CLIENT_SECRET", "TOMBA_API_KEY", "TOMBA_SECRET_KEY",
         "SALESQL_MCP_KEY", "SALESQL_MCP_URL", "SALESQL_DAILY_CAP", "SALESQL_VERIFY_DAILY_CAP",

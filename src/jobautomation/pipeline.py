@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -381,6 +382,106 @@ def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, 
         # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
         return _draft_for_lead(lead, settings, db, gemini, profile,
                                note=f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
+
+
+def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Database,
+                          gemini: GeminiClient, profile: dict) -> list[int]:
+    """Draft a separate email for each additional verified contact collected for this company.
+
+    Target model: 10 unique cold emails/day = 5 companies x 2 people. Each extra verified contact
+    (stored by the enricher in `decision_makers`) becomes its own lead row with the same company /
+    domain but a different recipient, so it gets its own Gmail draft, daily-cap slot and its own
+    Day-4/Day-10 follow-up thread. The LinkedIn-post lane is never expanded (always 1 contact).
+    Returns the ids of the newly drafted extra-contact rows.
+    """
+    if lead.lane == "paste" or lead.source == "linkedin":
+        return []
+    max_contacts = max(1, int(getattr(settings, "max_contacts_per_company", 2) or 2))
+    max_extra = max_contacts - 1
+    dms = list(lead.decision_makers or [])
+    if max_extra <= 0 or not dms:
+        return []
+    from .textutil import clean_email_address
+    from .verify import is_role_account, normalize_verify_status
+
+    primary_email = (lead.contact_email or "").strip().lower()
+    created: list[int] = []
+    changed = False
+    for dm in dms:
+        if not isinstance(dm, dict) or dm.get("drafted") or dm.get("lead_id"):
+            continue
+        if len(created) >= max_extra:
+            break
+        email = str(dm.get("email") or "").strip().lower()
+        if not email or email == primary_email or not clean_email_address(email):
+            continue
+        if is_role_account(email) or db.email_bounced(email) or db.lead_exists_for_email(email):
+            dm["drafted"] = True  # already covered by another lead row — never duplicate
+            changed = True
+            continue
+        vstatus = normalize_verify_status(dm.get("verify_status") or dm.get("status") or "")
+        if vstatus == "catch_all":
+            if not settings.allow_accept_all_send:
+                continue
+        elif vstatus not in settings.sendable_verify_statuses:
+            continue
+        if db.drafts_made_today() >= settings.daily_draft_cap:
+            break
+        first = str(dm.get("first") or "").strip()
+        last = str(dm.get("last") or "").strip()
+        name = str(dm.get("name") or f"{first} {last}".strip()).strip()
+        if not first and name:
+            first = name.split()[0]
+        if not last and len(name.split()) > 1:
+            last = name.split()[-1]
+        clone = copy.copy(lead)
+        clone.id = None
+        clone.contact_email = email
+        clone.contact_name = name
+        clone.contact_first = first
+        clone.contact_last = last
+        clone.contact_role = str(dm.get("role") or "unknown")
+        clone.verify_status = vstatus or "valid"
+        clone.verify_detail = f"extra contact ({dm.get('email_provider') or 'finder'})"
+        clone.email_provider = str(dm.get("email_provider") or lead.email_provider or "")
+        clone.email_verifier = str(dm.get("email_verifier") or lead.email_verifier or "")
+        clone.email_verification_status = clone.verify_status
+        clone.subject = ""
+        clone.body = ""
+        clone.fit = ""
+        clone.matched_project = ""
+        clone.one_line_hook = ""
+        clone.resume_track = ""
+        clone.personalization_evidence = ""
+        clone.apply_deadline = ""
+        clone.linkedin_comment = clone.linkedin_dm = clone.linkedin_connect_note = ""
+        clone.status = STATUS_NEW
+        clone.last_error = ""
+        clone.drafted_at = ""
+        clone.sent_at = ""
+        clone.followup_stage = 0
+        clone.gmail_draft_id = clone.gmail_message_id = clone.gmail_thread_id = ""
+        clone.decision_makers = []
+        clone.finder_attempts = []
+        clone.verifier_attempts = []
+        try:
+            clone = _draft_with_retry(clone, settings, db, gemini, profile)
+        except DraftValidationError as e:
+            clone.status = STATUS_ENRICHED  # kept for `jobauto draft-pending`, no credits lost
+            clone.last_error = f"extra-contact draft failed validation: {e}"
+            _persist(db, clone)
+            dm["drafted"] = True
+            changed = True
+            continue
+        cid = _persist(db, clone)
+        if cid:
+            created.append(cid)
+            dm["drafted"] = True
+            dm["lead_id"] = cid
+            changed = True
+    if changed and lead_id:
+        db.update_lead(lead_id, decision_makers=json.dumps(dms, ensure_ascii=False))
+    return created
 
 
 # ----------------------- global merge, sort & reserved slots -----------------------
@@ -925,7 +1026,19 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
         lid = _persist(db, lead, rid)
         if lead.status == STATUS_DRAFTED:
             summary[STATUS_DRAFTED] += 1
+            summary["companies_drafted"] += 1
             drafted_this_run += 1
+            # 2nd verified contact at the same company -> its own email draft (2 people per company)
+            if lid and gemini.available and not is_paste_like(lead.source):
+                try:
+                    extra_ids = _draft_extra_contacts(lead, lid, settings, db, gemini, profile)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("extra-contact drafting failed for %s: %s", lead.company, type(e).__name__)
+                    extra_ids = []
+                if extra_ids:
+                    summary[STATUS_DRAFTED] += len(extra_ids)
+                    drafted_this_run += len(extra_ids)
+                    summary["extra_contacts_drafted"] += len(extra_ids)
             if notify_fn:
                 try:
                     notify_fn(f"📬 Draft ready for approval #{lid}: {lead.company} → {lead.contact_email} (provider={lead.email_provider}, status={lead.email_verification_status}) — subject: {lead.subject}. Run `jobauto review`.")

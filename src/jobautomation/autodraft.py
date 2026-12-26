@@ -268,6 +268,106 @@ def process_gmail_alert_lead(lead, settings, db: Database, gemini: GeminiClient,
     return lead.status
 
 
+def _row_get(row, key: str, default=""):
+    try:
+        v = row[key]
+        return default if v is None else v
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def _website_for(row) -> str:
+    """Company website link for the compact Telegram line (never a Gmail/LinkedIn wrapper link)."""
+    dom = str(_row_get(row, "domain") or _row_get(row, "company_domain") or "").strip().lower()
+    dom = dom.replace("https://", "").replace("http://", "").strip("/")
+    blocked = ("linkedin.com", "lnkd.in", "indeed.com", "unstop.buzz", "mail.google.com")
+    if dom and "." in dom and " " not in dom and not any(b in dom for b in blocked):
+        return f"https://{dom}"
+    for key in ("application_link", "source_url"):
+        link = str(_row_get(row, key) or "").strip()
+        if link.startswith("http") and "mail.google.com" not in link:
+            return link
+    return ""
+
+
+def _founder_for(row) -> str:
+    name = str(_row_get(row, "contact_name") or "").strip()
+    role = str(_row_get(row, "contact_role") or "").strip()
+    if name and role and role.lower() not in ("unknown", "generic"):
+        return f"{name} ({role})"
+    return name or role or "team"
+
+
+def compact_sent_line(row, prefix: str = "Sent to the - ") -> str:
+    """One-line Telegram summary: 'Sent to the - [company, founder, website link]'. Never the email body."""
+    company = str(_row_get(row, "company") or "Unknown company").strip() or "Unknown company"
+    site = _website_for(row) or "no website on file"
+    return f"{prefix}{company}, {_founder_for(row)}, {site}"
+
+
+def choose_reason(row) -> str:
+    """One-line reason why this company was picked (shown in the daily Telegram list)."""
+    source = str(_row_get(row, "source") or "").strip()
+    lane = str(_row_get(row, "lane") or "").strip().lower()
+    role = str(_row_get(row, "role") or "").strip()
+    funded = int(_row_get(row, "funded") or 0)
+    fsum = str(_row_get(row, "funding_summary") or "").strip()
+    fstage = str(_row_get(row, "funding_stage") or "").strip()
+    reason = ""
+    if lane == "paste" or source == "linkedin":
+        reason = "you sent this LinkedIn hiring post"
+    elif source == "gmail-alert":
+        reason = "appeared in your Gmail job alert" + (f" ({role})" if role else "")
+    elif (source.startswith("rss:") and funded) or fstage in ("pre_seed", "seed", "series_a", "series_b_plus"):
+        detail = fsum or (f"{fstage.replace('_', ' ')} round" if fstage and fstage not in ("unknown", "none") else "funding announcement")
+        outlet = source.split(":", 1)[1] if ":" in source else ""
+        reason = f"raised funding: {detail}" + (f" ({outlet})" if outlet and outlet.lower() not in detail.lower() else "")
+    elif source.startswith("launch:"):
+        reason = f"product launch on {source.split(':', 1)[1]}"
+    elif source == "show-hn":
+        reason = "launched on Show HN"
+    elif source in ("remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "weworkremotely",
+                    "hiredoor", "bluesky", "hn-whohiring") or source.startswith("ats"):
+        reason = f"hiring post{(': ' + role) if role else ''} on {source}"
+    elif source == "yc":
+        reason = "YC startup directory" + (f" ({role})" if role else "")
+    elif source == "wellfound":
+        reason = "Wellfound startup" + (f" ({role})" if role else "")
+    elif source.startswith("rss:"):
+        reason = f"startup news on {source.split(':', 1)[1]}"
+    else:
+        reason = f"startup sourced from {source or 'cold list'}"
+    return " ".join(reason.split())[:160]
+
+
+def daily_company_list_text(rows) -> str:
+    """Group today's cold drafts by company -> one line per company with the one-line reason."""
+    groups: dict[str, dict] = {}
+    order: list[str] = []
+    for r in rows:
+        company = (str(_row_get(r, "company") or "") or "Unknown company").strip()
+        key = company.lower()
+        if key not in groups:
+            groups[key] = {"company": company, "reason": choose_reason(r), "emails": set()}
+            order.append(key)
+        g = groups[key]
+        g["emails"].add(str(_row_get(r, "contact_email") or "").lower() or f"row:{_row_get(r, 'id')}")
+        if g["reason"].startswith("startup sourced"):
+            g["reason"] = choose_reason(r)
+    if not order:
+        return ""
+    total_emails = sum(len(g["emails"]) for g in groups.values())
+    lines = [
+        f"📋 Today's list — {len(order)} compan{'y' if len(order) == 1 else 'ies'}, "
+        f"{total_emails} email(s) drafted (NOT sent yet):"
+    ]
+    for i, key in enumerate(order, 1):
+        g = groups[key]
+        n = len(g["emails"])
+        lines.append(f"{i}. {g['company']} — {g['reason']} ({n} email{'s' if n != 1 else ''})")
+    return "\n".join(lines)[:3900]
+
+
 def draft_notification_text(row, settings) -> str:
     from .review import resume_path_for_track
     track = row["resume_track"] or "ai"
@@ -346,18 +446,22 @@ def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
     after_rows = [r for r in db.list_leads(status="gmail_draft", limit=500) if r["id"] not in before_ids]
     after_rows.sort(key=lambda r: r["id"])
     out["gmail_drafts_created"] = len(after_rows)
+    today_rows = db.today_cold_drafted_rows()
+    out["companies_today"] = len({(str(r["company"] or "").strip().lower()) for r in today_rows})
+    out["emails_today"] = db.drafts_made_today()
+    out["daily_list"] = daily_company_list_text(today_rows)
 
     if send_notifications and settings.telegram_bot_token and settings.telegram_chat_id:
         from .telegram import TelegramBot
         bot = TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id)
+        # Telegram gets ONLY one-liners (company, founder, website) — never the full email body.
         if after_rows:
-            bot.send_text(
-                f"🌙 JobAuto daily drafts ready: {len(after_rows)} new Gmail draft(s) saved in Gmail → Drafts.\n"
-                f"Resume PDF attached on each — NOTHING sent. Review tonight and hit Send yourself.")
             for r in after_rows:
-                bot.send_text(draft_notification_text(r, settings))
+                bot.send_text(compact_sent_line(r))
         else:
             bot.send_text(
                 f"🌙 JobAuto daily run finished — 0 new Gmail drafts created this run "
                 f"(draft slots left today: {remaining}; candidates were filtered by remote/paid/scam/score rules).")
+        if out["daily_list"]:
+            bot.send_text(out["daily_list"])
     return out

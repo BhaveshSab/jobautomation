@@ -194,6 +194,9 @@ class Settings:
     followup_auto_send: bool = field(default_factory=lambda: _bool("FOLLOWUP_AUTO_SEND", True))
     followup_daily_cap: int = field(default_factory=lambda: _int("FOLLOWUP_DAILY_CAP", 10))
     followup_interval_minutes: int = field(default_factory=lambda: _int("FOLLOWUP_INTERVAL_MINUTES", 45))
+    # Days after the original email was sent when follow-up #1 / #2 go out automatically.
+    followup_day_1: int = field(default_factory=lambda: max(1, _int("FOLLOWUP_DAY_1", 4)))
+    followup_day_2: int = field(default_factory=lambda: max(1, _int("FOLLOWUP_DAY_2", 10)))
     send_delay_seconds: int = field(default_factory=lambda: _int("SEND_DELAY_SECONDS", 45))
     allow_accept_all_send: bool = field(default_factory=lambda: _bool("ALLOW_ACCEPT_ALL_SEND", False))
     allow_mx_only_send: bool = field(default_factory=lambda: _bool("ALLOW_MX_ONLY_SEND", False))
