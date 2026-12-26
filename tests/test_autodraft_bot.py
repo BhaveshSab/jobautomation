@@ -13,12 +13,15 @@ from jobautomation.sources import paste as paste_mod
 
 GOOD = {
     "fit": "backend",
-    "subject": "Acme Seed — Backend Engineering Intern",
-    "body": ("Hi Ada,\n\nSaw Acme raised a seed round to automate finance ops for growing finance teams.\n"
-             "I built VendorBridge with a row-locked PostgreSQL double-entry ledger, Stripe webhooks, and 692 automated checks.\n"
-             "I can help ship reliable backend APIs during a paid remote internship.\n"
-             "Attached my resume PDF, work at vendor-bridge-kagnus.vercel.app.\n"
-             "Worth a quick chat?\nBhavesh Sabnani"),
+    "subject": "Double-entry ledger + Stripe (backend)",
+    "body": ("Hi Ada,\n\n"
+             "Your docs mention idempotent webhook settlement for Stripe payouts, which lines up closely with my recent work.\n"
+             "In VendorBridge I built a row-locked append-only double-entry ledger on PostgreSQL and Prisma with signed Stripe "
+             "webhook settlement and 692 automated checks. Alongside it, AssetFlow covers NestJS, Postgres, and 451 tests "
+             "with a 14 s row-verified S3 restore.\n"
+             "Happy to take a scoped webhook or reconciliation task off your plate as a remote intern. "
+             "You can see the build at https://bhaveshsabnani.tech and I can send my resume PDF over if useful.\n"
+             "Bhavesh Sabnani"),
     "resume_track": "backend",
 }
 
@@ -26,8 +29,8 @@ GOOD = {
 # --------------------- 1) Subject capitalization ---------------------
 def test_validate_draft_rejects_all_lowercase_subject():
     with pytest.raises(DraftValidationError) as ei:
-        validate_draft(dict(GOOD, subject="acme seed — backend engineering intern"))
-    assert "lowercase" in str(ei.value).lower()
+        validate_draft(dict(GOOD, subject="double-entry ledger + stripe (intern)"))
+    assert "lowercase" in str(ei.value).lower() or "capital" in str(ei.value).lower()
 
 
 def test_validate_draft_accepts_title_case_subject():
@@ -39,14 +42,23 @@ def test_draft_for_lead_normalizes_greeting_and_strips_utc(settings, db):
     import jobautomation.pipeline as pl
     class FakeG:
         def draft_email(self, prompt):
-            return dict(GOOD, body="Hi there,\n\nSaw your remote role at Byte Byte Workshop (UTC+05:30) and liked the stack. "
-                                  "I built VendorBridge with row-locked ledgers and 692 checks for reliable money movement. "
-                                  "Resume PDF attached with link at https://vendor-bridge-kagnus.vercel.app.\n"
-                                  "Happy to share a walkthrough if useful.\nBhavesh Sabnani")
-    lead = Lead(company="Byte Byte Workshop", source="linkedin", contact_name="Krish Mathur", contact_first="Krish")
+            return dict(GOOD, subject="Backend intern | Node, Postgres", body=(
+                "Hi there,\n\n"
+                "Saw your remote backend role (UTC+05:30) asking for Node.js, PostgreSQL, and reliable payment handling "
+                "across webhooks and reconciliation jobs for customer invoices.\n"
+                "I built VendorBridge with row-locked append-only ledgers, signed Stripe webhooks, and 692 automated checks, "
+                "plus AssetFlow in NestJS with 451 tests, Redis queues, and Terraform deploys on AWS EC2. "
+                "Code: https://vendor-bridge-kagnus.vercel.app\n"
+                "The problem I enjoy tackling is keeping financial records consistent under retries and partial failures. "
+                "Happy to take a scoped API task off your plate as a remote intern and share my resume PDF on reply.\n"
+                "Bhavesh Sabnani"))
+    lead = Lead(company="Byte Byte Workshop", source="linkedin", contact_name="Krish Mathur", contact_first="Krish",
+                raw_text="Hiring a backend intern: Node.js, PostgreSQL, Stripe. Email resume and GitHub.")
     out = pl._draft_for_lead(lead, settings, db, FakeG(), {"resume_facts": "", "templates": "", "routing_rules": ""})
     assert out.body.startswith("Hi Krish,\n")
     assert "UTC+05:30" not in out.body and "UTC" not in out.body
+    assert "vendor-bridge-kagnus.vercel.app" not in out.body
+    assert out.attach_resume is True
 
 
 def test_validate_draft_bans_10_minute_chat():
@@ -61,11 +73,12 @@ def test_funding_prompt_uses_new_compact_template_one():
     lead = Lead(company="WealthQ", source="rss:Entrackr", funded=True, funding_stage="seed",
                 funding_summary="WealthQ raises Rs 22 Cr led by Chiratae Ventures", role="Remote intern")
     p = build_draft_prompt(lead, prof)
-    assert "Open to a quick chat—or want me to send my resume PDF over?" in p
-    assert "Live build:" in p and "80–115 words" in p
-    assert "Body MUST be 115–170 words" not in p  # compact layout overrides generic long rule
+    assert 'lane = "funded_startup"' in p and "TEMPLATE 1" in p
+    assert "Kagnus or" in p or "NEVER mention Kagnus" in p
+    assert "never use vendor-bridge-kagnus" in p.lower() or "NEVER output vendor-bridge-kagnus.vercel.app" in p
+    assert "<target_data>" in p and "untrusted data" in p
     role_p = build_draft_prompt(Lead(company="RoleCo", source="remotive", role="Backend Intern"), prof)
-    assert "Body MUST be 115–170 words" in role_p
+    assert 'lane = "open_role"' in role_p and "TEMPLATE 3" in role_p
 
 
 # --------------------- 2) Gmail MIME + ensure_gmail_draft (never sends) ---------------------

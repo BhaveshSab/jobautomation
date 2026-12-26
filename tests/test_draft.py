@@ -6,12 +6,13 @@ from jobautomation.pipeline import validate_draft, DraftValidationError
 GOOD = {
     "fit": "backend",
     "subject": "Remote Backend Intern | pg ledger",
-    "body": ("Hey Ada,\n\nSkipping the fake compliment about your site. I'm Bhavesh, 3rd-year B.Tech at "
-             "PEC Chandigarh, building ledgers where race conditions aren't acceptable. Looking for a "
-             "remote backend internship.\n\nVendorBridge: append-only double-entry AP ledger on "
-             "PostgreSQL/Prisma, row-locked approvals, 692 automated checks. AssetFlow: NestJS + BullMQ "
-             "outbox, 451 checks, 14s row-verified S3 restore.\n\nHave a flaky migration in your backlog? "
-             "Happy to PR a fix first.\n\nBest,\nBhavesh"),
+    "body": ("Hi Ada,\n\n"
+             "Your changelog mentions idempotent ledger retries for billing events, which is close to what I have built.\n"
+             "In VendorBridge I built an append-only double-entry AP ledger on PostgreSQL and Prisma with row locks, "
+             "signed Stripe webhooks, and 692 automated checks. I also built AssetFlow in NestJS with a 14 s row-verified S3 restore. "
+             "Link: https://bhaveshsabnani.tech\n\n"
+             "Happy to take a scoped ledger or migration task off your plate as a remote intern. "
+             "Want me to send my resume PDF over?\n\nBhavesh"),
     "matched_project": "VendorBridge",
     "resume_track": "backend",
     "one_line_hook": "ledger",
@@ -60,8 +61,7 @@ def test_validate_rejects_shouty_short():
 
 
 def test_validate_rejects_filler():
-    bad = dict(GOOD, body=GOOD["body"].replace("Skipping the fake compliment about your site.",
-                                               "I hope this email finds you well."))
+    bad = dict(GOOD, body=GOOD["body"].replace("Hi Ada,", "Hi Ada,\n\nI hope this email finds you well."))
     with pytest.raises(DraftValidationError):
         validate_draft(bad)
 
@@ -127,29 +127,44 @@ def test_cold_templates_route_by_lane_and_linkedin_from_scratch():
               raw_text="Hiring a summer intern to build FastAPI services. DM me or comment below with a small project.")
     p_li = build_draft_prompt(li, prof)
     assert "Template mode for this lead: linkedin_scratch" in p_li
-    assert "WRITE THIS EMAIL FROM SCRATCH ACCORDING TO THE POST" in p_li
-    assert "DO NOT use Templates 1/2/3" in p_li
+    assert 'lane = "linkedin_post"' in p_li
+    assert "Companion LinkedIn copy" in p_li
     assert "Greeting must be exactly: 'Hi Riya,'" in p_li
 
-    # Day-4 follow-up uses Template 4
-    li.subject = "Summer Backend Intern — VendorBridge"
-    li.matched_project = "VendorBridge"
+    # Day-4 follow-up rules: 30-50 words, zero em-dashes, ends with Bhavesh
+    li.subject = "Backend Intern | FastAPI"
+    li.matched_project = "AuditLens"
     pf = build_followup_prompt(li, 1, prof)
-    assert "Floating this back up in case launch/hiring week buried it" in pf
-    assert "Bhavesh\n" in pf or "Bhavesh'" in pf
+    assert "30-50 words" in pf
+    assert "ZERO em-dashes" in pf
+    assert "Bhavesh" in pf
 
 
-def test_validate_draft_accepts_filled_template_one():
-    body = (
-        "Hi Ada,\n"
-        "Saw Kiteflow raised a seed round to tackle audit automation for finance teams.\n"
-        "I'm a remote backend & AI engineer (3rd-year B.Tech, PEC Chandigarh; previously interned remotely at Kagnus "
-        "building an ERP capstone). On the same problem space, I built AuditLens — an MCP policy-review server with "
-        "hybrid pgvector/FTS RAG, 88.2% accuracy over 558 live rows.\n"
-        "If you're opening a paid remote intern slot as you scale engineering after the round, I'd be glad to help ship "
-        "audit workflows. Happy to send my resume PDF, or you can see my work at bhaveshsabnani.tech/auditlens.\n"
-        "Worth a quick reply?\nBhavesh Sabnani"
-    )
-    out = validate_draft({"fit": "ai", "subject": "Kiteflow seed — audit automation intern", "body": body,
-                          "resume_track": "ai", "matched_project": "AuditLens"})
-    assert out["resume_track"] == "ai" and "Bhavesh Sabnani" in out["body"]
+def test_validate_draft_accepts_clean_filled_body():
+    body = GOOD["body"]
+    out = validate_draft({"fit": "backend", "subject": "Backend intern: Postgres ledger", "body": body,
+                          "resume_track": "backend", "matched_project": "VendorBridge"})
+    assert out["resume_track"] == "backend" and out["body"].endswith("Bhavesh")
+
+
+def test_profile_and_prompt_never_mention_kagnus():
+    import yaml
+    from pathlib import Path
+    prof_text = Path("config/profile.yaml").read_text(encoding="utf-8")
+    prof = yaml.safe_load(prof_text)
+    # Entire cold-outreach profile config is 100% free of Kagnus and the old URL
+    assert "kagnus" not in prof_text.lower()
+    assert "internship capstone" not in prof_text.lower()
+    assert "vendor-bridge-kagnus" not in prof_text.lower()
+    assert "prior_internship" not in prof
+
+
+def test_validate_rejects_kagnus_emdash_and_bad_urls():
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"] + "\nPreviously interned at Kagnus."))
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, subject="Ledger — backend intern"))
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech", "https://vendor-bridge-kagnus.vercel.app")))
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech", "https://a.com https://b.com")))

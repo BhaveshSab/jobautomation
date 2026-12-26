@@ -1,119 +1,102 @@
 # ============================================================================
-# Bhavesh Sabnani — candidate profile used by the drafting engine.
-# Numbers match the Dec 25 versions (the newer resume facts). If your PDFs
-# change, UPDATE THIS FILE so the email matches the attachment.
+# Bhavesh Sabnani — verified candidate profile used by the drafting engine.
+# Hard truth rules: GenAI (RAG, MCP, vector DBs, agentic workflows, n8n) ONLY.
+# Present projects purely as shipped engineering work; use only the clean URLs listed below.
 # ============================================================================
 candidate:
   name: "Bhavesh Sabnani"
   sign_off: "Bhavesh"
-  college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (graduating May 2028, GPA 7.69/10)"
-  prior_internship: "Full Stack Developer Intern at Kagnus Engineering Network (remote, Oct-Nov 2026)"
+  college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (UTC+05:30)"
   links:
-    - "bhaveshsabnani.tech"
-    - "github.com/BhaveshSab"
-    - "vendor-bridge-kagnus.vercel.app"
-    - "bhaveshsabnani.tech/auditlens"
+    - "https://bhaveshsabnani.tech"
+    - "https://bhaveshsabnani.tech/assetflow"
+    - "https://github.com/BhaveshSab/auditlens"
+    - "https://github.com/BhaveshSab/cuebolt"
+    - "https://github.com/BhaveshSab"
   certifications:
-    - "Microsoft Certified SQL AI Developer (DP-800)"
-    - "Redis Associate Developer"
-    - "Oracle Agentic AI Foundations Associate"
-    - "NPTEL Modern C++ Elite (Top 5% of 26,183)"
+    - "Oracle Agentic AI Foundations Associate (95%)"
+    - "Redis Associate Developer (JS)"
     - "250+ LeetCode (C++)"
 
 resume_facts: |
-  CANDIDATE PROFILE:
-  - Name: Bhavesh Sabnani (sign off as "Bhavesh")
-  - College: 3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (graduating May 2028, GPA 7.69/10)
-  - Prior Internship: Full Stack Developer Intern at Kagnus Engineering Network (remote, Oct-Nov 2026)
-  - Certifications: Microsoft Certified SQL AI Developer (DP-800), Redis Associate Developer, Oracle Agentic AI Foundations Associate, NPTEL Modern C++ Elite (Top 5% of 26,183), 250+ LeetCode (C++)
-  - Links: bhaveshsabnani.tech | github.com/BhaveshSab | vendor-bridge-kagnus.vercel.app | bhaveshsabnani.tech/auditlens
+  VERIFIED CANDIDATE FACTS (never invent anything beyond these):
+  - Bhavesh Sabnani: 3rd-year B.Tech Electrical Engineering student at Punjab Engineering College (PEC) Chandigarh.
+  - Seeking remote-only SWE / Backend / Full-Stack / GenAI / IoT internships compatible with India time (say "remote intern" once; do NOT write timezone offsets like UTC+05:30 in the email).
+  - Stack: C++, Python, JS/TS, React/Next.js, Node/Express/NestJS, FastAPI, WebSockets, REST APIs, PostgreSQL, Prisma, Redis, Docker, AWS EC2, Git/GitHub Actions, RAG, MCP, vector DBs, n8n.
+  - Hard truth rule: GenAI (RAG, MCP, vector DBs, agentic workflows, n8n) ONLY. Never claim traditional ML, model training, fine-tuning, PyTorch/TensorFlow/scikit-learn, computer vision, OpenCV, OCR, or audio/video pipeline engineering.
 
-  AI / AGENT PROJECTS (pick for AI, LLM, voice, guardrail, eval, or agent startups):
-  - AuditLens: MCP server (6 read-only tools) + hybrid PostgreSQL FTS/pgvector RAG over 65 policy clauses, refusal gate, claim-level verbatim citations, 88.2% accuracy (558 live rows), $0.00169/finding, 0 wrong non-refusals across 153 prompt-injection rows (bhaveshsabnani.tech/auditlens)
-  - Cuebolt: concurrent WebRTC agent (Deepgram + DeepSeek) with intent/UI fencing, 929 ms p95 TTFC, 19.0% faster across 30 paired trials, and 3 queued clicks fenced mid-stream (0 stray clicks)
+  VERIFIED PROJECTS & EXACT URLS (use ONLY these URLs, never invent others):
+  - VendorBridge — https://bhaveshsabnani.tech
+    Node.js/Express 5 + PostgreSQL/Prisma + React 19 ERP with a row-locked append-only double-entry ledger, signed Stripe webhook settlement, and 692 automated checks.
+    (Best for: Node/Express, React, Postgres, Redis, transactional integrity, fintech/B2B SaaS, full-stack.)
+  - AssetFlow — https://bhaveshsabnani.tech/assetflow
+    NestJS + PostgreSQL asset/maintenance ERP deployed with Terraform on AWS EC2, 451 tests, and a 14 s row-verified S3 restore.
+    (Best for: NestJS, TypeScript, DevOps/Terraform/AWS, observability, ERP/SaaS.)
+  - AuditLens — https://github.com/BhaveshSab/auditlens
+    FastAPI-based audit investigation platform (with MCP read-only tools and PostgreSQL/pgvector RAG retrieval with verbatim citations).
+    (Best for: Python, FastAPI, PostgreSQL, RAG/MCP/GenAI, audit/compliance/evaluation workflows, fintech/legal AI.)
+  - Cuebolt — https://github.com/BhaveshSab/cuebolt
+    TypeScript computer-use AI agent with concurrent async agent loops and intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks (929 ms p95 time-to-first-command).
+    (Best for: AI agents, LLM tool use, automation, agentic workflows.)
+  - Smart Energy Monitor (EE minor project — no public URL, describe without a link or link portfolio):
+    ESP32 + PZEM-004T metering, live MQTT telemetry, relay overload protection.
+    (Best for: IoT, smart appliances, energy/cleantech, embedded + MQTT backend.)
 
-  BACKEND / ERP PROJECTS (pick for SaaS, fintech, B2B, data, sync, devtool, or backend roles):
-  - VendorBridge ERP (Kagnus remote internship): Node.js/Express 5, 66 REST endpoints (100 HTTP handlers in AssetFlow's 18 controllers), append-only double-entry AP ledger on 25-model PostgreSQL/Prisma schema, fixed-point DECIMAL(14,2) half-up rounding, SELECT ... FOR UPDATE row locks, idempotent document generation, fail-open Redis rate limiting, 692 automated checks (vendor-bridge-kagnus.vercel.app)
-  - AssetFlow: NestJS, PostgreSQL, Prisma, Redis, BullMQ transactional outbox, Docker Compose, Nginx, 451 Jest/Vitest checks, 12-job GitHub Actions CI, k6 p95 35.4 ms at 25 VUs (github.com/BhaveshSab/assetflow)
+  SUPPORTING PROOF (use at most 1 briefly when relevant):
+  - Oracle Agentic AI Foundations Associate (95%) | Redis Associate Developer (JS) | 250+ LeetCode (C++)
 
-  DEVOPS / CLOUD / INFRA PROJECTS (pick for DevOps, SRE, cloud, platform, infra, CI/CD roles):
-  - AssetFlow Infrastructure: 14-service Docker Compose stack on AWS EC2 (t3.micro, Ubuntu 24.04, IMDSv2) behind Nginx + Let's Encrypt TLS, Terraform for EC2/security groups/Elastic IP/S3/IAM (validated in CI), Prometheus + Alertmanager + Grafana with 18 alert rules and /api/metrics gate, nightly pg_dump to SSE-S3 versioned bucket with SHA-256 checksums + weekly restore verification (RTO 8 s local / 14 s from S3 row-by-row verified), 48 s automatic rollback on failed deploy, 39.4 min full host rebuild, k6 load tests (4,392 requests at 25 VUs, 0.00% errors, ~35 req/s CPU plateau), 12-job GitHub Actions pipeline (shellcheck, image builds, restore drills, capacity runs) (github.com/BhaveshSab/assetflow)
-  - VendorBridge deployment (Kagnus internship): Express API deployed as single Vercel serverless function with Neon PostgreSQL (15 Prisma migrations at build time), Upstash/Redis rate limiting with PostgreSQL fallback (vendor-bridge-kagnus.vercel.app)
-
-  FRONTEND / UI PROJECTS (pick for Frontend, React, TypeScript UI, web-engineering roles):
-  - VendorBridge ERP UI (Kagnus remote internship): React 19, TypeScript, Vite 7, Tailwind CSS 4, React Router 7, TanStack Query, Framer Motion — 23-route SPA with route-level code splitting, role-gated route guards for 4 roles, shared UI kit (Modal, Tabs, Pagination, Skeletons, toasts), dependency-free SVG donut/bar charts, 76-check and 106-check Chromium suites plus 21-check Checkout and 49-check notification suites, tsc -b + Vite build gating Vercel deploy (vendor-bridge-kagnus.vercel.app)
-  - AssetFlow UI: React 18 + strict TypeScript, 17 React.lazy views across 3 role dashboards, 146 kB first load (charts 99 kB gzip and QR scanner 111 kB gzip split into on-demand chunks), light/dark token themes with no flash, focus-trapping Dialog + WAI-ARIA 1.2 combobox (contrast > 4.5:1), 128 Vitest + Testing Library tests (github.com/BhaveshSab/assetflow)
-  - Cuebolt client: React 19/TypeScript client streaming live screen + audio over WebRTC with latest-frame backpressure and intent/UI fencing (3 queued clicks fenced mid-stream, 0 stray clicks)
-
-  HARDWARE + TELEMETRY PROJECT (add as 3rd bullet ONLY for hardware-AI, robotics, EV, energy, or IoT startups):
-  - Smart energy monitor (EE minor project): ESP32 + PZEM-004T 230V AC metering, live MQTT telemetry, relay overload protection
-
-
-  PROJECT ONE-LINER LIBRARY (use these exact, verified one-liners for {{matched_project_one_liner}} — never invent metrics):
-  - AuditLens: "an MCP policy-review server (6 read-only tools) with hybrid pgvector/FTS RAG, 88.2% accuracy over 558 live rows, and 0 wrong non-refusals across 153 prompt-injection rows" (link: bhaveshsabnani.tech/auditlens; resume_track=ai)
-  - Cuebolt: "a concurrent WebRTC computer-use agent (DeepSeek + Deepgram) with 929 ms p95 time-to-first-command and intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks" (link: github.com/BhaveshSab; resume_track=ai)
-  - VendorBridge (backend): "a Node.js/Express 5 + PostgreSQL/Prisma ERP with a row-locked append-only double-entry ledger, signed Stripe webhook settlement, and 692 automated checks, shipped during my remote Kagnus internship" (link: vendor-bridge-kagnus.vercel.app; resume_track=backend)
-  - AssetFlow (backend): "a NestJS + PostgreSQL/Redis/BullMQ platform with transactional outbox, row-locked booking rules, 451 Jest/Vitest checks, and 12-job GitHub Actions CI" (link: github.com/BhaveshSab/assetflow; resume_track=backend)
-  - AssetFlow infra (devops): "a 14-service Docker Compose stack on AWS EC2 provisioned with Terraform, monitored with Prometheus/Grafana across 18 alert rules, with 14 s row-verified S3 restores and 48 s automatic deploy rollbacks" (link: github.com/BhaveshSab/assetflow; resume_track=devops)
-  - VendorBridge UI (frontend): "a 23-route React 19 + TypeScript ERP SPA with code-split routes, role-gated guards, and 76/106-check Chromium test suites, shipped over 4 weeks at Kagnus" (link: vendor-bridge-kagnus.vercel.app; resume_track=frontend)
-  - AssetFlow UI (frontend): "a React 18 + strict TypeScript app with 17 lazy-loaded views on a 146 kB first load, WAI-ARIA components, and 128 Vitest + Testing Library tests" (link: github.com/BhaveshSab/assetflow; resume_track=frontend)
+  ROLE-BASED PROJECT PAIRINGS (default = 2 projects, always lead with the first):
+  - General backend / SaaS / DevOps / infra: AssetFlow (lead) + VendorBridge
+  - Full-Stack (Frontend / Backend): VendorBridge (lead) + AssetFlow
+  - Fintech / payments / billing / ledger / transactional data: VendorBridge (lead) + AssetFlow
+  - Full-Stack + AI (hybrid): AssetFlow (lead) + AuditLens (or Cuebolt when agentic)
+  - AI / GenAI / Agent roles: Cuebolt (lead) + AuditLens
+  - IoT / hardware / energy: Smart Energy Monitor (lead) + AssetFlow
+  - 1-project exception: only drop to 1 project when a role is so narrow a second project adds zero signal.
 
 templates: |
-  --- TEMPLATE 1: Recently Funded Startup (Inc42 / YourStory / Funding RSS) ---
-  Subject: {{company}} {{round}} — {{short_relevant_hook}} (proper Title Case, e.g. WealthQ Seed — Backend Engineering Intern)
-  Hi {{first_name}},
-  Saw {{company}}'s {{round_amount}} round led by {{lead_investor}} to {{specific_problem_or_mission_from_site}}.
-  I'm a 3rd-year EE student at PEC Chandigarh (previously a remote backend intern at Kagnus). For similar {{relevant_problem_quality}}, I built {{matched_project_name}}—{{matched_project_one_liner}}.
-  If you're opening a paid remote intern slot as engineering scales, I'd love to help ship {{concrete_area_they_need}}. Live build: {{single_link_full_https}}
-  Open to a quick chat—or want me to send my resume PDF over?
-  Bhavesh Sabnani
+  --- TEMPLATE 1: Recently Funded Startup (funding lane) ---
+  Cold lane mode: funded_startup. NEVER recite a press-release line or investor list.
+  - Open with ONE concrete product/docs/GitHub/founder detail from <target_data>; mention the round casually in 2-4 words ("after the seed round", "post-seed").
+  - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to engineering problem + 2 matched projects (lead 25-35 words + second 12-20 words), DROP the Week-1 task line completely. Body 80-115 words (ceiling 125).
+  - Default (product/docs detail available): 2 matched projects + grounded humble Week-1 line ("Happy to take something scoped like <task tied to their docs> off your plate as a remote intern."). Body 95-140 words (ceiling 150).
+  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). Exactly 1 portfolio/project URL (https://bhaveshsabnani.tech preferred for VendorBridge).
 
-  --- TEMPLATE 2: Product Hunt / Show HN Launch (Founders Watching Their Inbox) ---
-  Subject: {{company}} launch — {{specific_feature_or_angle}} (keep <=50 chars)
-  Hi {{first_name}},
-  Just checked out {{company}}'s {{platform}} launch — {{one_specific_detail_you_actually_read_on_the_page}}.
-  I recently built {{matched_project_name}} ({{matched_project_one_liner}}), and I love working on fast-moving early products. I'm available for a paid remote SWE/AI internship overlapping with your team.
-  If an extra pair of hands on {{specific_stack_or_feature}} would help post-launch, happy to share my resume—live demos and code are on {{single_link}}.
-  Bhavesh Sabnani
+  --- TEMPLATE 2: Product Hunt / Show HN Launch (launch lane) ---
+  Cold lane mode: product_launch. Open with a specific feature/stack detail from their launch/docs inside <target_data>.
+  - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), optional humble Week-1 line when grounded.
+  - Say "remote intern" once (no "paid"). 1 URL. attach_resume=false. Body 95-140 words (ceiling 150).
 
-  --- TEMPLATE 3: Open Remote Role (HN Who's Hiring / ATS / Job Boards) ---
-  Subject: {{role_short}} intern — {{matched_project_name}}
-  Hi {{first_name}},
-  Saw {{company}} is hiring for {{role_from_post}} ({{specific_stack_or_requirement_from_post}}).
-  Two things directly relevant:
-  {{matched_project_name}}: {{matched_project_one_liner}}
-  Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks.
-  Comfortable working remotely from India alongside college. You can see my code and demos at {{single_link}}.
-  My resume PDF is attached—happy to walk through any of these projects if that helps.
-  Bhavesh Sabnani
+  --- TEMPLATE 3: Open Remote Role (open_role lane: HN Who's Hiring, ATS, job boards, Gmail job alerts) ---
+  Cold lane mode: open_role. Reference exact stack/requirements from the role post in <target_data>.
+  - Match verified requirements only; stay honest about missing bonus items (never claim OpenCV/OCR/ML).
+  - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), 1 humble Week-1 line if grounded.
+  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 1 URL. attach_resume=false. Body 95-140 words (ceiling 150).
+
+  --- LINKEDIN POST REPLY (linkedin_post lane) ---
+  Write from scratch per the post (never reuse cold templates). Follow section 4 of the drafting system prompt: poster type (peer builder vs crisp HR), answer EVERY screening question concretely, obey attachment/GitHub asks, attach_resume=true when post asks for resume, <=50 char subject with zero em-dashes and no internal project names, 80-145 words (max 160 for screening question / HR stack), companion linkedin_comment, linkedin_dm (60-100 words with portfolio + GitHub URLs) and linkedin_connect_note (<=280 chars).
 
 followup_templates: |
-  --- TEMPLATE 4: Day-4 Follow-Up (Same Thread, Reply Style) ---
-  Hi {{first_name}},
-  Floating this back up in case launch/hiring week buried it—still keen to contribute remotely to {{specific_feature_or_area}} at {{company}}.
-  No worries if timing isn't right; if it is, happy to send a short breakdown of {{matched_project_name}} or my resume.
+  Day-4 / Day-10 follow-ups (plain text reply, 30-50 words, casual, zero guilt-tripping, zero em-dashes, ends with Bhavesh):
+  Hi <First>,
+  Quick follow-up on my note about <specific feature/role/problem from original email>. I would still love to help with <scoped task> as a remote intern. Happy to share my resume or a short project walkthrough if useful.
   Bhavesh
-
-  --- Day-10 Follow-Up (stage 2, close-the-loop, if needed) ---
-  Hi {{first_name}},
-  Closing the loop on my note from last week — no worries if timing isn't right for {{company}} right now. Wishing you and the product a great run ahead.
-  Bhavesh
+  (Day 10 close-the-loop variant: same 30-50 word budget, polite close, wish them luck with <specific product area>, zero guilt-tripping, sign off Bhavesh.)
 
 routing_rules: |
-  ROUTING & QUALITY RULES (the model must obey all of these):
-  1. Choose "resume_track" from Bhavesh's 4 tailored resumes (the matching PDF is attached automatically on approval):
-     - "ai" (fit="ai"): AI/LLM/agent/RAG/evals/MCP/voice roles & AI startups -> AuditLens or Cuebolt one-liner.
-     - "backend" (fit="backend"): backend/API/Node/NestJS/Python/fintech/ERP/databases roles & B2B SaaS -> VendorBridge or AssetFlow backend one-liner.
-     - "devops" (fit="devops"): DevOps/SRE/cloud/platform/infra/CI-CD/Docker/AWS roles & infra startups -> AssetFlow infra one-liner.
-     - "frontend" (fit="frontend"): frontend/React/TypeScript/UI/web-engineering roles -> VendorBridge UI or AssetFlow UI one-liner.
-  2. Use the exact cold template assigned for the lead's lane (Template 1 = funding RSS; Template 2 = Product Hunt / Show HN; Template 3 = HN Who's Hiring / ATS / job boards). Do not mix template structures.
-  3. LinkedIn posts are NOT templated: for LinkedIn post leads, write the email from scratch according to that specific post's content and ask.
-  4. TONE & HONESTY HARD RULES:
-     - Never use fake praise like "Congrats on the funding!" or "I was amazed". Ground every claim (funding round amount/stage, launch detail, posted role, metrics) in the provided context/facts — never invent a round, feature, customer, or number.
-     - NEVER claim traditional ML model-training experience (position AI work as LLM apps, RAG, MCP, agents, evaluation).
-     - Keep the Kagnus ERP internship phrasing from the templates ("previously interned remotely at Kagnus building an ERP capstone" in T1; "Kagnus (Oct 2026 remote intern): shipped a full-stack ERP capstone over 4 weeks." in T3). Do not add invented client names.
-     - Plain text only (plain line breaks as in templates are fine, NO markdown bold/bullets), 1 link maximum in body (the {{single_link}}). Template 1 (funded startups) MUST stay compact (~80–115 words, exact single-newline 6-line layout of Template 1 — do NOT stretch it to 10–14 lines). Templates 2/3 and LinkedIn posts use 115–170 words across 10–14 short lines (blank lines between short paragraphs). First line after the greeting must hook with the specific round/product/post detail — never generic praise or filler.
-     - Subject under 50 characters (max 58), in proper Title Case / natural capitalization: ALWAYS capitalize the first letter, company name, project names, and role keywords (e.g. "Backend Engineering Intern", "Seed") — NEVER write an all-lowercase subject. No "Re:", no exclamation marks, no ALL-CAPS words. For Template 2, hard cap <=50 characters.
-     - Cold email sign-off is exactly "Bhavesh Sabnani" with no footer links. Day-4 follow-up sign-off is "Bhavesh".
-     - If the company/post doesn't look like a genuine remote, paid internship/hire signal, return fit="skip".
-  5. Output STRICT JSON with keys: fit, subject, body, matched_project, resume_track (ai|backend|devops|frontend), one_line_hook, reason.
+  1. resume_track must be one of ai, backend, devops, frontend (used for resume routing when a PDF is attached on LinkedIn posts):
+     - "ai": AI / LLM / agent / RAG / evals / MCP / GenAI roles or AI startups
+     - "backend": backend / API / fintech / payments / ERP / database roles or B2B SaaS
+     - "devops": DevOps / SRE / cloud / platform / infra / CI-CD roles
+     - "frontend": frontend / React / TypeScript UI roles
+  2. NEVER mention any prior internship employer or capstone labels. Present VendorBridge purely as a shipped engineering project.
+  3. Use ONLY clean verified URLs below (no other domains):
+     - https://bhaveshsabnani.tech (VendorBridge / portfolio)
+     - https://bhaveshsabnani.tech/assetflow (AssetFlow)
+     - https://github.com/BhaveshSab/auditlens (AuditLens)
+     - https://github.com/BhaveshSab/cuebolt (Cuebolt)
+     - https://github.com/BhaveshSab (GitHub profile, for posts asking for GitHub)
+  4. Subjects: capital first letter (sentence case or Title Case, NEVER all-lowercase), no em-dashes, no exclamation marks, no fake Re:/Fwd:, no "Quick question", no "opportunity", no press-release funding amounts/investor names, and never internal project names (VendorBridge, AssetFlow, AuditLens, CueBolt, ERP) in the subject.
+  5. Zero em-dashes (—) anywhere in subject or body. Plain text only (no **bold**, no HTML). No placeholders ([Insert...], {{...}}, TBD). Never mention UTC offsets. Never use banned AI filler phrases (see system prompt list). Do not use the word "LinkedIn" in cold lanes (only in linkedin_post lane).
+  6. Sign-off: end strictly with "Bhavesh" or "Bhavesh Sabnani". Greeting: "Hi <First>," when contact/poster first name is known, else "Hi team,".
+  7. Output fit="skip" (with empty subject/body) if the post/company fails the scam / paid-program / unpaid / non-software legitimacy check.

@@ -42,6 +42,51 @@ KEY_HUNTER_VERIFY = "verify"
 
 
 # ------------------------- site fetch -------------------------
+def _pick_technical_page_url(homepage_html: str, base_url: str) -> str:
+    """Find ONE technical/product link from homepage HTML (or markdown): /docs, /changelog, GitHub repo, /api, /blog, /careers.
+
+    Priority: /docs > /changelog > github repo > /api > /blog > /careers. Skips our own portfolio/GitHub links.
+    """
+    if not homepage_html:
+        return ""
+    from urllib.parse import urljoin, urlsplit, urlunsplit
+    base_host = (urlsplit(base_url).hostname or "").lower().lstrip("www.")
+    candidates: list[tuple[int, str]] = []
+    raw_links = re.findall(r'href=["\']([^"\']+)["\']', homepage_html, flags=re.I)
+    raw_links += re.findall(r'\]\((https?://[^)\s]+)\)', homepage_html)
+    for raw in raw_links:
+        u = urljoin(base_url.rstrip("/") + "/", raw.strip())
+        sp = urlsplit(u)
+        scheme_host = (sp.hostname or "").lower().lstrip("www.")
+        if not scheme_host or scheme_host == "bhaveshsabnani.tech" or (scheme_host == "github.com" and "bhaveshsab" in sp.path.lower()):
+            continue
+        clean = urlunsplit((sp.scheme or "https", sp.netloc, sp.path.rstrip("/"), "", ""))
+        if not clean:
+            continue
+        path_l = sp.path.lower().rstrip("/")
+        score = 0
+        if re.search(r"/(docs|documentation)(/|$)", path_l):
+            score = 100
+        elif re.search(r"/changelog(/|$)", path_l):
+            score = 90
+        elif scheme_host == "github.com":
+            parts = [p for p in sp.path.split("/") if p]
+            if len(parts) == 2 and parts[0].lower() not in ("features", "topics", "collections", "marketplace", "login"):
+                score = 85
+        elif re.search(r"/(api|reference)(/|$)", path_l):
+            score = 75
+        elif scheme_host == base_host and re.search(r"/blog(/|$)", path_l):
+            score = 40
+        elif scheme_host == base_host and re.search(r"/careers(/|$)", path_l):
+            score = 30
+        if score and all(c[1] != clean for c in candidates):
+            candidates.append((score, clean))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda x: -x[0])
+    return candidates[0][1]
+
+
 def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None = None) -> tuple[str, dict]:
     """Fetch homepage (+ about/team/careers) text + mailto/inline emails (direct HTTP then Jina fallback)."""
     raw = (domain_or_url or "").strip()
@@ -61,6 +106,8 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
     hard_failures = 0
     homepage_ok = False
     pages_fetched = 0
+    tech_url = ""
+    tech_snippet = ""
     jina_key = getattr(settings, "jina_api_key", "")
 
     def _add_html(raw_html: str):
@@ -83,6 +130,8 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
         try:
             r = http.get(target, timeout=12, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
             if r.status_code == 200 and len(r.text or "") > 80:
+                if path == "" and not tech_url:
+                    tech_url = _pick_technical_page_url(r.text, base_url)
                 _add_html(r.text)
                 if path == "":
                     homepage_ok = True
@@ -102,6 +151,8 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
                     headers["Authorization"] = f"Bearer {jina_key}"
                 jr = http.get(f"https://r.jina.ai/{target}", headers=headers, timeout=12)
                 if jr.status_code == 200 and len(jr.text or "") > 100:
+                    if path == "" and not tech_url:
+                        tech_url = _pick_technical_page_url(jr.text, base_url)
                     chunks.append(jr.text[:4000])
                     for e in extract_emails(jr.text)[:10]:
                         if e not in emails:
@@ -112,12 +163,41 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
             except Exception as e:  # noqa: BLE001
                 log.info("jina fetch failed for %s: %s", target, type(e).__name__)
 
+    # Fetch ONE technical/product page (docs / changelog / GitHub repo / API / blog / careers) for real personalization.
+    if tech_url:
+        got_tech = False
+        try:
+            tr = http.get(tech_url, timeout=12, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+            if tr.status_code == 200 and len(tr.text or "") > 80:
+                raw_txt = tr.text if "<html" not in tr.text[:500].lower() else strip_html(tr.text)
+                if tech_url.lower().startswith("https://github.com/") and not tech_url.endswith(".md"):
+                    # GitHub repo HTML contains nav noise; strip_html output is still informative, trimmed cleanly
+                    pass
+                tech_snippet = re.sub(r"\s+", " ", raw_txt or "").strip()[:2400]
+                got_tech = bool(tech_snippet)
+        except Exception as e:  # noqa: BLE001
+            log.info("technical page fetch failed %s: %s", tech_url, type(e).__name__)
+        if not got_tech:
+            try:
+                headers = {"X-Return-Format": "text"}
+                if jina_key:
+                    headers["Authorization"] = f"Bearer {jina_key}"
+                jr = http.get(f"https://r.jina.ai/{tech_url}", headers=headers, timeout=15)
+                if jr.status_code == 200 and len(jr.text or "") > 80:
+                    tech_snippet = jr.text.strip()[:2400]
+            except Exception as e:  # noqa: BLE001
+                log.info("jina technical page fetch failed %s: %s", tech_url, type(e).__name__)
+
     text = "\n\n".join(chunks)[:12000]
+    if tech_snippet:
+        text += f"\n\nTechnical page ({tech_url}):\n{tech_snippet}"
+    text = text[:16000]
     ok = bool(text.strip())
     transient = (not ok) and transient_failures > 0 and hard_failures == 0
     return text, {
         "ok": ok, "transient": transient, "homepage_ok": homepage_ok,
         "pages_fetched": pages_fetched, "emails": emails[:15],
+        "tech_url": tech_url if tech_snippet else "", "tech_snippet": tech_snippet,
     }
 
 

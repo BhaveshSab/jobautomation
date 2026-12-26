@@ -271,21 +271,32 @@ def process_gmail_alert_lead(lead, settings, db: Database, gemini: GeminiClient,
 def draft_notification_text(row, settings) -> str:
     from .review import resume_path_for_track
     track = row["resume_track"] or "ai"
+    attach_flag = row["attach_resume"] if "attach_resume" in row.keys() else 1
     pdf_name = os.path.basename(resume_path_for_track(settings, track))
+    pdf_line = f"Resume attached: {pdf_name} (track={track})" if attach_flag else "Resume: offered on reply (not attached — per cold-email rule)"
     to_txt = (f"{row['contact_name'] or ''} <{row['contact_email']}>".strip() if row["contact_email"]
               else "(blank — add a recipient email in Gmail, OR apply via the link below)")
     lines = [
         f"📝 Gmail DRAFT (NOT sent) #{row['id']} · {row['company']}",
         f"Role: {row['role'] or 'Remote internship'}",
         f"To: {to_txt}",
-        f"Verify status: {row['verify_status'] or 'unknown'} · Resume attached: {pdf_name} (track={track})",
+        f"Verify status: {row['verify_status'] or 'unknown'} · {pdf_line}",
         f"Subject: {row['subject']}",
-        "",
-        row["body"],
     ]
+    if "apply_deadline" in row.keys() and row["apply_deadline"]:
+        lines.append(f"⏰ DEADLINE (send before cutoff): {row['apply_deadline']}")
+    lines += ["", row["body"]]
     link = row["application_link"] or row["source_url"]
     if link and "mail.google.com" not in link:
         lines += ["", f"Apply / view link: {link}"]
+    if "linkedin_dm" in row.keys() and (row["linkedin_dm"] or row["linkedin_comment"]):
+        lines += [
+            "",
+            "--- Companion LinkedIn copy (paste yourself) ---",
+            f"Comment: {row['linkedin_comment'] or '(none)'}",
+            f"DM: {row['linkedin_dm'] or '(none)'}",
+            f"Connect note: {row['linkedin_connect_note'] or '(none)'}",
+        ]
     return "\n".join(lines)[:3900]
 
 

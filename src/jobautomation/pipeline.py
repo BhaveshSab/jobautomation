@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -245,31 +246,56 @@ class DraftValidationError(Exception):
 VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
 
 
-def validate_draft(parsed: dict) -> dict:
+def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "") -> dict:
     fit = str(parsed.get("fit", "skip")).lower()
     if fit not in ("ai", "backend", "devops", "frontend", "hw_ai"):
         raise DraftValidationError(f"fit={fit} — model chose to skip")
-    subject = parsed.get("subject", "").strip()
-    if not (8 <= len(subject) <= 60):
-        raise DraftValidationError(f"subject length {len(subject)} outside 8–60")
+    subject = str(parsed.get("subject", "")).strip()
+    subj_max = 50 if is_linkedin else 58
+    if not (8 <= len(subject) <= subj_max):
+        raise DraftValidationError(f"subject length {len(subject)} outside 8–{subj_max}")
     if re_match_re(subject):
         raise DraftValidationError("subject has Re:/Fwd:/!")
-    if subject.islower():
-        raise DraftValidationError("subject is all lowercase — use proper Title Case (capitalize first word, company, role keywords like Backend Engineering Intern)")
+    if "—" in subject:
+        raise DraftValidationError("subject contains an em-dash (—) — use : | , or parentheses instead")
+    m_alpha = re.search(r"[A-Za-z]", subject)
+    if subject.islower() or (m_alpha and m_alpha.group(0).islower()):
+        raise DraftValidationError("subject must start with a capital letter (sentence case or Title Case — never all-lowercase)")
+    subj_banned = contains_banned_phrase(subject)
+    if subj_banned:
+        raise DraftValidationError(f"banned phrase in subject: {subj_banned!r}")
+    # No internal project names in LinkedIn subjects per spec (cold also avoids them)
+    if is_linkedin and re.search(r"\b(VendorBridge|AssetFlow|AuditLens|Cuebolt|OpenClaw)\b", subject, re.I):
+        raise DraftValidationError("LinkedIn subject must not contain an internal project name")
     parsed["subject"] = subject
-    body = parsed.get("body", "").strip()
+
+    body = str(parsed.get("body", "")).strip()
     words = len(body.split())
-    if words < 40:
-        raise DraftValidationError(f"body only {words} words")
-    if words > 250:
-        raise DraftValidationError(f"body {words} words — too long for cold mail")
+    min_w, max_w = (70, 170) if is_linkedin else (65, 160)
+    if words < min_w or words > max_w:
+        band = "80-145 (ceiling 160)" if is_linkedin else "95-140 (stealth 80-115, ceiling 150)"
+        raise DraftValidationError(f"body {words} words outside allowed range — target {band} words")
+    if "—" in body:
+        raise DraftValidationError("body contains an em-dash (—) — use commas, periods, colons, or parentheses")
     banned = contains_banned_phrase(body)
     if banned:
         raise DraftValidationError(f"banned filler phrase: {banned!r}")
-    if has_placeholder(body):
-        raise DraftValidationError("unfilled placeholder in body")
-    if "Bhavesh" not in body:
-        raise DraftValidationError("body must sign off as Bhavesh")
+    if re.search(r"kagnus|internship capstone|vendor-bridge-kagnus", body, re.I):
+        raise DraftValidationError("mentions Kagnus / capstone / banned URL — present VendorBridge purely as a shipped project")
+    if has_placeholder(body) or "{{" in body or "}}" in body or re.search(r"\bTBD\b", body) or re.search(r"<[A-Za-z_][A-Za-z_ /]{0,30}>", body):
+        raise DraftValidationError("unfilled placeholder or HTML/angle-bracket tag in body")
+    if "**" in body:
+        raise DraftValidationError("markdown bold (**) in body — plain text only")
+    if not is_linkedin and "linkedin" in body.lower():
+        raise DraftValidationError("do not mention 'LinkedIn' inside non-LinkedIn email lanes")
+    urls = re.findall(r"https?://[^\s)<>]+", body)
+    if is_linkedin and not (1 <= len(urls) <= 2):
+        raise DraftValidationError(f"LinkedIn body must contain 1-2 verified URLs (found {len(urls)})")
+    if not is_linkedin and len(urls) != 1:
+        raise DraftValidationError(f"cold body must contain EXACTLY 1 portfolio/project URL (found {len(urls)})")
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    if not lines or lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
+        raise DraftValidationError("body must end strictly with 'Bhavesh' or 'Bhavesh Sabnani' on the last line (no title block)")
     track = str(parsed.get("resume_track", "")).strip().lower()
     if track not in VALID_RESUME_TRACKS:
         track = fit if fit in VALID_RESUME_TRACKS else "ai"  # legacy hw_ai or missing track -> ai
@@ -282,30 +308,66 @@ def re_match_re(subject: str) -> bool:
     return bool(re.match(r"(?i)^(re|fwd)\s*:", subject)) or "!" in subject
 
 
+def _clean_emdashes(text: str) -> str:
+    t = str(text or "").replace("—", ", ")
+    t = t.replace(",,", ",").replace(" ,", ",").replace(",.", ".")
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return t
+
+
+def _strip_banned_url_and_utc(text: str) -> str:
+    t = re.sub(r"https?://vendor-bridge-kagnus\.vercel\.app[^\s]*", "https://bhaveshsabnani.tech", text or "", flags=re.I)
+    t = re.sub(r"vendor-bridge-kagnus\.vercel\.app", "bhaveshsabnani.tech", t, flags=re.I)
+    t = re.sub(r"\s*\(\s*UTC\s*\+\s*0?5[:.]30\s*\)", "", t, flags=re.I)
+    t = re.sub(r"\bUTC\s*\+\s*0?5[:.]30\b", "", t, flags=re.I)
+    return t
+
+
 def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "") -> Lead:
+    from .prompts import is_linkedin_lead
     prompt = build_draft_prompt(lead, profile)
     if note:
-        prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH: {note}\n"
+        prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
     parsed = gemini.draft_email(prompt)
     if parsed is None:
         raise DraftValidationError("gemini returned unparseable JSON")
-    # Deterministic tidy-ups before validation: no (UTC+05:30) offsets, greeting uses poster/contact first name
-    import re as _re
-    body_clean = str(parsed.get("body") or "").strip()
-    body_clean = _re.sub(r"\s*\(\s*UTC\s*\+\s*0?5[:.]30\s*\)", "", body_clean, flags=_re.I)
+    is_li = is_linkedin_lead(lead)
+    body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
+    body_clean = _clean_emdashes(body_clean)
     first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
+    if first_name.lower() in ("?", "unknown", "team"):
+        first_name = ""
     lines_b = body_clean.splitlines()
-    if lines_b and first_name and lines_b[0].strip().lower().startswith("hi "):
-        lines_b[0] = f"Hi {first_name},"
+    if lines_b and lines_b[0].strip().lower().startswith("hi "):
+        lines_b[0] = f"Hi {first_name}," if first_name else "Hi team,"
         body_clean = "\n".join(lines_b)
     parsed["body"] = body_clean
-    parsed = validate_draft(parsed)
+    parsed["subject"] = _clean_emdashes(parsed.get("subject", ""))
+    cold_mode = "linkedin" if is_li else "cold"
+    parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode)
     lead.fit = parsed["fit"]
     lead.subject = parsed["subject"]
     lead.body = parsed["body"]
     lead.matched_project = str(parsed.get("matched_project", ""))[:200]
     lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
     lead.resume_track = parsed.get("resume_track", "ai")
+    if is_li:
+        raw_l = (lead.raw_text or "").lower()
+        post_asks_resume = bool(re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
+        lead.attach_resume = True if post_asks_resume else bool(parsed.get("attach_resume", True))
+        lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
+        lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
+        lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
+    else:
+        lead.attach_resume = False
+        lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
+    lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
+    deadline = str(parsed.get("apply_deadline") or "").strip()
+    if not deadline:
+        m_dl = re.search(r"\bapply by\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}\s+[A-Za-z]{3,9})", lead.raw_text or "", re.I)
+        if m_dl:
+            deadline = f"Apply by {m_dl.group(1)}"
+    lead.apply_deadline = deadline[:120]
     lead.status = STATUS_DRAFTED
     if not lead.drafted_at:
         lead.drafted_at = utcnow()
@@ -318,7 +380,7 @@ def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, 
     except DraftValidationError as first_err:
         # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
         return _draft_for_lead(lead, settings, db, gemini, profile,
-                               note=f"A previous draft was rejected for this reason: {first_err}. Fix it strictly and follow every length/rule constraint.")
+                               note=f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
 
 
 # ----------------------- global merge, sort & reserved slots -----------------------
@@ -957,6 +1019,11 @@ def draft_pending(settings, db: Database, limit: int | None = None, *,
             db.update_lead(row["id"], fit=lead.fit, subject=lead.subject, body=lead.body,
                            matched_project=lead.matched_project, one_line_hook=lead.one_line_hook,
                            resume_track=lead.resume_track, status=STATUS_DRAFTED, last_error="",
+                           attach_resume=int(lead.attach_resume),
+                           personalization_evidence=lead.personalization_evidence,
+                           apply_deadline=lead.apply_deadline,
+                           linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
+                           linkedin_connect_note=lead.linkedin_connect_note,
                            drafted_at=lead.drafted_at)
             done += 1
         except DraftValidationError as e:

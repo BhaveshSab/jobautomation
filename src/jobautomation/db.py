@@ -84,7 +84,13 @@ CREATE TABLE IF NOT EXISTS leads (
   manual_override INTEGER NOT NULL DEFAULT 0,
   gmail_draft_id TEXT NOT NULL DEFAULT '',
   gmail_message_id TEXT NOT NULL DEFAULT '',
-  gmail_thread_id TEXT NOT NULL DEFAULT ''
+  gmail_thread_id TEXT NOT NULL DEFAULT '',
+  attach_resume INTEGER NOT NULL DEFAULT 1,
+  personalization_evidence TEXT NOT NULL DEFAULT '',
+  apply_deadline TEXT NOT NULL DEFAULT '',
+  linkedin_comment TEXT NOT NULL DEFAULT '',
+  linkedin_dm TEXT NOT NULL DEFAULT '',
+  linkedin_connect_note TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS ix_leads_domain ON leads(domain);
@@ -160,6 +166,12 @@ _MIGRATION_COLS = [
     ("gmail_draft_id", "TEXT NOT NULL DEFAULT ''"),
     ("gmail_message_id", "TEXT NOT NULL DEFAULT ''"),
     ("gmail_thread_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attach_resume", "INTEGER NOT NULL DEFAULT 1"),
+    ("personalization_evidence", "TEXT NOT NULL DEFAULT ''"),
+    ("apply_deadline", "TEXT NOT NULL DEFAULT ''"),
+    ("linkedin_comment", "TEXT NOT NULL DEFAULT ''"),
+    ("linkedin_dm", "TEXT NOT NULL DEFAULT ''"),
+    ("linkedin_connect_note", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -462,12 +474,18 @@ class Database:
         return row["sent_at"] if row else ""
 
     # ---------- followups ----------
-    def insert_followup(self, lead_id: int, stage: int, subject: str, body: str) -> int:
+    def insert_followup(self, lead_id: int, stage: int, subject: str, body: str, status: str = "pending_approval") -> int:
         cur = self.conn.execute(
-            "INSERT INTO followups(lead_id, stage, subject, body) VALUES (?,?,?,?)",
-            (lead_id, stage, subject, body))
+            "INSERT INTO followups(lead_id, stage, subject, body, status, sent_at) VALUES (?,?,?,?,?,?)",
+            (lead_id, stage, subject, body, status, utcnow() if status == "sent" else ""))
         self.conn.commit()
         return int(cur.lastrowid)
+
+    def followups_sent_today(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM followups WHERE status = 'sent' AND date(sent_at) = date('now')"
+        ).fetchone()
+        return int(row["n"] if row else 0)
 
     def pending_followups(self) -> list:
         return self.conn.execute(

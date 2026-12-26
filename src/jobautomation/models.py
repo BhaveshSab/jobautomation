@@ -115,11 +115,17 @@ class Lead:
     gmail_draft_id: str = ""
     gmail_message_id: str = ""
     gmail_thread_id: str = ""
+    attach_resume: bool = True
+    personalization_evidence: str = ""
+    apply_deadline: str = ""
+    linkedin_comment: str = ""
+    linkedin_dm: str = ""
+    linkedin_connect_note: str = ""
 
     def to_row(self) -> dict:
         d = asdict(self)
         for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
-                  "pub_date_is_updated", "site_fetched", "manual_override"):
+                  "pub_date_is_updated", "site_fetched", "manual_override", "attach_resume"):
             d[b] = int(bool(getattr(self, b)))
         d["remote_india_eligible"] = None if self.remote_india_eligible is None else int(bool(self.remote_india_eligible))
         d["stack_hits"] = ",".join(self.stack_hits or [])
@@ -134,6 +140,7 @@ class Lead:
         for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
                   "pub_date_is_updated", "site_fetched", "manual_override"):
             data[b] = bool(data.get(b, 0))
+        data["attach_resume"] = True if data.get("attach_resume") is None else bool(data.get("attach_resume"))
         rie = data.get("remote_india_eligible")
         data["remote_india_eligible"] = None if rie is None else bool(rie)
         sh = data.get("stack_hits")

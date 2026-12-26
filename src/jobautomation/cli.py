@@ -254,14 +254,24 @@ def cmd_gmail_auth(args):
 def cmd_followups(args):
     settings = load_settings()
     db = _db(settings)
-    from .followups import queue_followups
-    out = queue_followups(settings, db, dry_run=args.dry_run, check_replies=not args.no_check)
-    print(f"follow-ups created: {out['created']}  | replies stopped: {out.get('replied_marked', 0)}  | "
-          f"bounces stopped: {out.get('bounced_marked', 0)}  | OOO deferred: {out.get('auto_deferred', 0)}")
+    from .followups import auto_send_followups, queue_followups
+    use_auto = bool(getattr(settings, "followup_auto_send", True)) and not getattr(args, "queue", False)
+    if getattr(args, "auto_send", False):
+        use_auto = True
+    if use_auto:
+        out = auto_send_followups(settings, db, dry_run=args.dry_run, check_replies=not args.no_check)
+        label = "would AUTO-SEND (dry run)" if args.dry_run else "follow-ups AUTO-SENT (no drafts)"
+        print(f"{label}: {out.get('sent', 0)}  | replies stopped: {out.get('replied_marked', 0)}  | "
+              f"bounces stopped: {out.get('bounced_marked', 0)}  | OOO deferred: {out.get('auto_deferred', 0)}  | "
+              f"unchecked skipped: {out.get('unchecked', 0)}")
+    else:
+        out = queue_followups(settings, db, dry_run=args.dry_run, check_replies=not args.no_check)
+        print(f"follow-ups queued for approval: {out['created']}  | replies stopped: {out.get('replied_marked', 0)}  | "
+              f"bounces stopped: {out.get('bounced_marked', 0)}  | OOO deferred: {out.get('auto_deferred', 0)}")
+        if not args.dry_run and out["created"]:
+            print("\nThey are pending approval: jobauto review")
     for d in out.get("details", []):
         print(" -", d)
-    if not args.dry_run and out["created"]:
-        print("\nThey are pending approval: jobauto review")
     return 0
 
 
@@ -625,14 +635,16 @@ def main(argv=None):
 
     p = sub.add_parser("regen", help="regenerate a pending draft, optionally with a note for the model")
     p.add_argument("id", type=int)
-    p.add_argument("--note", default="", help='e.g. "mention Kagnus" or "shorter"')
+    p.add_argument("--note", default="", help='e.g. "shorter" or "focus on FastAPI stack"')
     p.set_defaults(func=cmd_regen)
 
     p = sub.add_parser("gmail-auth", help="one-time Gmail OAuth (opens browser)")
     p.set_defaults(func=cmd_gmail_auth)
 
-    p = sub.add_parser("followups", help="queue Day-4/Day-10 follow-ups (pending your approval; checks replies/bounces/OOO first)")
+    p = sub.add_parser("followups", help="AUTO-SEND Day-4/Day-10 follow-ups directly in thread (no drafts; checks replies/bounces/OOO first)")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--queue", action="store_true", help="queue as pending-approval rows instead of auto-sending")
+    p.add_argument("--auto-send", action="store_true", help="force auto-send even if FOLLOWUP_AUTO_SEND=0")
     p.add_argument("--no-check", action="store_true", help="explicitly skip Gmail thread inspection (otherwise fails closed)")
     p.set_defaults(func=cmd_followups)
 

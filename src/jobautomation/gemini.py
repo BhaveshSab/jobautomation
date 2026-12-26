@@ -23,10 +23,19 @@ API_ROOT = "https://generativelanguage.googleapis.com/v1beta/models"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 BANNED_PHRASES = [
-    "hope this email finds", "hope you're doing well", "i'm passionate", "passionate about",
-    "dynamic team", "fast-paced environment", "hit the ground running", "synergy",
-    "congrats on the funding", "congrats on your funding", "i was amazed", "leverage my",
+    "i hope this email finds you well", "hope this email finds", "hope you're doing well",
+    "i was deeply impressed", "thrilled", "excited to", "delve", "leverage", "synergy", "synergies",
+    "game-changer", "rockstar", "ninja", "i'm passionate", "passionate about", "quick question",
+    "opportunity", "urgent", "esteemed", "to whom it may concern", "the problem that excites me most",
+    "without breaking under ambiguity", "to see how i tackle", "caught my eye", "as needed",
+    "structured state handling", "on the same data-heavy problem space", "worth a quick reply",
+    "skipping the usual linkedin fluff", "scalable architectures", "high-throughput backend services",
+    "seamless workflows", "cutting-edge solutions", "scalable backend systems",
+    "kagnus", "internship capstone", "vendor-bridge-kagnus.vercel.app",
+    "dynamic team", "fast-paced environment", "hit the ground running",
+    "congrats on the funding", "congrats on your funding", "i was amazed", "just bumping this",
     "10-minute chat", "10-minute call", "10 minute chat", "10 minute call",
+    "let's hop on a call", "touch base", "circle back",
     "utc+05:30", "utc + 5:30", "utc+5:30",
 ]
 
@@ -101,11 +110,19 @@ def _retry_delay_from_response(r) -> float | None:
 
 class GeminiClient:
     def __init__(self, settings):
-        self.api_key = settings.gemini_api_key
-        raw_model = (settings.gemini_model or DEFAULT_MODEL).strip()
+        self.settings = settings
+        self.api_key = getattr(settings, "gemini_api_key", "") or ""
+        self.keys_high = self._key_list("high")
+        self.keys_draft = self._key_list("draft")
+        raw_model = (getattr(settings, "gemini_model", "") or DEFAULT_MODEL).strip()
         self.model = DEFAULT_MODEL if _is_retired_model(raw_model) else raw_model
+        raw_draft = (getattr(settings, "gemini_draft_model", "") or "gemini-4-hydrogen").strip()
+        self.draft_model = DEFAULT_MODEL if _is_retired_model(raw_draft) else raw_draft
         self.fallbacks = [
             m for m in getattr(settings, "gemini_fallback_list", []) if not _is_retired_model(m)
+        ]
+        self.draft_fallbacks = [
+            m for m in getattr(settings, "gemini_draft_fallback_list", []) if not _is_retired_model(m)
         ]
         try:
             self.min_interval = float(getattr(settings, "gemini_min_interval_seconds", 4.0))
@@ -113,35 +130,87 @@ class GeminiClient:
             self.min_interval = 4.0
         if self.min_interval < 0:
             self.min_interval = 0.0
-        self._last_call = 0.0  # monotonic clock
+        try:
+            self.timeout_seconds = max(10, int(getattr(settings, "gemini_timeout_seconds", 35) or 35))
+        except (TypeError, ValueError):
+            self.timeout_seconds = 35
+        try:
+            self.draft_timeout_seconds = max(30, int(getattr(settings, "gemini_draft_timeout_seconds", 90) or 90))
+        except (TypeError, ValueError):
+            self.draft_timeout_seconds = 90
+        self._last_call = 0.0  # monotonic clock (global, kept for compatibility)
+        self._key_last_call: dict[str, float] = {}
+        self._rr_index = 0
+        self._bad_keys_until: dict[str, float] = {}
         self._discovery_done = False
+        self.last_used_model = ""
+        self.last_used_key_label = ""
+
+    def _key_list(self, task: str) -> list[str]:
+        fn_name = "draft_key_pool" if task == "draft" else "high_volume_key_pool"
+        fn = getattr(self.settings, fn_name, None)
+        if callable(fn):
+            return list(fn())
+        k1 = getattr(self.settings, "gemini_api_key", "") or ""
+        k2 = getattr(self.settings, "gemini_api_key2", "") or ""
+        k3 = getattr(self.settings, "gemini_api_key3", "") or ""
+        order = (k3, k1, k2) if task == "draft" else (k1, k2, k3)
+        out: list[str] = []
+        for k in order:
+            if k and k not in out:
+                out.append(k)
+        return out
+
+    def _ordered_keys(self, task: str) -> list[tuple[int, str]]:
+        pool = self.keys_draft if task == "draft" else self.keys_high
+        if not pool:
+            return []
+        now = time.monotonic()
+        active = [(i, k) for i, k in enumerate(pool) if self._bad_keys_until.get(k, 0.0) <= now]
+        if not active:
+            self._bad_keys_until.clear()
+            active = list(enumerate(pool))
+        if task != "draft" and len(active) > 1:
+            rot = self._rr_index % len(active)
+            self._rr_index += 1
+            active = active[rot:] + active[:rot]
+        return [(pool.index(k) + 1, k) for _, k in active]
 
     @property
     def available(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.keys_high or self.keys_draft or self.api_key)
 
-    def _pace(self):
+    def _pace(self, key: str = ""):
         now = time.monotonic()
-        wait = self.min_interval - (now - self._last_call)
+        last = self._key_last_call.get(key, self._last_call) if key else self._last_call
+        wait = self.min_interval - (now - last)
         if wait > 0:
             time.sleep(wait)
-        self._last_call = time.monotonic()
+        ts = time.monotonic()
+        self._last_call = ts
+        if key:
+            self._key_last_call[key] = ts
 
-    def _candidate_models(self) -> list[str]:
-        out = [self.model]
-        for m in self.fallbacks:
-            if m not in out:
+    def _candidate_models(self, task: str = "high") -> list[str]:
+        primary = self.draft_model if task == "draft" else self.model
+        fbs = self.draft_fallbacks if task == "draft" else self.fallbacks
+        out = [primary]
+        for m in fbs:
+            if m and not _is_retired_model(m) and m not in out:
                 out.append(m)
+        if task == "draft" and "gemini-4-hydrogen" not in out:
+            out.insert(1, "gemini-4-hydrogen")
         return out
 
-    def _discover_model(self, tried: set[str]) -> str | None:
+    def _discover_model(self, tried: set[str], api_key: str = "") -> str | None:
         """Query /v1beta/models once for an available gemini-3 flash model that supports generateContent."""
         if self._discovery_done:
             return None
         self._discovery_done = True
-        self._pace()
+        key = api_key or self.api_key or (self.keys_high[0] if self.keys_high else "")
+        self._pace(key)
         try:
-            r = http.get(API_ROOT, headers={"x-goog-api-key": self.api_key}, timeout=20)
+            r = http.get(API_ROOT, headers={"x-goog-api-key": key}, timeout=20)
             self._last_call = time.monotonic()
             if r.status_code != 200:
                 log.warning("gemini model discovery HTTP %s", r.status_code)
@@ -159,21 +228,57 @@ class GeminiClient:
             if name in tried or not name.startswith("gemini-3"):
                 continue
             names.append(name)
-        # Prefer flash-lite (highest free-tier quota), then plain flash
-        for pref in ("flash-lite", "flash"):
+        for pref in ("gemini-3.5-flash-lite", "gemini-3.5-flash", "flash-lite", "flash"):
             for n in names:
                 if pref in n and "image" not in n and "audio" not in n and "tts" not in n:
                     return n
         return names[0] if names else None
 
-    def generate_json(self, prompt: str, *, temperature: float = 0.35, max_output_tokens: int = 1200) -> dict | None:
-        if not self.available:
-            log.warning("GEMINI_API_KEY not set — skipping LLM call")
+    def _post_once(self, model: str, key: str, payload: dict, timeout: int | None = None) -> tuple[str, str]:
+        """Single attempt. Returns (status, text_or_detail): status in ok|retry_key|bad_key|next_model."""
+        self._pace(key)
+        url = f"{API_ROOT}/{model}:generateContent"
+        to = timeout or self.timeout_seconds
+        try:
+            r = http.post(url, json=payload, headers={"x-goog-api-key": key}, timeout=to)
+            self._last_call = time.monotonic()
+            self._key_last_call[key] = self._last_call
+        except Exception as e:  # noqa: BLE001
+            log.warning("gemini %s network/timeout error: %s", model, redact_secrets(e))
+            return "timeout", type(e).__name__
+        if r.status_code == 200:
+            try:
+                data = r.json() or {}
+                parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+                texts = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+                if not texts:
+                    texts = [str(p.get("text")) for p in parts if isinstance(p, dict) and p.get("text")]
+                return "ok", "\n".join(texts)
+            except Exception as e:  # noqa: BLE001
+                log.warning("gemini response parse failed: %s", type(e).__name__)
+                return "retry_key", "parse error"
+        if r.status_code in (401, 403):
+            self._bad_keys_until[key] = time.monotonic() + 600
+            log.warning("gemini key rejected HTTP %s — disabling that key for 10 min and switching key", r.status_code)
+            return "bad_key", str(r.status_code)
+        if r.status_code == 404:
+            log.warning("gemini model %s HTTP 404 (unavailable on this key) — trying fallback", model)
+            return "retry_key", "404"
+        if r.status_code == 429 or r.status_code >= 500:
+            log.warning("gemini %s HTTP %s — switching to next API key/model", model, r.status_code)
+            return "retry_key", str(r.status_code)
+        log.warning("gemini HTTP %s: %s", r.status_code, redact_secrets(r.text[:200]))
+        return "next_model", str(r.status_code)
+
+    def generate_json(self, prompt: str, *, temperature: float = 0.35, max_output_tokens: int = 1200,
+                      task: str = "high") -> dict | None:
+        task = "draft" if task == "draft" else "high"
+        if not (self.keys_draft if task == "draft" else self.keys_high):
+            log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 set — skipping LLM call")
             return None
+        candidates = self._candidate_models(task)
         models_tried: set[str] = set()
-        candidates = self._candidate_models()
-        # Try configured model + fallbacks; on 404 also discover once.
-        for model_idx, model in enumerate(candidates + [None]):
+        for model in candidates + [None]:
             if model is None:
                 disc = self._discover_model(models_tried)
                 if not disc:
@@ -182,7 +287,6 @@ class GeminiClient:
             if model in models_tried:
                 continue
             models_tried.add(model)
-            url = f"{API_ROOT}/{model}:generateContent"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": {
@@ -191,35 +295,26 @@ class GeminiClient:
                     "responseMimeType": "application/json",
                 },
             }
-            for attempt in range(3):
-                self._pace()
-                try:
-                    r = http.post(url, json=payload, headers={"x-goog-api-key": self.api_key}, timeout=60)
-                    self._last_call = time.monotonic()
-                except Exception as e:  # noqa: BLE001
-                    log.warning("gemini call failed (attempt %d): %s", attempt + 1, redact_secrets(e))
-                    time.sleep(max(self.min_interval, 2 ** (attempt + 1)))
+            to = self.draft_timeout_seconds if task == "draft" else self.timeout_seconds
+            for _key_num, key in self._ordered_keys(task):
+                status, detail = self._post_once(model, key, payload, timeout=to)
+                if status == "timeout":
+                    # A hanging model rarely gets better by trying the same model on another key.
+                    # Move straight to the next fallback model (keys already handle 429/5xx/401 rotation).
+                    log.warning("gemini %s timed out — moving to next fallback model", model)
+                    break
+                if status == "next_model":
+                    break
+                if status == "bad_key":
                     continue
-                if r.status_code == 404:
-                    log.warning("gemini model %s returned 404 (retired/unavailable) — trying fallback model", model)
-                    break  # next candidate model
-                if r.status_code == 429 or r.status_code >= 500:
-                    delay = _retry_delay_from_response(r)
-                    backoff = delay if delay is not None else float(2 ** (attempt + 1))
-                    log.warning("gemini HTTP %s (attempt %d) — backing off %.1fs", r.status_code, attempt + 1, backoff)
-                    time.sleep(max(0.5, backoff))
+                if status == "ok":
+                    parsed = parse_json_loose(detail)
+                    if parsed is not None:
+                        self.last_used_model = model
+                        self.last_used_key_label = f"key#{_key_num}"
+                        return parsed
+                    log.warning("gemini %s returned non-JSON — trying next key", model)
                     continue
-                if r.status_code != 200:
-                    log.warning("gemini HTTP %s: %s", r.status_code, redact_secrets(r.text[:300]))
-                    return None
-                try:
-                    data = r.json()
-                    text = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [{}])[0].get("text", "")
-                except Exception as e:  # noqa: BLE001
-                    log.warning("gemini response parse failed: %s", type(e).__name__)
-                    return None
-                self.model = model  # remember whichever model worked
-                return parse_json_loose(text)
         return None
 
     # ---------------- structured hybrid classification ----------------
@@ -453,7 +548,7 @@ TEXT:
         }
 
     def draft_email(self, prompt: str) -> dict | None:
-        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=1100)
+        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=3200, task="draft")
         if not isinstance(out, dict):
             return None
         out["fit"] = str(out.get("fit", "skip")).lower().strip()
@@ -462,10 +557,15 @@ TEXT:
         out["matched_project"] = str(out.get("matched_project", "")).strip()
         out["resume_track"] = str(out.get("resume_track", "ai")).lower().strip()
         out["one_line_hook"] = str(out.get("one_line_hook", "")).strip()
+        out["attach_resume"] = bool(out.get("attach_resume", False))
+        out["personalization_evidence"] = str(out.get("personalization_evidence", "")).strip()[:400]
+        out["apply_deadline"] = str(out.get("apply_deadline", out.get("deadline", "")) or "").strip()[:120]
+        for k in ("linkedin_comment", "linkedin_dm", "linkedin_connect_note"):
+            out[k] = str(out.get(k, "") or "").strip()
         return out
 
     def draft_followup(self, prompt: str) -> dict | None:
-        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=400)
+        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=1200, task="draft")
         if not isinstance(out, dict):
             return None
         out["subject"] = str(out.get("subject", "")).strip()[:70]

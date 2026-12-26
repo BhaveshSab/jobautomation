@@ -53,11 +53,23 @@ def render_card(row) -> str:
         f"Subject: {_get(row, 'subject')}",
         f"Track: {track} · Project: {_get(row, 'matched_project')}",
     ]
+    if _get(row, "apply_deadline"):
+        lines.append(f"⏰ DEADLINE (priority review): {_get(row, 'apply_deadline')}")
+    if _get(row, "personalization_evidence"):
+        lines.append(f"Evidence: \"{_get(row, 'personalization_evidence')[:180]}\"")
     if attachment:
         label = "Application link (Himalayas, verbatim)" if source == "himalayas" else "Application link"
         lines.append(f"{label}: {attachment}")
     body = (_get(row, "body") or "").strip()
-    return "\n".join(lines) + f"\n\n{body}\n"
+    out = "\n".join(lines) + f"\n\n{body}\n"
+    if _get(row, "linkedin_dm") or _get(row, "linkedin_comment"):
+        out += (
+            f"\n--- Companion LinkedIn copy (for you to paste) ---\n"
+            f"Comment: {_get(row, 'linkedin_comment') or '(none)'}\n"
+            f"DM: {_get(row, 'linkedin_dm') or '(none)'}\n"
+            f"Connect note: {_get(row, 'linkedin_connect_note') or '(none)'}\n"
+        )
+    return out
 
 
 def render_followup_card(row) -> str:
@@ -134,7 +146,8 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
             return False, (f"⛔ NOT sending: email verify_status={status_ver!s} "
                            f"(need one of {sorted(allowed)}). Use set-email to supply a verified address, or SEND_MODE=draft.")
 
-    attachment = resume_path_for_track(settings, row["resume_track"])
+    attach_pdf = _get(row, "attach_resume", 1)
+    attachment = resume_path_for_track(settings, row["resume_track"]) if attach_pdf else None
     prev_status = row["status"]
     if not _claim_lead_for_approval(lead_id, db):
         return False, f"lead {lead_id} is already being approved/processed — duplicate tap ignored"
@@ -162,7 +175,8 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
                        gmail_thread_id=result.get("threadId") or "", last_error="")
         verb = "saved as Gmail DRAFT (review in Gmail Drafts, then hit Send yourself)"
 
-    extra = "" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk — saved/sent WITHOUT attachment"
+    extra = ("  (resume PDF offered on reply, not attached)" if not attachment else
+             ("" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk — saved/sent WITHOUT attachment"))
     return True, f"✅ {verb} → {row['contact_email']}{extra}"
 
 
@@ -178,7 +192,8 @@ def save_draft_without_recipient(lead_id: int, settings, db: Database) -> tuple[
         return False, f"lead {lead_id} is not awaiting approval (status={row['status']})"
     if not (row["subject"] or "").strip() or not (row["body"] or "").strip():
         return False, "lead has no subject/body"
-    attachment = resume_path_for_track(settings, row["resume_track"])
+    attach_pdf = _get(row, "attach_resume", 1)
+    attachment = resume_path_for_track(settings, row["resume_track"]) if attach_pdf else None
     prev_status = row["status"]
     if not _claim_lead_for_approval(lead_id, db):
         return False, f"lead {lead_id} is already being processed"
@@ -196,7 +211,8 @@ def save_draft_without_recipient(lead_id: int, settings, db: Database) -> tuple[
                    gmail_draft_id=result.get("id") or "",
                    gmail_message_id=result.get("message_id") or "",
                    gmail_thread_id=result.get("threadId") or "", last_error="")
-    extra = "" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk"
+    extra = ("  (resume PDF offered on reply, not attached)" if not attachment else
+             ("" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk"))
     return True, f"✅ saved as Gmail DRAFT with no To: address (fill To: in Gmail Drafts){extra}"
 
 
@@ -231,7 +247,12 @@ def regen_lead(lead_id: int, settings, db: Database, note: str = "") -> tuple[bo
         return False, f"regen failed: {e}"
     db.update_lead(lead_id, fit=lead.fit, subject=lead.subject, body=lead.body,
                    matched_project=lead.matched_project, one_line_hook=lead.one_line_hook,
-                   resume_track=lead.resume_track, status="drafted", last_error="")
+                   resume_track=lead.resume_track, status="drafted", last_error="",
+                   attach_resume=int(lead.attach_resume),
+                   personalization_evidence=lead.personalization_evidence,
+                   apply_deadline=lead.apply_deadline,
+                   linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
+                   linkedin_connect_note=lead.linkedin_connect_note)
     return True, f"🔁 Regenerated: {lead.subject}"
 
 
@@ -259,7 +280,12 @@ def release_held_lead(lead_id: int, settings, db: Database, *, allow_send_catcha
         return False, f"released to pool, but draft failed: {e}"
     db.update_lead(lead_id, fit=lead.fit, subject=lead.subject, body=lead.body,
                    matched_project=lead.matched_project, one_line_hook=lead.one_line_hook,
-                   resume_track=lead.resume_track, status="drafted", last_error="")
+                   resume_track=lead.resume_track, status="drafted", last_error="",
+                   attach_resume=int(lead.attach_resume),
+                   personalization_evidence=lead.personalization_evidence,
+                   apply_deadline=lead.apply_deadline,
+                   linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
+                   linkedin_connect_note=lead.linkedin_connect_note)
     return True, f"Released & drafted lead {lead_id} — run jobauto review to approve"
 
 

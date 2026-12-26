@@ -26,13 +26,14 @@ _TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
 HELP_TEXT = (
     "🤖 JobAuto bot is ready.\n\n"
-    "• Send me any LinkedIn post link (linkedin.com or lnkd.in) — I will read the post, write an email from scratch "
-    "for it, attach the matching resume PDF (AI / Backend / DevOps / Frontend), and save it in your Gmail Drafts.\n"
+    "• Send me any LinkedIn post link (linkedin.com or lnkd.in) — I will read the post, write a custom email "
+    "for it, and save it in your Gmail Drafts (resume PDF attached if the post asks for it), plus send you companion LinkedIn comment/DM text.\n"
     "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
     "• Or paste a full job post text here directly.\n"
     "• /run — start today's daily draft batch right now (cold startups + remote internships from your Gmail alerts).\n"
     "• /list — show your recent Gmail drafts.\n\n"
-    "Nothing is EVER sent automatically. Review in Gmail → Drafts at night and hit Send yourself."
+    "Initial emails are NEVER auto-sent: review in Gmail → Drafts at night and hit Send yourself.\n"
+    "Day-4 and Day-10 follow-ups ARE sent automatically (in-thread, 30-50 words, after checking for replies/bounces/OOO) once an email you sent is 4+ / 10+ days old. You get a Telegram receipt for each."
 )
 
 
@@ -78,8 +79,10 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
         ensure_gmail_draft(row["id"], settings, db)
         row = db.get_lead(row["id"])
     if row is not None and row["status"] == "gmail_draft":
-        send_msg(bot, "✅ Draft saved in your Gmail Drafts (NOT sent) — matching resume PDF attached. Review & hit Send yourself.\n\n"
-                      + draft_notification_text(row, settings))
+        head = ("✅ Draft saved in your Gmail Drafts (NOT sent) — matching resume PDF attached. Review & hit Send yourself.\n\n"
+                if row["attach_resume"] else
+                "✅ Draft saved in your Gmail Drafts (NOT sent) — resume offered on reply (attach PDF yourself in Gmail if you prefer). Review & hit Send.\n\n")
+        send_msg(bot, head + draft_notification_text(row, settings))
         return "gmail_draft"
     if status == "duplicate" or (row is not None and row["status"] == "duplicate"):
         send_msg(bot, "ℹ️ Looks like we already contacted or drafted this company recently (company cooldown). Not creating a duplicate.")
@@ -214,6 +217,11 @@ def maybe_run_scheduled_daily(settings, db, now: datetime | None = None) -> bool
     log.info("running scheduled daily auto-draft batch (trigger >= %s)", target_norm)
     try:
         run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
+        try:
+            from .followups import maybe_auto_send_followups
+            maybe_auto_send_followups(settings, db, force=True)
+        except Exception:  # noqa: BLE001
+            log.exception("scheduled follow-up pass failed")
     except Exception as e:  # noqa: BLE001
         log.exception("scheduled daily batch failed")
         if settings.telegram_bot_token and settings.telegram_chat_id:
@@ -258,6 +266,13 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
             maybe_run_scheduled_daily(settings, db)
         except Exception:  # noqa: BLE001
             log.exception("schedule check failed")
+        try:
+            from .followups import maybe_auto_send_followups
+            fu_out = maybe_auto_send_followups(settings, db)
+            if fu_out and fu_out.get("sent"):
+                log.info("auto-sent %d follow-up(s)", fu_out["sent"])
+        except Exception:  # noqa: BLE001
+            log.exception("periodic follow-up check failed")
         try:
             updates = bot.get_updates(offset, timeout=poll_timeout)
         except Exception as e:  # noqa: BLE001

@@ -24,6 +24,7 @@ from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email import encoders
+from email.utils import formataddr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -160,9 +161,31 @@ def _access_token(settings) -> str:
     return tok["access_token"]
 
 
+_OWN_EMAIL_CACHE = ""
+
+
+def _own_email(token: str) -> str:
+    global _OWN_EMAIL_CACHE
+    if _OWN_EMAIL_CACHE:
+        return _OWN_EMAIL_CACHE
+    try:
+        r = _gmail_get(token, "profile")
+        if r.status_code == 200:
+            _OWN_EMAIL_CACHE = str((r.json() or {}).get("emailAddress") or "").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return _OWN_EMAIL_CACHE
+
+
 def _build_mime(to_addr: str, subject: str, body: str, attachment_path: str | None = None,
-                *, in_reply_to: str = "", references: str = "") -> MIMEMultipart:
+                *, in_reply_to: str = "", references: str = "", sender_email: str = "",
+                display_name: str = "") -> MIMEMultipart:
     msg = MIMEMultipart()
+    if sender_email and display_name:
+        name = display_name.strip()
+        if name.isupper():  # never all-caps sender display name
+            name = name.title()
+        msg["From"] = formataddr((name, sender_email))
     if to_addr:
         msg["To"] = to_addr
     msg["Subject"] = subject
@@ -191,12 +214,16 @@ def _raw(msg: MIMEMultipart) -> str:
 
 
 def send_or_draft(settings, *, to_addr: str, subject: str, body: str, attachment_path: str | None,
-                  thread_id: str = "", in_reply_to: str = "") -> dict:
+                  thread_id: str = "", in_reply_to: str = "", references: str = "",
+                  force_send: bool = False) -> dict:
     token = _access_token(settings)
-    msg = _build_mime(to_addr, subject, body, attachment_path, in_reply_to=in_reply_to)
+    sender_email = _own_email(token) if getattr(settings, "sender_display_name", "") else ""
+    msg = _build_mime(to_addr, subject, body, attachment_path, in_reply_to=in_reply_to,
+                      references=references, sender_email=sender_email,
+                      display_name=getattr(settings, "sender_display_name", ""))
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     import requests
-    if settings.send_mode == "send":
+    if settings.send_mode == "send" or force_send:
         payload: dict = {"raw": _raw(msg)}
         if thread_id:
             payload["threadId"] = thread_id
@@ -430,17 +457,21 @@ def inspect_thread(settings, *, contact_email: str, domain: str = "", thread_id:
     sent_ts = float(sent_at_epoch or 0)
     own_gmail_ids = set()
     own_rfc_ids = set()
+    last_sent_rfc = ""
     # Identify our own outgoing messages (in thread) so we never count them as a reply
     for m in messages:
         labels = m.get("labelIds") or []
         if "SENT" in labels and "INBOX" not in labels:
             own_gmail_ids.add(m.get("id"))
+            rfc_id = _headers_dict(m.get("payload") or {}).get("message-id", "")
+            if rfc_id:
+                last_sent_rfc = rfc_id  # messages sorted chronologically -> last own sent message
             if gmail_message_id and m.get("id") == gmail_message_id:
                 sent_ts = max(sent_ts, _ts(m))
                 result["sent_epoch"] = sent_ts
-                own_rfc_ids.add(_headers_dict(m.get("payload") or {}).get("message-id", ""))
+                own_rfc_ids.add(rfc_id)
             elif sent_at_epoch and _ts(m) <= sent_at_epoch + 300:
-                own_rfc_ids.add(_headers_dict(m.get("payload") or {}).get("message-id", ""))
+                own_rfc_ids.add(rfc_id)
     if gmail_message_id and gmail_message_id in own_gmail_ids:
         # anchor sent_ts to our exact message
         for m in messages:
@@ -528,6 +559,7 @@ def inspect_thread(settings, *, contact_email: str, domain: str = "", thread_id:
             pass
 
     result["checked"] = True
+    result["rfc_message_id"] = result.get("rfc_message_id") or last_sent_rfc
     result["reply"] = found_reply
     result["bounce"] = found_bounce
     result["auto_reply"] = found_auto and not found_reply  # human reply outranks OOO notice

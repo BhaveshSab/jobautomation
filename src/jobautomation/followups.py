@@ -1,4 +1,8 @@
-"""Day-4 / Day-10 follow-ups with strict thread inspection (reply / bounce / OOO). Never auto-sent.
+"""Day-4 / Day-10 follow-ups with strict thread inspection (reply / bounce / OOO).
+
+Follow-ups are SENT AUTOMATICALLY (not saved as drafts, no approval tap needed) via auto_send_followups
+when FOLLOWUP_AUTO_SEND=1 — user instruction overrides the earlier draft-only rule for follow-ups ONLY.
+Initial cold emails still stay in Gmail Drafts (SEND_MODE=draft).
 
 Invariants:
 - Day-4 and Day-10 are measured from the ORIGINAL initial-email sent_at (never reset by follow-ups).
@@ -12,11 +16,13 @@ Invariants:
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import gmail
-from .db import Database
-from .gemini import GeminiClient
+from .config import redact_secrets
+from .db import Database, utcnow
+from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .models import Lead
 from .prompts import build_followup_prompt
 from .profile import load_profile
@@ -163,10 +169,213 @@ def queue_followups(settings, db: Database, *, dry_run: bool = False, check_repl
             continue
         if db.has_active_or_handled_followup(row["id"], stage):
             continue  # race guard
-        db.insert_followup(row["id"], stage, str(parsed.get("subject") or f"Following up — {row['company']}")[:120],
-                           str(parsed["body"]))
+        base_subj = str(parsed.get("subject") or f"Following up: {row['company']}").replace("—", ",")[:120]
+        db.insert_followup(row["id"], stage, base_subj, str(parsed["body"]).replace("—", ","))
         created += 1
         details.append(f"queued day-{4 if stage == 1 else 10} follow-up for {row['company']}")
 
     return {"created": created, "replied_marked": replied_marked, "bounced_marked": bounced_marked,
             "auto_deferred": auto_deferred, "unchecked": unchecked, "details": details, "dry_run": dry_run}
+
+
+# ---------------- automatic follow-up sending (NO drafts, NO approval tap) ----------------
+def _clean_fu_body(text: str) -> str:
+    t = str(text or "").strip().replace("—", ", ").replace(",,", ",").replace(" ,", ",")
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    lines = [ln for ln in t.splitlines() if ln.strip()]
+    if lines and lines[-1].strip() in ("Bhavesh.", "Bhavesh Sabnani."):
+        lines[-1] = lines[-1].strip()[:-1]
+    t = "\n".join(lines).strip()
+    if t and not t.rstrip().endswith(("Bhavesh", "Bhavesh Sabnani")):
+        t = t.rstrip() + "\nBhavesh"
+    return t
+
+
+def _validate_fu_body(body: str) -> str | None:
+    words = len(body.split())
+    if words < 20 or words > 65:
+        return f"follow-up body {words} words (target 30-50 words)"
+    if "—" in body:
+        return "em-dash present"
+    b = contains_banned_phrase(body)
+    if b:
+        return f"banned phrase {b!r}"
+    if has_placeholder(body) or "{{" in body:
+        return "placeholder present"
+    return None
+
+
+def _send_telegram_note(settings, text: str) -> None:
+    if not (settings.telegram_bot_token and settings.telegram_chat_id):
+        return
+    try:
+        from .telegram import TelegramBot
+        TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id).send_text(text[:3900])
+    except Exception as e:  # noqa: BLE001
+        log.info("follow-up Telegram notification failed: %s", type(e).__name__)
+
+
+def auto_send_followups(settings, db: Database, *, dry_run: bool = False, check_replies: bool = True,
+                        gemini: GeminiClient | None = None, notify: bool = True) -> dict:
+    """Draft and immediately SEND due Day-4 / Day-10 follow-ups in the original Gmail thread.
+
+    Never creates a Gmail draft for follow-ups. Fails closed on unchecked Gmail threads,
+    cancels on reply/bounce, defers 3 days on OOO, and respects daily caps.
+    """
+    gemini = gemini or GeminiClient(settings)
+    profile = load_profile()
+    now = datetime.now(timezone.utc)
+    sent = replied_marked = bounced_marked = auto_deferred = unchecked = skipped = 0
+    details: list[str] = []
+
+    if check_replies and not dry_run:
+        try:
+            synced = sync_gmail_drafts(settings, db)
+            if synced:
+                details.append(f"synced {synced} manually-sent Gmail draft(s) to status='sent'")
+        except Exception as e:  # noqa: BLE001
+            log.info("draft-to-sent sync skipped: %s", type(e).__name__)
+
+    fu_cap = max(0, int(getattr(settings, "followup_daily_cap", 10) or 0))
+    send_cap = max(0, int(getattr(settings, "daily_send_cap", 10) or 0))
+    effective_cap = min(fu_cap, send_cap) if send_cap else fu_cap
+
+    for row, stage in due_leads(db):
+        if sent >= effective_cap:
+            details.append(f"follow-up daily cap ({effective_cap}) reached — remaining due next run")
+            break
+        if row["status"] != "sent" or not (row["contact_email"] or "").strip():
+            continue
+        if db.has_active_or_handled_followup(row["id"], stage):
+            continue
+        vstatus = (row["verify_status"] or "unknown").lower()
+        if vstatus in ("invalid", "bounced"):
+            skipped += 1
+            continue
+        if check_replies and vstatus not in settings.sendable_verify_statuses and not row["manual_override"]:
+            skipped += 1
+            details.append(f"Skipped follow-up for {row['company']}: verify_status={vstatus} not in sendable set")
+            continue
+
+        thread_id = row["gmail_thread_id"] or ""
+        rfc_id = ""
+        if check_replies:
+            try:
+                insp = gmail.inspect_thread_for_lead(settings, row)
+            except Exception as e:  # noqa: BLE001
+                insp = {"checked": False, "detail": f"thread inspection exception: {type(e).__name__}"}
+
+            if insp.get("bounce"):
+                if not dry_run:
+                    db.mark_lead_bounced(row["id"])
+                bounced_marked += 1
+                details.append(f"BOUNCE -> status=bounced, follow-ups cancelled: {row['contact_email']}")
+                continue
+            if insp.get("reply"):
+                if not dry_run:
+                    db.mark_lead_replied(row["id"])
+                replied_marked += 1
+                details.append(f"REPLY -> status=replied, follow-ups cancelled: {row['contact_email']}")
+                continue
+            if insp.get("auto_reply"):
+                if not dry_run:
+                    until = (now + timedelta(days=3)).isoformat(timespec="seconds")
+                    db.kv_set(f"followup_defer:{row['id']}", until)
+                    db.update_lead(row["id"], last_error=f"deferred for review (auto-reply/OOO): {insp.get('detail', '')[:150]}")
+                auto_deferred += 1
+                details.append(f"AUTO-REPLY/OOO -> deferred 3 days: {row['company']}")
+                continue
+            if not insp.get("checked"):
+                # FAIL CLOSED: never auto-send when we cannot confirm reply/bounce state
+                unchecked += 1
+                details.append(f"UNCHECKED thread -> skipped auto follow-up for {row['company']}: {insp.get('detail', '')[:100]}")
+                continue
+            thread_id = insp.get("thread_id") or thread_id
+            rfc_id = insp.get("rfc_message_id") or ""
+
+        day_label = 4 if stage == 1 else 10
+        if dry_run:
+            sent += 1
+            details.append(f"would AUTO-SEND day-{day_label} follow-up to {row['contact_email']} ({row['company']})")
+            continue
+        if not gemini.available:
+            skipped += 1
+            details.append(f"Gemini unavailable -> could not draft follow-up for {row['company']}")
+            continue
+
+        lead = Lead.from_row(row)
+        lead.id = row["id"]
+        body_clean = ""
+        note = ""
+        for _attempt in range(2):
+            prompt = build_followup_prompt(lead, stage, profile)
+            if note:
+                prompt += f"\nFIX REQUIRED: {note}\n"
+            parsed = gemini.draft_followup(prompt) if gemini.available else None
+            if not parsed or not parsed.get("body"):
+                note = "previous call failed to return JSON body"
+                continue
+            body_clean = _clean_fu_body(parsed["body"])
+            err = _validate_fu_body(body_clean)
+            if not err:
+                break
+            note = err
+            body_clean = ""
+        if not body_clean:
+            skipped += 1
+            details.append(f"follow-up drafting failed validation for {row['company']} — will retry next window")
+            continue
+
+        base_subj = re.sub(r"(?i)^(re:\s*)+", "", (row["subject"] or f"Remote internship at {row['company']}")).replace("—", ",").strip()
+        subject = f"Re: {base_subj}"[:120]
+        # Claim stage BEFORE sending so a concurrent worker/restart can never send twice
+        fid = db.insert_followup(row["id"], stage, subject, body_clean, status="pending_approval")
+        try:
+            result = gmail.send_or_draft(
+                settings, to_addr=row["contact_email"], subject=subject, body=body_clean,
+                attachment_path=None, thread_id=thread_id, in_reply_to=rfc_id,
+                references=rfc_id, force_send=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            db.update_followup(fid, status="failed")
+            skipped += 1
+            details.append(f"Gmail send failed for follow-up to {row['contact_email']}: {redact_secrets(str(e))[:150]}")
+            continue
+        if result.get("mode") != "sent":
+            db.update_followup(fid, status="failed")
+            skipped += 1
+            details.append(f"Unexpected non-sent response for follow-up to {row['contact_email']}")
+            continue
+
+        db.update_followup(fid, status="sent", sent_at=utcnow())
+        new_stage = max(int(row["followup_stage"] or 0), stage)
+        db.update_lead(row["id"], followup_stage=new_stage,
+                       gmail_thread_id=result.get("threadId") or thread_id, last_error="")
+        sent += 1
+        details.append(f"AUTO-SENT Day-{day_label} follow-up -> {row['contact_email']} ({row['company']})")
+        if notify:
+            _send_telegram_note(
+                settings,
+                f"📤 Auto-sent Day-{day_label} follow-up (sent directly, not a draft)\n"
+                f"To: {row['contact_name'] or ''} <{row['contact_email']}>\n"
+                f"Company: {row['company']}\nSubject: {subject}\n\n{body_clean}",
+            )
+
+    return {"sent": sent, "created": sent, "replied_marked": replied_marked,
+            "bounced_marked": bounced_marked, "auto_deferred": auto_deferred,
+            "unchecked": unchecked, "skipped": skipped, "details": details, "dry_run": dry_run}
+
+
+def maybe_auto_send_followups(settings, db: Database, *, force: bool = False) -> dict | None:
+    """Bot-loop hook: auto-send due follow-ups at most once per FOLLOWUP_INTERVAL_MINUTES."""
+    if not getattr(settings, "followup_auto_send", True):
+        return None
+    now = datetime.now(timezone.utc)
+    last_raw = db.kv_get("followup:last_auto_run", "")
+    interval_min = max(15, int(getattr(settings, "followup_interval_minutes", 45) or 45))
+    if not force and last_raw:
+        last_dt = _parse_iso(last_raw)
+        if last_dt and (now - last_dt).total_seconds() < interval_min * 60:
+            return None
+    db.kv_set("followup:last_auto_run", now.isoformat(timespec="seconds"))
+    return auto_send_followups(settings, db, dry_run=False, check_replies=True)

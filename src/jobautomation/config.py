@@ -58,7 +58,8 @@ def _float(name: str, default: float) -> float:
 
 
 _SECRET_ENV_KEYS = (
-    "GEMINI_API_KEY", "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
+    "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3",
+    "HUNTER_API_KEY", "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
     "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
@@ -81,8 +82,15 @@ def redact_secrets(text: str) -> str:
 @dataclass
 class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", "").strip())
+    gemini_api_key2: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY2", "").strip())
+    gemini_api_key3: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY3", "").strip())
     gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite")
     gemini_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL_FALLBACKS", "gemini-3.5-flash,gemini-3-flash-lite").strip())
+    # Low-volume drafting (emails + follow-ups) uses GEMINI_DRAFT_MODEL on GEMINI_API_KEY3 (with fallback to other keys).
+    gemini_draft_model: str = field(default_factory=lambda: os.environ.get("GEMINI_DRAFT_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash")
+    gemini_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GEMINI_DRAFT_MODEL_FALLBACKS", "gemini-4-hydrogen,gemini-3.5-flash,gemini-3.5-flash-lite").strip())
+    gemini_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_TIMEOUT_SECONDS", 35))
+    gemini_draft_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_DRAFT_TIMEOUT_SECONDS", 90))
     gemini_min_interval_seconds: float = field(default_factory=lambda: _float("GEMINI_MIN_INTERVAL_SECONDS", 4.0))
     hunter_api_key: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY", "").strip())
     hunter_monthly_cap: int = field(default_factory=lambda: _int("HUNTER_MONTHLY_CAP", 50))
@@ -132,6 +140,11 @@ class Settings:
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
 
     send_mode: str = field(default_factory=lambda: os.environ.get("SEND_MODE", "draft").strip().lower())
+    sender_display_name: str = field(default_factory=lambda: os.environ.get("SENDER_DISPLAY_NAME", "Bhavesh Sabnani").strip() or "Bhavesh Sabnani")
+    # Follow-ups on already-sent emails are SENT automatically (not drafts) after live reply/bounce/OOO checks.
+    followup_auto_send: bool = field(default_factory=lambda: _bool("FOLLOWUP_AUTO_SEND", True))
+    followup_daily_cap: int = field(default_factory=lambda: _int("FOLLOWUP_DAILY_CAP", 10))
+    followup_interval_minutes: int = field(default_factory=lambda: _int("FOLLOWUP_INTERVAL_MINUTES", 45))
     send_delay_seconds: int = field(default_factory=lambda: _int("SEND_DELAY_SECONDS", 45))
     allow_accept_all_send: bool = field(default_factory=lambda: _bool("ALLOW_ACCEPT_ALL_SEND", False))
     allow_mx_only_send: bool = field(default_factory=lambda: _bool("ALLOW_MX_ONLY_SEND", False))
@@ -160,6 +173,31 @@ class Settings:
             # Never use the retired Dec 1, 2026 2.5 line as a fallback
             if m and "gemini-2.5" not in m and m not in out:
                 out.append(m)
+        return out
+
+    @property
+    def gemini_draft_fallback_list(self) -> list[str]:
+        out = []
+        for part in (self.gemini_draft_model_fallbacks or "").split(","):
+            m = part.strip()
+            if m and "gemini-2." not in m and m not in out:
+                out.append(m)
+        return out
+
+    def high_volume_key_pool(self) -> list[str]:
+        """Keys for high-volume work (classify, extract people): key 1 + key 2, key 3 last-resort fallback."""
+        out: list[str] = []
+        for k in (self.gemini_api_key, self.gemini_api_key2, self.gemini_api_key3):
+            if k and k not in out:
+                out.append(k)
+        return out
+
+    def draft_key_pool(self) -> list[str]:
+        """Keys for low-volume drafting: key 3 primary, falling back to key 1 and key 2."""
+        out: list[str] = []
+        for k in (self.gemini_api_key3, self.gemini_api_key, self.gemini_api_key2):
+            if k and k not in out:
+                out.append(k)
         return out
 
     @property
