@@ -1,8 +1,15 @@
+# jobauto in Docker.
+# Mounts ~/.config/jobautomation read-only so Gmail OAuth files
+# (client_secret.json / token.json) are visible inside the container.
+# Override the host location: JOB_AUTO_HOME=/path/to/config docker compose up
 services:
   jobauto:
     build: .
     env_file: .env
+    environment:
+      JOB_AUTO_DB: /app/data/jobautomation.db
     volumes:
       - ./data:/app/data          # SQLite lives here (gitignored)
       - ./resumes:/app/resumes:ro # your resume PDFs, read-only
+      - ${JOB_AUTO_HOME:-~/.config/jobautomation}:/root/.config/jobautomation:ro
     working_dir: /app

@@ -6,11 +6,13 @@
 
 # yc-oss static API: company directory (NOT a dated funding feed).
 # Only hiring/active startups are kept; YC batch membership NEVER earns funding recency points.
-yc_batches:
+yc_hiring_enabled: true   # companies/hiring.json — YC startups flagged hiring RIGHT NOW (~1.4k)
+yc_hiring_limit: 250
+yc_batches:               # note: spring-2026 does not exist (2026 was winter/summer/fall); winter-2027 = 30 cos
   - winter-2027
   - fall-2026
   - summer-2026
-  - spring-2026
+  - winter-2026
 
 # Funding & launch RSS feeds
 rss_feeds:

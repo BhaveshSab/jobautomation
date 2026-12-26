@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS followups (
   sent_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_followups_status ON followups(status);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_followups_lead_stage ON followups(lead_id, stage);
 
 CREATE TABLE IF NOT EXISTS manual_jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,6 +238,18 @@ class Database:
         self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_company_domain ON leads(company_domain, status)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_source_url ON leads(source_url)")
         self.conn.execute("CREATE INDEX IF NOT EXISTS ix_leads_contact_email ON leads(contact_email)")
+        try:
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_followups_lead_stage ON followups(lead_id, stage)")
+        except sqlite3.IntegrityError:
+            # legacy DBs may hold duplicate (lead_id, stage) rows — collapse to the earliest
+            self.conn.execute(
+                "DELETE FROM followups WHERE id NOT IN (SELECT MIN(id) FROM followups GROUP BY lead_id, stage)")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_followups_lead_stage ON followups(lead_id, stage)")
+            import logging
+            logging.getLogger("jobauto.db").warning(
+                "collapsed duplicate followups rows into UNIQUE(lead_id, stage)")
 
         # Backfill denormalized columns on legacy rows without losing history
         rows = self.conn.execute(
@@ -507,7 +520,9 @@ class Database:
 
     def sends_made_today(self) -> int:
         row = self.conn.execute(
-            "SELECT COUNT(*) c FROM leads WHERE date(sent_at) = date('now') AND status = 'sent'",
+            "SELECT ("
+            "(SELECT COUNT(*) FROM leads WHERE date(sent_at) = date('now') AND status = 'sent') + "
+            "(SELECT COUNT(*) FROM followups WHERE status = 'sent' AND date(sent_at) = date('now'))) AS c",
         ).fetchone()
         return int(row["c"])
 
@@ -519,11 +534,18 @@ class Database:
 
     # ---------- followups ----------
     def insert_followup(self, lead_id: int, stage: int, subject: str, body: str, status: str = "pending_approval") -> int:
-        cur = self.conn.execute(
-            "INSERT INTO followups(lead_id, stage, subject, body, status, sent_at) VALUES (?,?,?,?,?,?)",
-            (lead_id, stage, subject, body, status, utcnow() if status == "sent" else ""))
-        self.conn.commit()
-        return int(cur.lastrowid)
+        try:
+            cur = self.conn.execute(
+                "INSERT INTO followups(lead_id, stage, subject, body, status, sent_at) VALUES (?,?,?,?,?,?)",
+                (lead_id, stage, subject, body, status, utcnow() if status == "sent" else ""))
+            self.conn.commit()
+            return int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            # UNIQUE(lead_id, stage): already handled — never duplicate a follow-up
+            import logging
+            logging.getLogger("jobauto.db").info(
+                "followup stage %s for lead %s already exists — not re-inserting", stage, lead_id)
+            return -1
 
     def followups_sent_today(self) -> int:
         row = self.conn.execute(

@@ -74,6 +74,8 @@ def collect_all(settings, db=None) -> list:
     show_hn_days = compute_lookback(db, "show-hn", lookback, max_post_age)
     show_hn_wm = db.get_watermark("show-hn") if db is not None else ""
 
+    if feeds_cfg.get("yc_hiring_enabled", True):
+        stage("yc-hiring", lambda: yc.fetch_yc_hiring(int(feeds_cfg.get("yc_hiring_limit", 250))))
     stage("yc", lambda: yc.fetch_yc(feeds_cfg.get("yc_batches", ["winter-2027", "fall-2026", "summer-2026"])))
     hn_cfg = feeds_cfg.get("hn", {})
     if hn_cfg.get("who_is_hiring", True):

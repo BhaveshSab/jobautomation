@@ -503,7 +503,7 @@ def cmd_doctor(args):
         try:
             from .gemini import GeminiClient
             g = GeminiClient(settings)
-            out = g.generate_json('Return {"pong": true}', max_output_tokens=20)
+            out = g.generate_json('Return {"pong": true}', max_output_tokens=200)
             check(f"Gemini model reachable ({g.model})", bool(out and out.get("pong")), required=False)
         except Exception as e:  # noqa: BLE001
             check("Gemini model reachable", False, str(e), required=False)

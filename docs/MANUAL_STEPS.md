@@ -79,7 +79,13 @@ Every new source below already works without any API key (`jobauto run --dry-run
 
 ## 7. Gmail OAuth (sending / Gmail drafts + reply, bounce & OOO checks)  [~8 min]
 1. https://console.cloud.google.com → create project → **APIs & Services → Library** → enable **Gmail API**.
-2. **OAuth consent screen** → External → add yourself under **Test users** (scopes requested at sign-in: `gmail.send`, `gmail.compose`, `gmail.readonly`).
+2. **OAuth consent screen** → External → add yourself under **Test users**.
+2a. **Data Access** (Google Auth Platform sidebar → **Data Access** → **Add or remove scopes**) — add EXACTLY these three (same as what the app requests at sign-in; do NOT add `gmail.modify` or `https://mail.google.com/` — the app never writes/deletes mail):
+    - `https://www.googleapis.com/auth/gmail.send` — **Sensitive** — send mail as you, only after you tap Approve (`SEND_MODE=send`).
+    - `https://www.googleapis.com/auth/gmail.compose` — **Restricted** — create/edit drafts (the default `SEND_MODE=draft` flow). Can also send; jobauto sends only on your explicit Approve.
+    - `https://www.googleapis.com/auth/gmail.readonly` — **Restricted** — reply/bounce/OOO detection and the `Outreach/Alerts` digest lane. Read-only.
+    You will see an "unverified app" warning: proceed via **Advanced → Go to <app> (unsafe)** — a single-user personal app with ≤100 users is expected to stay unverified; removing it requires Google's OAuth verification (and eventually a third-party security assessment for Restricted scopes), which is overkill for personal use.
+2b. **Publish the app** (important!): **Audience / Publishing status** → **Publish app** → Confirm. In "Testing" mode Google expires refresh tokens after **7 days** and `jobauto` silently stops sending — you would have to re-run `jobauto gmail-auth` weekly. Publishing an unverified personal app keeps it working; you are the only user.
 3. **Credentials → Create Credentials → OAuth client ID → Desktop app** → **Download JSON** → save to `~/.config/jobautomation/client_secret.json` (Windows: `C:\Users\<you>\.config\jobautomation\client_secret.json`).
 4. Run `jobauto gmail-auth` → browser opens → sign in → allow → token saved (chmod 600 on POSIX).
 5. **Draft mode (default, `SEND_MODE=draft`):** approving a card saves a Gmail *draft* and marks lead `status='gmail_draft'` (not sent). After you review and click Send in Gmail, the next `jobauto followups` or `jobauto check-replies` run detects it in your Sent folder and flips it to `status='sent'` with the **real send timestamp**.
@@ -149,7 +155,7 @@ On Linux/macOS cron:
 0 9 * * * cd /path/to/jobautomation && ./.venv/bin/jobauto run >> data/run.log 2>&1
 30 9 * * * cd /path/to/jobautomation && ./.venv/bin/jobauto followups >> data/followups.log 2>&1
 ```
-Docker note: if running via `docker compose`, set `JOB_AUTO_DB=/app/data/jobautomation.db` in `.env` (or compose environment) so the container writes inside the mounted `./data` volume.
+Docker note: if running via `docker compose`, set `JOB_AUTO_DB=/app/data/jobautomation.db` in `.env` (or compose environment) so the container writes inside the mounted `./data` volume. The compose file now also mounts `${JOB_AUTO_HOME:-~/.config/jobautomation}` read-only at `/root/.config/jobautomation` so the Gmail OAuth files are visible inside the container — previously the container could not see `client_secret.json`/`token.json` and OAuth could never complete there. Set `JOB_AUTO_HOME` if your config dir lives elsewhere.
 
 ## 12. When to flip to SEND_MODE=send
 Only after a clean week in `SEND_MODE=draft` with low bounce rates. Keep `DAILY_SEND_CAP=10`. `jobauto check-replies` (or automatic pre-follow-up checks) marks `replied` / `bounced` and cancels pending follow-ups automatically.
