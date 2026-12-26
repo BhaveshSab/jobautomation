@@ -138,56 +138,181 @@ def _map_hunter_status(status: str | None) -> tuple[str, str] | None:
     return None
 
 
+def verifier_order(settings) -> list[str]:
+    """Configured verifier waterfall order (default zerobounce -> salesql_verify -> reoon)."""
+    raw = getattr(settings, "verifier_waterfall_order", "") or "zerobounce,salesql_verify,reoon"
+    default = ("zerobounce", "salesql_verify", "reoon")
+    aliases = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify", "zb": "zerobounce"}
+    out: list[str] = []
+    for part in str(raw).split(","):
+        name = part.strip().lower().replace("-", "_")
+        name = aliases.get(name, name)
+        if name in default and name not in out:
+            out.append(name)
+    return out or list(default)
+
+
+def _note_attempt(sink, provider: str, outcome: str, reason: str = ""):
+    if sink is None:
+        return
+    try:
+        sink.append({"provider": provider, "outcome": outcome, "error_code_or_reason": str(reason or "")[:160]})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _verdict_outcome(st: str) -> str:
+    if st == VERIFY_VALID:
+        return "accepted"
+    if st == VERIFY_CATCH_ALL:
+        return "catch_all"
+    if st == VERIFY_UNKNOWN:
+        return "unknown"
+    return "rejected"
+
+
+def _parse_modern_verdict(res) -> tuple[str, str, str, str]:
+    """Normalize a SalesQL/Reoon verifier result -> (status, detail, raw_status, error)."""
+    if res is None:
+        return VERIFY_UNKNOWN, "", "", ""
+    if isinstance(res, str):
+        st = normalize_verify_status(res)
+        return st, f"{res}", res, ""
+    if not isinstance(res, dict):
+        return VERIFY_UNKNOWN, "", "", ""
+    raw = str(res.get("raw_status") or res.get("status") or res.get("result") or "").strip()
+    st = normalize_verify_status(res.get("status") or res.get("email_verification_status") or raw)
+    detail = str(res.get("detail") or "")
+    error = str(res.get("error") or res.get("reason") or "")
+    return st, detail, raw, error
+
+
 def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo_verifier=None,
-                          zerobounce_verifier=None) -> tuple[str, str, str]:
+                          zerobounce_verifier=None, salesql_verifier=None, reoon_verifier=None,
+                          attempt_sink: list | None = None,
+                          skip_reasons: dict | None = None) -> tuple[str, str, str]:
     """Returns (verify_status, detail, email_verifier_label).
 
-    Order:
+    Order (strict fail-through, isolated try/except per provider):
       1. syntax + disposable (free)
-      2. ZeroBounce `/v2/validate` (primary standalone verifier, when callable returns a result)
-      3. Hunter Verifier ONLY when ZeroBounce is unavailable/capped/disabled or returned a transient error
-         (free MX/A checked before spending 0.5 Hunter credit)
-      4. Optional Prospeo (only if configured) -> SMTP probe (opt-in) -> MX-only fallback (`mx_only`).
+      2. configured verifier waterfall (default):
+         ZeroBounce `/v2/validate` -> SalesQL MCP `verify_email` -> Reoon Email Verifier (Power Mode).
+         `valid`/`safe` stops immediately; definitive bad (invalid/spamtrap/...) stops immediately;
+         `catch_all` marks and stops; `unknown`/missing/error falls through to the next verifier.
+      3. Legacy tail when all configured verifiers are inconclusive/unavailable:
+         free MX/A check -> Hunter Verifier (only when enabled) -> optional Prospeo -> SMTP probe -> `mx_only`.
     """
     email = (email or "").strip().lower()
     if not syntax_ok(email):
         return VERIFY_INVALID, "syntax error", "none"
     if disposable(email):
         return VERIFY_INVALID, "disposable domain", "none"
+    skip_reasons = skip_reasons or {}
 
-    # 1) ZeroBounce primary standalone verifier
-    if zerobounce_verifier is not None:
-        try:
-            zb = zerobounce_verifier(email)
-        except Exception as e:  # noqa: BLE001
-            log.info("ZeroBounce verifier raised %s — falling back", type(e).__name__)
+    for provider in verifier_order(settings):
+        if provider == "zerobounce":
+            if zerobounce_verifier is None:
+                reason = skip_reasons.get("zerobounce", "no_key")
+                if reason not in ("no_key", ""):
+                    _note_attempt(attempt_sink, "zerobounce", "skipped", reason)
+                continue
             zb = None
-        if isinstance(zb, dict):
-            raw_st = str(zb.get("status") or zb.get("email_verification_status") or "").strip()
-            mx_flag = parse_bool(zb.get("mx_found")) if "mx_found" in zb else None
-            sub = str(zb.get("sub_status") or "").strip()
-            role_based = bool(zb.get("role_based")) or "role_based" in sub
-            if raw_st:
-                st = normalize_verify_status(raw_st)
-                if mx_flag is False and st != VERIFY_CATCH_ALL:
-                    st = VERIFY_INVALID
-                if st == VERIFY_VALID and mx_flag is False:
-                    st = VERIFY_INVALID
-                # spamtrap/abuse/do_not_mail are preserved in email_verification_status, never sendable
-                label_detail = f"zerobounce:{raw_st}" + (f" (sub_status={sub})" if sub else "")
-                if role_based:
-                    label_detail += " role_based"
-                return st, label_detail, "zerobounce"
-            # No status in response = transient/unusable -> fall back to Hunter Verifier
-        elif zb:
-            mapped = _map_hunter_status(str(zb))
-            if mapped:
-                st, label = mapped
-                return st, f"zerobounce:{label}", "zerobounce"
+            try:
+                zb = zerobounce_verifier(email)
+            except Exception as e:  # noqa: BLE001
+                log.info("ZeroBounce verifier raised %s — falling through", type(e).__name__)
+                zb = None
+            if isinstance(zb, dict):
+                raw_st = str(zb.get("status") or zb.get("email_verification_status") or "").strip()
+                mx_flag = parse_bool(zb.get("mx_found")) if "mx_found" in zb else None
+                sub = str(zb.get("sub_status") or "").strip()
+                role_based = bool(zb.get("role_based")) or "role_based" in sub
+                if raw_st:
+                    st = normalize_verify_status(raw_st)
+                    if mx_flag is False and st != VERIFY_CATCH_ALL:
+                        st = VERIFY_INVALID
+                    if st == VERIFY_VALID and mx_flag is False:
+                        st = VERIFY_INVALID
+                    # spamtrap/abuse/do_not_mail are preserved in email_verification_status, never sendable
+                    label_detail = f"zerobounce:{raw_st}" + (f" (sub_status={sub})" if sub else "")
+                    if role_based:
+                        label_detail += " role_based"
+                    if st == VERIFY_UNKNOWN:
+                        _note_attempt(attempt_sink, "zerobounce", "unknown", raw_st)
+                        continue  # inconclusive -> next verifier
+                    _note_attempt(attempt_sink, "zerobounce", _verdict_outcome(st), raw_st)
+                    return st, label_detail, "zerobounce"
+                # No status in response = transient/unusable -> next verifier
+                _note_attempt(attempt_sink, "zerobounce", "error", zb.get("error") or "no_status")
+            elif zb:
+                mapped = _map_hunter_status(str(zb))
+                if mapped:
+                    st, label = mapped
+                    if st == VERIFY_UNKNOWN:
+                        _note_attempt(attempt_sink, "zerobounce", "unknown", label)
+                        continue
+                    _note_attempt(attempt_sink, "zerobounce", _verdict_outcome(st), label)
+                    return st, f"zerobounce:{label}", "zerobounce"
+                _note_attempt(attempt_sink, "zerobounce", "error", "unparseable")
+            else:
+                _note_attempt(attempt_sink, "zerobounce", "error", "no_result")
+            continue
 
-    # 2) Hunter Verifier fallback — MX checked free first (0.5 credit only within cap)
+        if provider == "salesql_verify":
+            if salesql_verifier is None:
+                reason = skip_reasons.get("salesql_verify", "no_key")
+                if reason not in ("no_key", ""):
+                    _note_attempt(attempt_sink, "salesql_verify", "skipped", reason)
+                continue
+            try:
+                res = salesql_verifier(email)
+            except Exception as e:  # noqa: BLE001
+                log.info("SalesQL verifier raised %s — falling through", type(e).__name__)
+                res = None
+            st, detail, raw, err = _parse_modern_verdict(res)
+            if st == VERIFY_VALID:
+                _note_attempt(attempt_sink, "salesql_verify", "accepted", raw or "valid")
+                return VERIFY_VALID, detail or f"salesql:{raw or 'valid'}", "salesql"
+            if st == VERIFY_CATCH_ALL:
+                _note_attempt(attempt_sink, "salesql_verify", "catch_all", raw or "catch_all")
+                return VERIFY_CATCH_ALL, detail or f"salesql:{raw or 'catch_all'}", "salesql"
+            if st not in (VERIFY_UNKNOWN, "", VERIFY_MX_OK) and st != "role_account":
+                _note_attempt(attempt_sink, "salesql_verify", "rejected", raw or st)
+                return st, detail or f"salesql:{raw or st}", "salesql"
+            if st == "role_account":
+                _note_attempt(attempt_sink, "salesql_verify", "rejected", "role_account")
+                return VERIFY_INVALID, detail or "salesql:role_account", "salesql"
+            _note_attempt(attempt_sink, "salesql_verify", "error" if err else "unknown", err or raw or "unknown")
+            continue
+
+        if provider == "reoon":
+            if reoon_verifier is None:
+                reason = skip_reasons.get("reoon", "no_key")
+                if reason not in ("no_key", ""):
+                    _note_attempt(attempt_sink, "reoon", "skipped", reason)
+                continue
+            try:
+                res = reoon_verifier(email)
+            except Exception as e:  # noqa: BLE001
+                log.info("Reoon verifier raised %s — falling through", type(e).__name__)
+                res = None
+            st, detail, raw, err = _parse_modern_verdict(res)
+            if st == VERIFY_VALID:
+                _note_attempt(attempt_sink, "reoon", "accepted", raw or "safe")
+                return VERIFY_VALID, detail or f"reoon:{raw or 'safe'}", "reoon"
+            if st == VERIFY_CATCH_ALL:
+                _note_attempt(attempt_sink, "reoon", "catch_all", raw or "catch_all")
+                return VERIFY_CATCH_ALL, detail or f"reoon:{raw or 'catch_all'}", "reoon"
+            if st not in (VERIFY_UNKNOWN, "", VERIFY_MX_OK):
+                _note_attempt(attempt_sink, "reoon", "rejected", raw or st)
+                return st, detail or f"reoon:{raw or st}", "reoon"
+            _note_attempt(attempt_sink, "reoon", "error" if err else "unknown", err or raw or "unknown")
+            continue
+
+    # 2) Legacy tail — free MX check first (0.5 Hunter credit only within cap)
     mx_ok = has_mx(email)
     if not mx_ok:
+        _note_attempt(attempt_sink, "mx_only", "rejected", "no_mx")
         return VERIFY_INVALID, "no MX/A record for domain", "mx_only"
 
     if hunter_verifier is not None and getattr(settings, "hunter_verify", True):
@@ -198,32 +323,43 @@ def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo
             mapped = None
         if mapped:
             st, label = mapped
+            _note_attempt(attempt_sink, "hunter_verifier", _verdict_outcome(st), label)
             return st, f"hunter_verifier:{label}", "hunter_verifier"
+        _note_attempt(attempt_sink, "hunter_verifier", "error", "no_result")
 
     if prospeo_verifier is not None:
-        raw = prospeo_verifier(email)
+        try:
+            raw = prospeo_verifier(email)
+        except Exception:  # noqa: BLE001
+            raw = None
         st = normalize_verify_status(raw)
         m = {"valid": VERIFY_VALID, "catch_all": VERIFY_CATCH_ALL,
              "invalid": VERIFY_INVALID, "unknown": VERIFY_UNKNOWN}
         if st in m:
+            _note_attempt(attempt_sink, "prospeo", _verdict_outcome(m[st]), st)
             return m[st], f"prospeo:{st}", "prospeo"
 
     if getattr(settings, "smtp_probe", False):
         probe = smtp_probe(email)
         if probe is True:
+            _note_attempt(attempt_sink, "mx_only", "accepted", "smtp:250")
             return VERIFY_VALID, "smtp:250", "mx_only"
         if probe is False:
+            _note_attempt(attempt_sink, "mx_only", "rejected", "smtp:550")
             return VERIFY_INVALID, "smtp:550", "mx_only"
+        _note_attempt(attempt_sink, "mx_only", "unknown", "smtp:inconclusive")
         return VERIFY_MX_OK, "mx ok, smtp inconclusive", "mx_only"
+    _note_attempt(attempt_sink, "mx_only", "unknown", "mx_only")
     return VERIFY_MX_OK, "mx ok (mx_only, not upstream-verified)", "mx_only"
 
 
 def verify_email(email: str, settings, hunter_verifier=None, prospeo_verifier=None,
-                 zerobounce_verifier=None) -> tuple[str, str]:
+                 zerobounce_verifier=None, salesql_verifier=None, reoon_verifier=None) -> tuple[str, str]:
     """Backward-compatible 2-tuple wrapper around verify_email_detailed."""
     st, detail, _ = verify_email_detailed(
         email, settings, hunter_verifier=hunter_verifier,
-        prospeo_verifier=prospeo_verifier, zerobounce_verifier=zerobounce_verifier)
+        prospeo_verifier=prospeo_verifier, zerobounce_verifier=zerobounce_verifier,
+        salesql_verifier=salesql_verifier, reoon_verifier=reoon_verifier)
     return st, detail
 
 

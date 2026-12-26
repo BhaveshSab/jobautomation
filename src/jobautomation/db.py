@@ -5,6 +5,7 @@ jobautomation.db files upgrade in place without losing any history.
 """
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -90,7 +91,9 @@ CREATE TABLE IF NOT EXISTS leads (
   apply_deadline TEXT NOT NULL DEFAULT '',
   linkedin_comment TEXT NOT NULL DEFAULT '',
   linkedin_dm TEXT NOT NULL DEFAULT '',
-  linkedin_connect_note TEXT NOT NULL DEFAULT ''
+  linkedin_connect_note TEXT NOT NULL DEFAULT '',
+  finder_attempts TEXT NOT NULL DEFAULT '[]',
+  verifier_attempts TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS ix_leads_status ON leads(status);
 CREATE INDEX IF NOT EXISTS ix_leads_domain ON leads(domain);
@@ -172,6 +175,8 @@ _MIGRATION_COLS = [
     ("linkedin_comment", "TEXT NOT NULL DEFAULT ''"),
     ("linkedin_dm", "TEXT NOT NULL DEFAULT ''"),
     ("linkedin_connect_note", "TEXT NOT NULL DEFAULT ''"),
+    ("finder_attempts", "TEXT NOT NULL DEFAULT '[]'"),
+    ("verifier_attempts", "TEXT NOT NULL DEFAULT '[]'"),
 ]
 
 
@@ -636,6 +641,96 @@ class Database:
 
     def tomba_daily_spend(self, n: int = 1) -> int:
         return int(self.kv_incr(f"tomba_{ist_today()}", int(n)))
+
+    # ---- SalesQL MCP / Reoon daily ledgers (IST date rollover; SalesQL enrich + verify are separate pools) ----
+    def salesql_daily_used(self) -> int:
+        try:
+            return int(float(self.kv_get(f"salesql_{ist_today()}", "0")))
+        except ValueError:
+            return 0
+
+    def salesql_daily_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"salesql_{ist_today()}", int(n)))
+
+    def salesql_verify_daily_used(self) -> int:
+        try:
+            return int(float(self.kv_get(f"salesql_verify_{ist_today()}", "0")))
+        except ValueError:
+            return 0
+
+    def salesql_verify_daily_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"salesql_verify_{ist_today()}", int(n)))
+
+    def reoon_daily_used(self) -> int:
+        try:
+            return int(float(self.kv_get(f"reoon_{ist_today()}", "0")))
+        except ValueError:
+            return 0
+
+    def reoon_daily_spend(self, n: int = 1) -> int:
+        return int(self.kv_incr(f"reoon_{ist_today()}", int(n)))
+
+    def cache_lookup_person(self, *, linkedin_url: str = "", name: str = "", domain: str = "",
+                            max_age_days: int = 30) -> Optional[dict]:
+        """Find a recently verified contact for a person in SQLite BEFORE spending finder credits.
+
+        Matches by normalized LinkedIn URL (stored on decision_makers entries) OR by full name within the
+        same company domain (lead primary contact or decision_makers entry). Returns a dict or None.
+        """
+        li = (linkedin_url or "").strip().lower().split("?")[0].rstrip("/")
+        nm = " ".join((name or "").strip().lower().split())
+        cdom = canonical_company_domain(domain or "") or (domain or "").strip().lower()
+        if not li and not (nm and cdom):
+            return None
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, max_age_days))).isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            "SELECT domain, company_domain, contact_email, contact_name, contact_first, contact_last, contact_role, "
+            "email_provider, email_verifier, verify_status, verified_at, decision_makers FROM leads "
+            "WHERE verify_status = 'valid' AND verified_at != '' AND julianday(verified_at) >= julianday(?) "
+            "AND contact_email != '' ORDER BY julianday(verified_at) DESC LIMIT 500",
+            (cutoff,),
+        ).fetchall()
+
+        def _norm_name(s: str) -> str:
+            return " ".join(str(s or "").strip().lower().split())
+
+        for r in rows:
+            r_dom = (r["company_domain"] or r["domain"] or "").strip().lower()
+            r_cdom = canonical_company_domain(r["domain"] or "") or r_dom
+            if cdom and not li and cdom not in (r_dom, r_cdom):
+                continue
+            # 1) extra decision-maker contacts stored as JSON on the lead
+            try:
+                dms = json.loads(r["decision_makers"] or "[]") if r["decision_makers"] else []
+            except (ValueError, TypeError):
+                dms = []
+            for dm in dms if isinstance(dms, list) else []:
+                if not isinstance(dm, dict):
+                    continue
+                em = str(dm.get("email") or "").strip().lower()
+                if not em or "@" not in em:
+                    continue
+                if str(dm.get("verify_status") or "").lower() != "valid":
+                    continue
+                d_li = str(dm.get("linkedin_url") or "").strip().lower().split("?")[0].rstrip("/")
+                d_name = _norm_name(dm.get("name") or f"{dm.get('first', '')} {dm.get('last', '')}")
+                if (li and d_li and li == d_li) or (nm and d_name and nm == d_name):
+                    if li and not d_li and cdom and cdom not in (r_dom, r_cdom):
+                        continue
+                    return {"email": em, "name": dm.get("name") or "", "role": dm.get("role") or "",
+                            "verify_status": "valid", "email_provider": dm.get("email_provider") or r["email_provider"] or "",
+                            "email_verifier": dm.get("email_verifier") or r["email_verifier"] or "",
+                            "verified_at": r["verified_at"] or "", "linkedin_url": d_li}
+            # 2) primary contact on the lead row (name+domain only — leads table has no linkedin_url column)
+            if nm:
+                em = (r["contact_email"] or "").strip().lower()
+                p_name = _norm_name(r["contact_name"] or f"{r['contact_first'] or ''} {r['contact_last'] or ''}")
+                if em and p_name and nm == p_name:
+                    return {"email": em, "name": r["contact_name"] or "", "role": r["contact_role"] or "",
+                            "verify_status": "valid", "email_provider": r["email_provider"] or "",
+                            "email_verifier": r["email_verifier"] or "", "verified_at": r["verified_at"] or "",
+                            "linkedin_url": ""}
+        return None
 
     def count_verified_named_contacts(self, domain: str, exclude_lead_id: int | None = None) -> int:
         """Count already-saved verified named contacts for a company (excludes role mailboxes, catch-all, bounced)."""

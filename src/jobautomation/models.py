@@ -108,9 +108,11 @@ class Lead:
     is_genuine: Optional[bool] = None
     genuineness_confidence: int = 0
     classification_json: str = ""
-    email_provider: str = ""        # post_inline | site_inline | hunter | datagma | snov | tomba | pattern | manual
-    email_verifier: str = ""        # hunter_finder | zerobounce | hunter_verifier | datagma | mx_only | none
+    email_provider: str = ""        # post_inline | site_inline | hunter | datagma | snov | tomba | salesql | pattern | manual
+    email_verifier: str = ""        # hunter_finder | zerobounce | salesql | reoon | hunter_verifier | datagma | mx_only | none
     email_verification_status: str = ""
+    finder_attempts: list[dict] = field(default_factory=list)    # [{provider, outcome, error_code_or_reason}]
+    verifier_attempts: list[dict] = field(default_factory=list)  # [{provider, outcome, error_code_or_reason}]
     manual_override: bool = False
     gmail_draft_id: str = ""
     gmail_message_id: str = ""
@@ -131,6 +133,8 @@ class Lead:
         d["stack_hits"] = ",".join(self.stack_hits or [])
         d["candidate_emails"] = json.dumps(self.candidate_emails or [], ensure_ascii=False)
         d["decision_makers"] = json.dumps(self.decision_makers or [], ensure_ascii=False)
+        d["finder_attempts"] = json.dumps(self.finder_attempts or [], ensure_ascii=False)
+        d["verifier_attempts"] = json.dumps(self.verifier_attempts or [], ensure_ascii=False)
         return d
 
     @classmethod
@@ -145,7 +149,7 @@ class Lead:
         data["remote_india_eligible"] = None if rie is None else bool(rie)
         sh = data.get("stack_hits")
         data["stack_hits"] = [s for s in sh.split(",") if s] if isinstance(sh, str) else (list(sh) if isinstance(sh, list) else [])
-        for jf in ("candidate_emails", "decision_makers"):
+        for jf in ("candidate_emails", "decision_makers", "finder_attempts", "verifier_attempts"):
             val = data.get(jf)
             if isinstance(val, str):
                 try:

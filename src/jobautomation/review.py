@@ -1,6 +1,7 @@
 """Human approval gate. Terminal UI + Telegram bot UI. Nothing sends without your tap."""
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -22,6 +23,31 @@ def _get(row, key: str, default=""):
         return default if v is None else v
     except Exception:  # noqa: BLE001
         return getattr(row, key, default)
+
+
+def format_attempts(raw, limit: int = 8) -> str:
+    """Compact one-line audit summary for finder_attempts / verifier_attempts (JSON list)."""
+    if not raw:
+        return ""
+    items = raw
+    if isinstance(raw, str):
+        try:
+            items = json.loads(raw)
+        except (ValueError, TypeError):
+            return raw[:200]
+    if not isinstance(items, list):
+        return ""
+    parts = []
+    for it in items[:limit]:
+        if not isinstance(it, dict):
+            continue
+        p = str(it.get("provider") or "?")
+        o = str(it.get("outcome") or "?")
+        r = str(it.get("error_code_or_reason") or "")
+        parts.append(f"{p}:{o}" + (f"({r})" if r else ""))
+    if len(items) > limit:
+        parts.append(f"+{len(items) - limit} more")
+    return " -> ".join(parts)
 
 
 def _resume_exists(p: str) -> bool:
@@ -53,6 +79,12 @@ def render_card(row) -> str:
         f"Subject: {_get(row, 'subject')}",
         f"Track: {track} · Project: {_get(row, 'matched_project')}",
     ]
+    finder_trail = format_attempts(_get(row, "finder_attempts"))
+    verifier_trail = format_attempts(_get(row, "verifier_attempts"))
+    if finder_trail:
+        lines.append(f"Finder trail: {finder_trail}")
+    if verifier_trail:
+        lines.append(f"Verifier trail: {verifier_trail}")
     if _get(row, "apply_deadline"):
         lines.append(f"⏰ DEADLINE (priority review): {_get(row, 'apply_deadline')}")
     if _get(row, "personalization_evidence"):

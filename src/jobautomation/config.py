@@ -62,11 +62,13 @@ _SECRET_ENV_KEYS = (
     "HUNTER_API_KEY", "HUNTER_API_KEY2", "HUNTER_API_KEY3",
     "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
     "SNOV_CLIENT_ID", "SNOV_CLIENT_SECRET", "TOMBA_API_KEY", "TOMBA_SECRET_KEY",
+    "SALESQL_MCP_KEY", "REOON_API_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
     "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
 _URL_SECRET_QS = re.compile(r"([?&](?:api_key|apikey|apiid|key|token|access_token|auth_key)=)([^&\s]+)", re.I)
 _AI_KEY = re.compile(r"AIza[A-Za-z0-9_\-]{20,}")
+_BEARER_TOKEN = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]{8,}", re.I)
 
 
 def redact_secrets(text: str) -> str:
@@ -78,7 +80,25 @@ def redact_secrets(text: str) -> str:
             s = s.replace(val, "***")
     s = _URL_SECRET_QS.sub(r"\1***", s)
     s = _AI_KEY.sub("***", s)
+    s = _BEARER_TOKEN.sub(r"\1***", s)
     return s
+
+
+FINDER_ORDER_DEFAULT = ("hunter", "datagma", "snov", "tomba", "salesql")
+VERIFIER_ORDER_DEFAULT = ("zerobounce", "salesql_verify", "reoon")
+_FINDER_ORDER_ALIASES = {"salesql_mcp": "salesql", "salesql_verify": "salesql"}
+_VERIFIER_ORDER_ALIASES = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify", "zb": "zerobounce"}
+
+
+def parse_provider_order(raw: str, default: tuple[str, ...], aliases: dict | None = None) -> list[str]:
+    """Parse a comma-separated waterfall order; unknown names ignored, empty -> default order."""
+    out: list[str] = []
+    for part in str(raw or "").split(","):
+        name = part.strip().lower().replace("-", "_")
+        name = (aliases or {}).get(name, name)
+        if name in default and name not in out:
+            out.append(name)
+    return out or list(default)
 
 
 @dataclass
@@ -116,6 +136,20 @@ class Settings:
     tomba_daily_cap: int = field(default_factory=lambda: _int("TOMBA_DAILY_CAP", 2))
     # Tomba requests can be slow: timeout is clamped to >= 180s (configurable, respects pipeline limits).
     tomba_timeout_seconds: int = field(default_factory=lambda: max(180, _int("TOMBA_TIMEOUT_SECONDS", 180)))
+    # SalesQL MCP server (final fallback finder #5 + fallback verifier #2; Streamable HTTP + Bearer key).
+    salesql_mcp_url: str = field(default_factory=lambda: os.environ.get("SALESQL_MCP_URL", "https://mcp.salesql.com/mcp").strip() or "https://mcp.salesql.com/mcp")
+    salesql_mcp_key: str = field(default_factory=lambda: os.environ.get("SALESQL_MCP_KEY", "").strip())
+    # Separate IST daily credit pools: enrichment (enrich_person) vs verification (verify_email).
+    salesql_daily_cap: int = field(default_factory=lambda: _int("SALESQL_DAILY_CAP", 5))
+    salesql_verify_daily_cap: int = field(default_factory=lambda: _int("SALESQL_VERIFY_DAILY_CAP", 10))
+    # Reoon Email Verifier (Power Mode ONLY — never quick; timeout clamped to >= 90s; max 5 concurrent).
+    reoon_api_key: str = field(default_factory=lambda: os.environ.get("REOON_API_KEY", "").strip())
+    reoon_daily_cap: int = field(default_factory=lambda: _int("REOON_DAILY_CAP", 20))
+    reoon_timeout_seconds: int = field(default_factory=lambda: max(90, _int("REOON_TIMEOUT_SECONDS", 120)))
+    reoon_concurrency: int = field(default_factory=lambda: max(1, min(5, _int("REOON_CONCURRENCY", 5))))
+    # Strict fail-through waterfall order overrides (comma-separated provider names).
+    finder_waterfall_order: str = field(default_factory=lambda: os.environ.get("FINDER_WATERFALL_ORDER", ",".join(FINDER_ORDER_DEFAULT)).strip())
+    verifier_waterfall_order: str = field(default_factory=lambda: os.environ.get("VERIFIER_WATERFALL_ORDER", ",".join(VERIFIER_ORDER_DEFAULT)).strip())
     # Max verified named contacts to collect per company (1-2). Downstream backup providers are skipped once reached.
     max_contacts_per_company: int = field(default_factory=lambda: max(1, min(2, _int("MAX_CONTACTS_PER_COMPANY", 2))))
     prospeo_api_key: str = field(default_factory=lambda: os.environ.get("PROSPEO_API_KEY", "").strip())
@@ -222,6 +256,16 @@ class Settings:
             if k and k not in out:
                 out.append(k)
         return out
+
+    @property
+    def finder_order(self) -> list[str]:
+        """Finder waterfall order (default Hunter -> Datagma -> Snov.io -> Tomba.io -> SalesQL MCP)."""
+        return parse_provider_order(self.finder_waterfall_order, FINDER_ORDER_DEFAULT, _FINDER_ORDER_ALIASES)
+
+    @property
+    def verifier_order(self) -> list[str]:
+        """Verifier waterfall order (default ZeroBounce -> SalesQL verify_email -> Reoon Power Mode)."""
+        return parse_provider_order(self.verifier_waterfall_order, VERIFIER_ORDER_DEFAULT, _VERIFIER_ORDER_ALIASES)
 
     @property
     def sendable_verify_statuses(self) -> set[str]:

@@ -23,8 +23,10 @@ NEVER calls `/v2/guessformat`. Never spends credits on apply_manual leads.
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
+import threading
 import time
 
 from . import http
@@ -236,6 +238,16 @@ class HunterClient:
         self.db = db
         self.disabled = False
         self._disabled_keys: set[str] = set()
+        self.last_error = ""
+
+    def skip_reason(self) -> str:
+        if not self.keys:
+            return "no_key"
+        if not self.available:
+            return "disabled"
+        if self.finder_cap_reached():
+            return "monthly_cap"
+        return ""
 
     def _slot(self, key: str) -> int:
         try:
@@ -290,6 +302,7 @@ class HunterClient:
     def find_email(self, first: str, last: str, domain: str, full_name: str = "") -> dict | None:
         """Hunter Email Finder — 1.0 credit, ALREADY returns verification.status (no Verifier call)."""
         domain = normalize_domain(domain)
+        self.last_error = ""
         if not self.available or not domain:
             return None
         first = (first or "").strip()
@@ -312,18 +325,22 @@ class HunterClient:
             try:
                 r = http.get(f"{self.BASE}/email-finder", params=params, timeout=20)
             except Exception as e:  # noqa: BLE001
+                self.last_error = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
                 log.warning("Hunter email-finder failed (%s): %s", self._label(slot), redact_secrets(e))
                 continue
             if r.status_code in (401, 403):
                 self._mark_dead(key)
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Hunter auth/credit failed HTTP %s on %s — disabling it and trying backup key",
                             r.status_code, self._label(slot))
                 continue
             if r.status_code == 429 or self._is_credit_error(r):
+                self.last_error = "http_429" if r.status_code == 429 else "credits_exhausted"
                 log.warning("Hunter key %s credits exhausted / rate limited (HTTP %s) — trying backup key",
                             self._label(slot), r.status_code)
                 continue
             if r.status_code != 200:
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Hunter email-finder HTTP %s on %s", r.status_code, self._label(slot))
                 return None
             data = (r.json() or {}).get("data") or {}
@@ -331,6 +348,7 @@ class HunterClient:
             if email:
                 self.db.hunter_credit_spend(KEY_HUNTER_FINDER, 1, key_slot=slot)
                 self.key = key
+                self.last_error = ""
                 ver = normalize_verify_status((data.get("verification") or {}).get("status"))
                 pos = str(data.get("position") or "").strip()
                 return {"email": email, "score": data.get("score"), "position": pos,
@@ -451,6 +469,16 @@ class DatagmaClient:
         self.db = db
         self.disabled = False
         self.cap = int(getattr(settings, "datagma_monthly_cap", 90) or 90)
+        self.last_error = ""
+
+    def skip_reason(self) -> str:
+        if not self.key:
+            return "no_key"
+        if self.disabled:
+            return "disabled"
+        if self.cap_reached():
+            return "monthly_cap"
+        return ""
 
     @property
     def available(self) -> bool:
@@ -468,6 +496,7 @@ class DatagmaClient:
         """
         if not self.available:
             return None
+        self.last_error = ""
         first_name, last_name = (first_name or "").strip(), (last_name or "").strip()
         name = (full_name or f"{first_name} {last_name}".strip()).strip()
         if not name and not linkedin_slug:
@@ -492,6 +521,7 @@ class DatagmaClient:
             try:
                 r = http.get(self.FIND_URL, params=params, timeout=25)
             except Exception as e:  # noqa: BLE001
+                self.last_error = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
                 log.warning("Datagma request failed (attempt %d): %s", attempt + 1, redact_secrets(type(e).__name__))
                 if attempt < 2:
                     time.sleep(min(1.0 * (2 ** attempt), 4.0))
@@ -500,9 +530,11 @@ class DatagmaClient:
 
             if r.status_code in (401, 403):
                 self.disabled = True
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Datagma auth failed HTTP %s — disabling Datagma for rest of run (no retry). Check DATAGMA_API_KEY.", r.status_code)
                 return None
             if r.status_code == 429 or r.status_code >= 500:
+                self.last_error = "http_429" if r.status_code == 429 else f"http_{r.status_code}"
                 delay = min(float(getattr(r, "headers", {}).get("Retry-After", 0) or 0), 8.0) or min(1.0 * (2 ** attempt), 4.0)
                 if attempt < 2:
                     log.info("Datagma HTTP %s — backing off %.1fs", r.status_code, delay)
@@ -511,12 +543,14 @@ class DatagmaClient:
                 log.warning("Datagma HTTP %s persisted — giving up for this lead", r.status_code)
                 return None
             if r.status_code != 200:
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Datagma findEmail HTTP %s — skipping", r.status_code)
                 return None
 
             try:
                 body = r.json()
             except Exception:  # noqa: BLE001
+                self.last_error = "malformed_json"
                 return None
             parsed = self._parse_find_body(body)
             if not parsed or not parsed.get("email"):
@@ -887,6 +921,16 @@ class SnovClient:
         self._token = ""
         self._token_expires_at = 0.0
         self._last_request_at = 0.0
+        self.last_error = ""
+
+    def skip_reason(self) -> str:
+        if not (self.client_id and self.client_secret):
+            return "no_key"
+        if self.disabled:
+            return "disabled"
+        if self.cap_reached():
+            return "daily_cap"
+        return ""
 
     @property
     def available(self) -> bool:
@@ -968,6 +1012,7 @@ class SnovClient:
                 else:
                     r = http.get(url, params=params or None, headers=headers, timeout=30)
             except Exception as e:  # noqa: BLE001
+                self.last_error = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
                 log.warning("Snov.io request failed (%s): %s", url.rsplit("/", 1)[-1], redact_secrets(type(e).__name__))
                 return None
             if r.status_code == 401 and attempt == 0:
@@ -977,6 +1022,7 @@ class SnovClient:
                 continue
             if r.status_code in (401, 403):
                 self.disabled = True
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Snov.io auth failed HTTP %s — disabling Snov.io for rest of run.", r.status_code)
                 return None
             return r
@@ -1097,9 +1143,11 @@ class SnovClient:
         Empty list/None on error/empty. 'not_enough_credits' disables Snov.io for the rest of the run.
         """
         empty = None if raw_body else []
+        self.last_error = ""
 
         def _no_credits():
             self.disabled = True
+            self.last_error = "not_enough_credits"
             log.warning("Snov.io reports not_enough_credits — disabling Snov.io for the rest of this run")
 
         r = self._request("POST", start_url, json_body=payload)
@@ -1113,11 +1161,13 @@ class SnovClient:
             if r is None:
                 return empty
         if r.status_code != 200:
+            self.last_error = f"http_{r.status_code}"
             log.warning("Snov.io start HTTP %s — skipping lookup", r.status_code)
             return empty
         try:
             body = r.json() or {}
         except Exception:  # noqa: BLE001
+            self.last_error = "malformed_json"
             return empty
         if self._find_key(body, ("status", "state")).lower() in ("not_enough_credits", "no_credits", "insufficient_credits"):
             _no_credits()
@@ -1266,6 +1316,16 @@ class TombaClient:
         self.disabled = False
         self.cap = max(0, int(getattr(settings, "tomba_daily_cap", 2) if getattr(settings, "tomba_daily_cap", 2) is not None else 2))
         self.timeout = max(180, int(getattr(settings, "tomba_timeout_seconds", 180) or 180))
+        self.last_error = ""
+
+    def skip_reason(self) -> str:
+        if not (self.key and self.secret):
+            return "no_key"
+        if self.disabled:
+            return "disabled"
+        if self.cap_reached():
+            return "daily_cap"
+        return ""
 
     @property
     def headers(self) -> dict:
@@ -1310,13 +1370,16 @@ class TombaClient:
     def _get(self, path: str, params: dict):
         """GET with 429 Retry-After backoff + api_key_expired circuit breaker. Returns response or None."""
         url = f"{self.BASE}/{path.lstrip('/')}"
+        self.last_error = ""
         for attempt in range(3):
             try:
                 r = http.get(url, params=params, headers=self.headers, timeout=self.timeout)
             except Exception as e:  # noqa: BLE001
+                self.last_error = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
                 log.warning("Tomba request failed (%s): %s", path, redact_secrets(type(e).__name__))
                 return None
             if r.status_code == 429:
+                self.last_error = "http_429"
                 delay = self._retry_after(r)
                 log.info("Tomba HTTP 429 on %s — honoring Retry-After %.1fs (attempt %d/3)", path, delay, attempt + 1)
                 if attempt < 2:
@@ -1326,15 +1389,18 @@ class TombaClient:
                 return None
             if self._is_expired_key(r):
                 self.disabled = True
+                self.last_error = "api_key_expired"
                 log.warning("Tomba API key EXPIRED (errors.type=api_key_expired) — rotate it at %s ; Tomba disabled for the rest of this run (no retry).",
                             self.ROTATE_URL)
                 return None
             if r.status_code in (401, 403):
                 self.disabled = True
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Tomba auth failed HTTP %s — check TOMBA_API_KEY / TOMBA_SECRET_KEY (rotate at %s); Tomba disabled for the rest of this run.",
                             r.status_code, self.ROTATE_URL)
                 return None
             if r.status_code != 200:
+                self.last_error = f"http_{r.status_code}"
                 log.warning("Tomba %s HTTP %s — skipping", path, r.status_code)
                 return None
             return r
@@ -1443,8 +1509,874 @@ class TombaClient:
         return hits
 
 
+# ------------------------- Reoon Email Verifier (fallback verifier #3) -------------------------
+def map_reoon_status(raw: str, *, mx_accepts_mail=None, is_role: bool = False,
+                     is_catch_all: bool = False, score=None) -> tuple[str, str]:
+    """Map a Reoon Power-Mode status to our normalized verify status + detail (no secrets).
+
+    safe -> valid; invalid/disabled/disposable/inbox_full/spamtrap or mx_accepts_mail=false -> reject;
+    catch_all -> catch_all; role_account -> skipped for named contacts (rejected); unknown -> inconclusive.
+    """
+    r = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    suffix = f" (power, score={score})" if score is not None else " (power)"
+    if mx_accepts_mail is False:
+        return VERIFY_INVALID, f"reoon:{r or 'unknown'} mx_accepts_mail=false{suffix}"
+    if r == "role_account" or is_role:
+        return VERIFY_INVALID, f"reoon:role_account (skipped for named contact){suffix}"
+    if r == "safe":
+        return VERIFY_VALID, f"reoon:safe{suffix}"
+    if r == "catch_all" or is_catch_all:
+        return VERIFY_CATCH_ALL, f"reoon:catch_all{suffix}"
+    if r in ("invalid", "disabled", "disposable", "inbox_full", "spamtrap"):
+        return VERIFY_INVALID, f"reoon:{r}{suffix}"
+    if r == "unknown" or not r:
+        return VERIFY_UNKNOWN, f"reoon:{r or 'unknown'}{suffix}"
+    return VERIFY_UNKNOWN, f"reoon:{r}{suffix}"
+
+
+class ReoonClient:
+    """Reoon Email Verifier fallback — ALWAYS Power Mode (never quick).
+
+    GET https://emailverifier.reoon.com/api/v1/verify?email=&key=&mode=power
+    - timeout clamped to >= 90s (Power Mode can exceed 1 minute); max 5 concurrent requests.
+    - daily cap REOON_DAILY_CAP per IST day; credit charged ONLY when status != 'unknown'.
+    - balance check once per run: remaining_daily_credits + remaining_instant_credits; both 0 -> skip Reoon.
+    - `key=` is redacted in logs/attempts (never logged, never returned in detail).
+    """
+
+    BASE = "https://emailverifier.reoon.com/api/v1"
+    VERIFY_URL = f"{BASE}/verify"
+    BALANCE_URL = f"{BASE}/check-account-balance/"
+
+    def __init__(self, settings, db):
+        self.key = getattr(settings, "reoon_api_key", "") or ""
+        self.settings = settings
+        self.db = db
+        cap = getattr(settings, "reoon_daily_cap", 20)
+        self.cap = max(0, int(cap if cap is not None else 20))
+        self.timeout = max(90, int(getattr(settings, "reoon_timeout_seconds", 120) or 120))
+        conc = max(1, min(5, int(getattr(settings, "reoon_concurrency", 5) or 5)))
+        self._sem = threading.BoundedSemaphore(conc)
+        self.disabled = False
+        self.disabled_reason = ""
+        self.last_error = ""
+        self._balance_checked = False
+        self.balance: dict | None = None
+
+    @property
+    def available(self) -> bool:
+        return bool(self.key) and not self.disabled and not self.cap_reached()
+
+    def cap_reached(self) -> bool:
+        return self.db.reoon_daily_used() >= self.cap
+
+    def skip_reason(self) -> str:
+        if not self.key:
+            return "no_key"
+        if self.disabled:
+            return self.disabled_reason or "disabled"
+        if self.cap_reached():
+            return "daily_cap"
+        return ""
+
+    def check_balance(self, force: bool = False) -> dict | None:
+        """GET check-account-balance (key in query, never logged). Disables Reoon when both balances are 0."""
+        if not self.key or (self.disabled and self.disabled_reason == "invalid_key"):
+            return self.balance
+        if self._balance_checked and not force:
+            return self.balance
+        self._balance_checked = True
+        try:
+            r = http.get(self.BALANCE_URL, params={"key": self.key}, timeout=20)
+        except Exception as e:  # noqa: BLE001
+            log.info("Reoon balance check failed: %s", type(e).__name__)
+            return None
+        if r.status_code in (401, 403):
+            self.disabled = True
+            self.disabled_reason = f"http_{r.status_code}"
+            log.warning("Reoon balance check auth failed HTTP %s — disabling Reoon for rest of run (check REOON_API_KEY).", r.status_code)
+            return None
+        if r.status_code != 200:
+            log.info("Reoon balance check HTTP %s", r.status_code)
+            return None
+        try:
+            body = r.json()
+        except Exception:  # noqa: BLE001
+            return None
+        bal: dict = {}
+        for d in _iter_dicts(body):
+            for k in ("remaining_daily_credits", "remaining_instant_credits", "status", "api_status"):
+                if k in d and k not in bal:
+                    val = d.get(k)
+                    if k.endswith("credits"):
+                        try:
+                            val = int(float(val))
+                        except (TypeError, ValueError):
+                            continue
+                    bal[k] = val
+        if bal:
+            self.balance = bal
+        daily = bal.get("remaining_daily_credits")
+        instant = bal.get("remaining_instant_credits")
+        if daily is not None and instant is not None and daily <= 0 and instant <= 0:
+            self.disabled = True
+            self.disabled_reason = "balance_zero"
+            log.warning("Reoon balance is 0 (remaining_daily_credits=0, remaining_instant_credits=0) — skipping Reoon for rest of run")
+        return self.balance
+
+    def verify(self, email: str) -> dict:
+        """Verify one email in Power Mode. Returns {status, raw_status, detail, error, credit_charged}."""
+        email = (email or "").strip().lower()
+        out = {"status": VERIFY_UNKNOWN, "raw_status": "", "detail": "", "error": "", "credit_charged": 0}
+        self.last_error = ""
+        if not self.key:
+            out["error"] = "no_key"
+            self.last_error = "no_key"
+            return out
+        if self.disabled:
+            out["error"] = self.disabled_reason or "disabled"
+            self.last_error = out["error"]
+            return out
+        if self.cap_reached():
+            out["error"] = "daily_cap"
+            self.last_error = "daily_cap"
+            return out
+        if not self._balance_checked:
+            self.check_balance()
+            if self.disabled:
+                out["error"] = self.disabled_reason or "disabled"
+                self.last_error = out["error"]
+                return out
+        params = {"email": email, "key": self.key, "mode": "power"}  # ALWAYS Power Mode — never quick
+        try:
+            with self._sem:
+                r = http.get(self.VERIFY_URL, params=params, timeout=self.timeout)
+        except Exception as e:  # noqa: BLE001
+            err = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
+            self.last_error = err
+            out["error"] = err
+            log.warning("Reoon verify failed: %s", redact_secrets(type(e).__name__))
+            return out
+        if r.status_code in (401, 403, 402):
+            self.disabled = True
+            self.disabled_reason = f"http_{r.status_code}"
+            self.last_error = self.disabled_reason
+            out["error"] = self.disabled_reason
+            log.warning("Reoon auth/credit failed HTTP %s — disabling Reoon for rest of run (check REOON_API_KEY).", r.status_code)
+            return out
+        if r.status_code == 429:
+            self.last_error = "http_429"
+            out["error"] = "http_429"
+            log.info("Reoon HTTP 429 — skipping for this lead (no retry)")
+            return out
+        if r.status_code != 200:
+            self.last_error = f"http_{r.status_code}"
+            out["error"] = self.last_error
+            log.warning("Reoon verify HTTP %s — skipping for this lead", r.status_code)
+            return out
+        try:
+            body = r.json()
+        except Exception:  # noqa: BLE001
+            self.last_error = "malformed_json"
+            out["error"] = "malformed_json"
+            return out
+        if not isinstance(body, dict):
+            self.last_error = "malformed_json"
+            out["error"] = "malformed_json"
+            return out
+        api_status = str(body.get("api_status") or "").strip().lower()
+        if api_status in ("error", "failed"):
+            msg = redact_secrets(str(body.get("message") or body.get("error") or "api_error"))
+            low = msg.lower()
+            if "key" in low or "auth" in low or "unauthor" in low:
+                self.disabled = True
+                self.disabled_reason = "invalid_key"
+                self.last_error = "invalid_key"
+                out["error"] = "invalid_key"
+                log.warning("Reoon reports an invalid API key — disabling Reoon for rest of run.")
+            else:
+                self.last_error = msg[:80]
+                out["error"] = msg[:80]
+            return out
+        raw = str(body.get("status") or "").strip().lower()
+        if not raw:
+            self.last_error = "empty_status"
+            out["error"] = "empty_status"
+            return out
+        mx_ok = parse_bool(body.get("mx_accepts_mail")) if "mx_accepts_mail" in body else None
+        is_role = parse_bool(body.get("is_role_account")) is True
+        is_catch = parse_bool(body.get("is_catch_all")) is True
+        mapped, detail = map_reoon_status(raw, mx_accepts_mail=mx_ok, is_role=is_role,
+                                          is_catch_all=is_catch, score=body.get("overall_score"))
+        out.update({"status": mapped, "raw_status": raw, "detail": detail, "error": ""})
+        if raw != "unknown":
+            if self.db.reoon_daily_used() < self.cap:
+                self.db.reoon_daily_spend(1)
+            out["credit_charged"] = 1
+        return out
+
+
+# ------------------------- SalesQL MCP (fallback finder #5 + fallback verifier #2) -------------------------
+def _map_salesql_status(raw: str) -> str:
+    s = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not s:
+        return VERIFY_UNKNOWN
+    if s in ("valid", "verified", "deliverable", "safe", "ok", "good"):
+        return VERIFY_VALID
+    if "catch" in s or "accept_all" in s or "acceptall" in s:
+        return VERIFY_CATCH_ALL
+    if any(k in s for k in ("invalid", "bounce", "undeliverable", "disposable", "spam", "bad", "rejected", "not_valid")):
+        return VERIFY_INVALID
+    return VERIFY_UNKNOWN
+
+
+def _salesql_title_priority(title: str) -> int:
+    """SalesQL ranking: CTO/Tech Co-founder -> VP/Head Eng -> Founding/Eng Manager -> CEO/Founder -> Tech Recruiter -> COO/Ops."""
+    t = (title or "").lower()
+    rules = (
+        (0, ("cto", "chief technology", "chief technical", "technical co-founder", "technical cofounder", "technical founder")),
+        (1, ("vp", "vice president", "head of engineering", "head of eng", "head of technology", "head of tech")),
+        (2, ("founding engineer", "engineering manager", "eng manager", "lead engineer", "engineering lead")),
+        (3, ("ceo", "chief executive", "founder", "co-founder", "cofounder")),
+        (4, ("tech recruiter", "technical recruiter", "recruiter", "talent")),
+        (5, ("coo", "chief operating", "operations", "ops")),
+    )
+    for prio, keys in rules:
+        if any(k in t for k in keys):
+            return prio
+    return 6
+
+
+class SalesQLMCPClient:
+    """SalesQL official MCP server client (Streamable HTTP, JSON-RPC 2.0, Bearer auth).
+
+    - `initialize` + `tools/list` once per run; tool argument names come from each tool's `inputSchema`.
+    - `get_account_status` once per run (free) -> logs plan/credits; disables enrichment / verification
+      independently when that pool's balance is 0.
+    - Run-level circuit breaker on 401/403/402, missing MCP scope, api_key_expired, balance<=0, hard 429.
+    - Per-lead skip on transient 5xx / timeout / 404 / 451 / NOT_FOUND.
+    - 10 req/min pacing + 429 Retry-After backoff (free tier resets 00:00 UTC / 05:30 IST).
+    - Bearer key is never logged or stored in attempts (redacted).
+    """
+
+    PROTOCOL_VERSION = "2025-03-26"
+    MIN_REQUEST_INTERVAL = 6.0  # 10 requests/minute on Free
+    SCOPES = ("account:read", "search:read", "enrich:emails", "enrich:phones", "verify:verify")
+
+    def __init__(self, settings, db):
+        self.url = (getattr(settings, "salesql_mcp_url", "") or "https://mcp.salesql.com/mcp").strip()
+        self.key = (getattr(settings, "salesql_mcp_key", "") or "").strip()
+        self.settings = settings
+        self.db = db
+        self.disabled = False              # run-level circuit breaker
+        self.breaker_reason = ""
+        self.enrichment_disabled = False   # independent balance-0 flags
+        self.verification_disabled = False
+        cap = getattr(settings, "salesql_daily_cap", 5)
+        self.cap = max(0, int(cap if cap is not None else 5))
+        vcap = getattr(settings, "salesql_verify_daily_cap", 10)
+        self.verify_cap = max(0, int(vcap if vcap is not None else 10))
+        self._initialized = False
+        self._session_id = ""
+        self._tools: dict[str, dict] = {}
+        self._status_loaded = False
+        self.account: dict = {}
+        self._next_id = 0
+        self._last_request_at = 0.0
+        self.last_error = ""
+
+    # ---- availability ----
+    def cap_reached(self) -> bool:
+        return self.db.salesql_daily_used() >= self.cap
+
+    def verify_cap_reached(self) -> bool:
+        return self.db.salesql_verify_daily_used() >= self.verify_cap
+
+    @property
+    def available(self) -> bool:
+        return bool(self.key) and not self.disabled and not self.enrichment_disabled and not self.cap_reached()
+
+    @property
+    def verify_available(self) -> bool:
+        return bool(self.key) and not self.disabled and not self.verification_disabled and not self.verify_cap_reached()
+
+    def skip_reason(self) -> str:
+        if not self.key:
+            return "no_key"
+        if self.disabled:
+            return f"circuit_open:{self.breaker_reason}" if self.breaker_reason else "circuit_open"
+        if self.enrichment_disabled:
+            return "balance_zero"
+        if self.cap_reached():
+            return "daily_cap"
+        return ""
+
+    def verify_skip_reason(self) -> str:
+        if not self.key:
+            return "no_key"
+        if self.disabled:
+            return f"circuit_open:{self.breaker_reason}" if self.breaker_reason else "circuit_open"
+        if self.verification_disabled:
+            return "balance_zero"
+        if self.verify_cap_reached():
+            return "daily_cap"
+        return ""
+
+    def _breaker(self, reason: str):
+        self.disabled = True
+        self.breaker_reason = reason
+        self.last_error = reason
+        log.warning("SalesQL MCP circuit breaker OPEN (%s) — SalesQL disabled for rest of run.", reason)
+
+    # ---- HTTP / JSON-RPC plumbing ----
+    def _headers(self) -> dict:
+        h = {
+            "Authorization": f"Bearer {self.key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._session_id:
+            h["Mcp-Session-Id"] = self._session_id
+        return h
+
+    def _pace(self):
+        now = time.monotonic()
+        if self._last_request_at:
+            wait = self.MIN_REQUEST_INTERVAL - (now - self._last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_request_at = time.monotonic()
+
+    @staticmethod
+    def _retry_after(r, default: float = 10.0) -> float:
+        try:
+            val = float(getattr(r, "headers", {}).get("Retry-After", default) or default)
+        except (TypeError, ValueError):
+            val = default
+        return max(0.0, min(val, 60.0))
+
+    @staticmethod
+    def _body_text(r) -> str:
+        txt = str(getattr(r, "text", "") or "")
+        try:
+            j = r.json()
+            if j:
+                txt += " " + json.dumps(j, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            pass
+        return txt
+
+    @classmethod
+    def _missing_scope(cls, text: str) -> str:
+        low = (text or "").lower()
+        m = re.search(r"lacks a required scope[^a-z0-9:]*([a-z][a-z0-9_]*:[a-z0-9_]+)", low)
+        if m:
+            return m.group(1)
+        for sc in cls.SCOPES:
+            if sc in low:
+                return sc
+        return "unknown"
+
+    def _disable_credits(self, tool: str = ""):
+        t = (tool or "").lower()
+        if t.startswith("verify"):
+            self.verification_disabled = True
+            log.warning("SalesQL MCP verification credits exhausted — disabling SalesQL verification for rest of run.")
+        elif t.startswith("enrich") or t in ("search_people", "search_organizations", "lookup", "get_account_status"):
+            self.enrichment_disabled = True
+            log.warning("SalesQL MCP enrichment credits exhausted — disabling SalesQL enrichment for rest of run.")
+        else:
+            self.enrichment_disabled = True
+            self.verification_disabled = True
+            log.warning("SalesQL MCP reports insufficient credits — disabling SalesQL for rest of run.")
+
+    def _classify_error(self, message: str, code: str = "", tool: str = "") -> str:
+        low = (message or "").lower()
+        if "lacks a required scope" in low or ("scope" in low and ("lacks" in low or "missing" in low)):
+            scope = self._missing_scope(message)
+            self._breaker(f"missing_scope:{scope}")
+            return f"missing_scope:{scope}"
+        if "api_key_expired" in low or ("key" in low and "expired" in low):
+            self._breaker("api_key_expired")
+            return "api_key_expired"
+        if "insufficient credits" in low or "no credits" in low or "credit balance" in low or "credits exhausted" in low or "out of credits" in low:
+            self._disable_credits(tool)
+            return "insufficient_credits"
+        if "unauthorized" in low or "invalid api key" in low or "invalid token" in low or "authentication" in low:
+            self._breaker("http_401")
+            return "http_401"
+        if "not found" in low or "no results" in low or "no match" in low or "no_matches" in low:
+            return "not_found"
+        if code:
+            return f"error:{code}"
+        return f"error:{(message or 'tool_error')[:80]}"
+
+    @staticmethod
+    def _parse_body(r) -> list:
+        ctype = str((getattr(r, "headers", {}) or {}).get("content-type", "") or "").lower()
+        text = str(getattr(r, "text", "") or "")
+        stripped = text.lstrip()
+        if "text/event-stream" in ctype or stripped.startswith(("event:", "data:")):
+            msgs = []
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("data:"):
+                    payload = line[5:].strip()
+                    if not payload or payload == "[DONE]":
+                        continue
+                    try:
+                        msgs.append(json.loads(payload))
+                    except Exception:  # noqa: BLE001
+                        continue
+            return msgs
+        if stripped:
+            try:
+                body = json.loads(stripped)
+            except Exception:  # noqa: BLE001
+                try:
+                    body = r.json()
+                except Exception:
+                    return []
+        else:
+            try:
+                body = r.json()
+            except Exception:
+                return []
+        if isinstance(body, list):
+            return body
+        return [body] if body is not None else []
+
+    def _rpc(self, method: str, params: dict | None = None, *, notification: bool = False):
+        """Send one JSON-RPC message. Returns (result_dict_or_None, error_str)."""
+        if self.disabled:
+            return None, f"circuit_open:{self.breaker_reason}" if self.breaker_reason else "circuit_open"
+        for attempt in range(2):
+            self._pace()
+            msg: dict = {"jsonrpc": "2.0", "method": method}
+            if params is not None:
+                msg["params"] = params
+            if not notification:
+                self._next_id += 1
+                msg["id"] = self._next_id
+            try:
+                r = http.post(self.url, json=msg, headers=self._headers(), timeout=45)
+            except Exception as e:  # noqa: BLE001
+                err = "timeout" if "timeout" in type(e).__name__.lower() else type(e).__name__
+                self.last_error = err
+                log.warning("SalesQL MCP %s request failed: %s", method, redact_secrets(type(e).__name__))
+                return None, err
+            hdrs = getattr(r, "headers", {}) or {}
+            sid = hdrs.get("mcp-session-id") or hdrs.get("Mcp-Session-Id")
+            if sid:
+                self._session_id = str(sid)
+            if r.status_code == 429:
+                delay = self._retry_after(r)
+                if attempt == 0:
+                    log.info("SalesQL MCP HTTP 429 on %s — backing off %.1fs (10 req/min free tier)", method, delay)
+                    time.sleep(delay)
+                    continue
+                self._breaker("hard_429")
+                return None, "http_429"
+            if r.status_code in (400, 401, 402, 403):
+                text = self._body_text(r)
+                low = text.lower()
+                if "lacks a required scope" in low or ("scope" in low and "lacks" in low):
+                    scope = self._missing_scope(text)
+                    self._breaker(f"missing_scope:{scope}")
+                    return None, f"missing_scope:{scope}"
+                if "api_key_expired" in low:
+                    self._breaker("api_key_expired")
+                    return None, "api_key_expired"
+                if "insufficient credits" in low or "no credits" in low or "credit balance" in low:
+                    self._disable_credits(params.get("name") if isinstance(params, dict) else "")
+                    return None, "insufficient_credits"
+                if r.status_code in (401, 402, 403):
+                    self._breaker(f"http_{r.status_code}")
+                    return None, f"http_{r.status_code}"
+                self.last_error = "http_400"
+                log.warning("SalesQL MCP %s HTTP 400 — skipping for this lead", method)
+                return None, "http_400"
+            if r.status_code == 404 and method != "initialize" and attempt == 0 and self._session_id:
+                log.info("SalesQL MCP session expired (HTTP 404) — re-initializing once")
+                self._initialized = False
+                self._session_id = ""
+                self._ensure_session()
+                continue
+            if r.status_code in (404, 408, 451, 499) or r.status_code >= 500:
+                self.last_error = f"http_{r.status_code}"
+                log.warning("SalesQL MCP %s HTTP %s — skipping for this lead", method, r.status_code)
+                return None, self.last_error
+            if r.status_code not in (200, 202, 204):
+                self.last_error = f"http_{r.status_code}"
+                log.warning("SalesQL MCP %s HTTP %s — skipping for this lead", method, r.status_code)
+                return None, self.last_error
+            if notification:
+                return {}, ""
+            msgs = self._parse_body(r)
+            resp = None
+            for m in msgs:
+                if isinstance(m, dict) and (m.get("result") is not None or m.get("error") is not None):
+                    resp = m
+                    if m.get("id") == msg.get("id"):
+                        break
+            if resp is None:
+                self.last_error = "malformed_json"
+                return None, "malformed_json"
+            if resp.get("error"):
+                err_obj = resp["error"]
+                if isinstance(err_obj, dict):
+                    msg_txt = str(err_obj.get("message") or "")
+                    code = str(err_obj.get("code") or "")
+                else:
+                    msg_txt, code = str(err_obj), ""
+                tool = params.get("name") if isinstance(params, dict) else ""
+                return None, self._classify_error(msg_txt, code, tool or "")
+            result = resp.get("result")
+            return (result if isinstance(result, dict) else {"value": result}), ""
+        return None, "http_429"
+
+    # ---- MCP handshake / tools ----
+    def _ensure_session(self) -> bool:
+        if self._initialized:
+            return True
+        if self.disabled:
+            return False
+        init, err = self._rpc("initialize", {
+            "protocolVersion": self.PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "jobautomation", "version": "1.0"},
+        })
+        if err or init is None:
+            self.last_error = err or "init_failed"
+            log.warning("SalesQL MCP initialize failed: %s", redact_secrets(err or "init_failed"))
+            return False
+        # notifications/initialized (no id; failures ignored)
+        try:
+            self._rpc("notifications/initialized", None, notification=True)
+        except Exception:  # noqa: BLE001
+            pass
+        tools_res, err = self._rpc("tools/list", {})
+        if err:
+            self.last_error = err
+            log.warning("SalesQL MCP tools/list failed: %s", redact_secrets(err))
+            return False
+        tools = (tools_res or {}).get("tools") if isinstance(tools_res, dict) else None
+        self._tools = {}
+        for t in tools or []:
+            if isinstance(t, dict) and t.get("name"):
+                self._tools[str(t["name"])] = t
+        self._initialized = True
+        self._load_account_status()
+        return True
+
+    def ensure_ready(self) -> bool:
+        return self._ensure_session()
+
+    @staticmethod
+    def _content_text(result: dict) -> str:
+        parts = []
+        for c in (result.get("content") or []) if isinstance(result, dict) else []:
+            if isinstance(c, dict) and c.get("type") == "text" and c.get("text"):
+                parts.append(str(c["text"]))
+        return "\n".join(parts)
+
+    @classmethod
+    def _tool_payload(cls, result) -> tuple[object, str]:
+        """Extract structured payload from a tools/call result -> (payload, error_text)."""
+        if not isinstance(result, dict):
+            return None, ""
+        if result.get("isError") is True:
+            return None, cls._content_text(result) or str(result.get("error") or "tool_error")
+        sc = result.get("structuredContent")
+        if isinstance(sc, (dict, list)):
+            return sc, ""
+        txt = cls._content_text(result)
+        if txt:
+            try:
+                return json.loads(txt), ""
+            except Exception:  # noqa: BLE001
+                return {"text": txt}, ""
+        if isinstance(result.get("content"), list):
+            return {"content": result["content"]}, ""
+        return result, ""
+
+    def _call_tool_raw(self, name: str, args: dict):
+        result, err = self._rpc("tools/call", {"name": name, "arguments": args})
+        if err:
+            return None, err
+        payload, err_text = self._tool_payload(result)
+        if err_text:
+            return None, self._classify_error(err_text, "", tool=name)
+        return payload, ""
+
+    def _tool_args(self, name: str, wanted: dict) -> dict:
+        """Use the tool's inputSchema parameter names (from tools/list) when building arguments."""
+        schema = (self._tools.get(name) or {}).get("inputSchema") or {}
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if not isinstance(props, dict) or not props:
+            return {k: v for k, v in wanted.items() if v not in (None, "")}
+        norm = {str(k).lower().replace("_", ""): k for k in props}
+        out: dict = {}
+        for k, v in wanted.items():
+            if v in (None, ""):
+                continue
+            actual = k if k in props else norm.get(str(k).lower().replace("_", ""))
+            if actual:
+                out[actual] = v
+        return out
+
+    def call_tool(self, name: str, arguments: dict | None = None):
+        """Call an MCP tool. Returns (payload, error_str); enforces breaker/session/args."""
+        if self.disabled:
+            return None, f"circuit_open:{self.breaker_reason}" if self.breaker_reason else "circuit_open"
+        if not self._initialized and not self._ensure_session():
+            return None, self.last_error or "init_failed"
+        args = self._tool_args(name, arguments or {})
+        payload, err = self._call_tool_raw(name, args)
+        if err:
+            self.last_error = err
+        return payload, err
+
+    # ---- account status (free, once per run) ----
+    def _load_account_status(self):
+        if self._status_loaded:
+            return
+        self._status_loaded = True
+        if "get_account_status" not in self._tools:
+            return
+        payload, err = self._call_tool_raw("get_account_status", {})
+        if err or payload is None:
+            log.info("SalesQL MCP get_account_status unavailable: %s", redact_secrets(err or "no_payload"))
+            return
+        info: dict = {}
+        for d in _iter_dicts(payload):
+            for k in ("plan", "plan_name", "subscription", "tier", "enrichment_credits", "enrich_credits",
+                      "enrichment_credit_balance", "enrichment_balance", "enrichment_credits_remaining",
+                      "credits", "verification_credits", "verify_credits", "verification_balance",
+                      "verification_credits_remaining", "verifier_credits", "daily_limit", "monthly_limit",
+                      "enrichment_limit", "verification_limit", "enrichment_credits_limit", "verification_credits_limit"):
+                if k in d and k not in info:
+                    info[k] = d.get(k)
+        self.account = info
+        log.info("SalesQL MCP account status: plan=%s enrichment_credits=%s verification_credits=%s",
+                 info.get("plan") or info.get("plan_name") or info.get("subscription") or info.get("tier") or "unknown",
+                 self._first(info, ("enrichment_credits", "enrich_credits", "enrichment_credit_balance", "enrichment_balance", "enrichment_credits_remaining", "credits")),
+                 self._first(info, ("verification_credits", "verify_credits", "verification_balance", "verification_credits_remaining", "verifier_credits")))
+        enr = self._num(self._first(info, ("enrichment_credits", "enrich_credits", "enrichment_credit_balance", "enrichment_balance", "enrichment_credits_remaining")))
+        ver = self._num(self._first(info, ("verification_credits", "verify_credits", "verification_balance", "verification_credits_remaining", "verifier_credits")))
+        if enr is not None and enr <= 0:
+            self.enrichment_disabled = True
+            log.warning("SalesQL MCP enrichment balance is 0 — enrichment disabled for rest of run (verification unaffected).")
+        if ver is not None and ver <= 0:
+            self.verification_disabled = True
+            log.warning("SalesQL MCP verification balance is 0 — verification disabled for rest of run (enrichment unaffected).")
+
+    @staticmethod
+    def _first(d: dict, keys: tuple[str, ...]):
+        for k in keys:
+            if k in d and d[k] is not None:
+                return d[k]
+        return None
+
+    @staticmethod
+    def _num(v):
+        try:
+            return float(str(v).strip())
+        except (TypeError, ValueError):
+            return None
+
+    def get_account_status(self) -> dict:
+        if not self._initialized:
+            self._ensure_session()
+        return self.account
+
+    # ---- tool wrappers ----
+    def search_organizations(self, domain: str, company: str = ""):
+        return self.call_tool("search_organizations", {
+            "domain": domain, "company_domain": domain, "company": company or domain,
+            "name": company or domain, "query": company or domain, "limit": 5,
+        })
+
+    def search_people(self, domain: str, company: str = "", organization: str = ""):
+        return self.call_tool("search_people", {
+            "domain": domain, "company_domain": domain, "company": company or domain,
+            "organization": organization, "organization_name": organization or company or domain,
+            "limit": 10,
+        })
+
+    def enrich_person(self, *, linkedin_url: str = "", name: str = "", first_name: str = "",
+                      last_name: str = "", domain: str = "", company: str = ""):
+        wanted = {
+            "linkedin_url": linkedin_url, "name": name, "full_name": name,
+            "first_name": first_name, "last_name": last_name,
+            "domain": domain, "company_domain": domain, "company": company or domain,
+        }
+        return self.call_tool("enrich_person", wanted)
+
+    def verify_email(self, email: str) -> dict:
+        """SalesQL MCP `verify_email` (1 verification credit from the separate pool)."""
+        out = {"status": VERIFY_UNKNOWN, "raw_status": "", "detail": "", "error": "", "credit_charged": 0}
+        email = (email or "").strip().lower()
+        if not email:
+            out["error"] = "empty_email"
+            return out
+        if not self.verify_available:
+            out["error"] = self.verify_skip_reason() or "unavailable"
+            return out
+        if not self._initialized and not self.ensure_ready():
+            out["error"] = self.last_error or self.breaker_reason or "init_failed"
+            return out
+        if not self.verify_available:
+            # get_account_status may have disabled verification independently (balance 0) or tripped the breaker
+            out["error"] = self.verify_skip_reason() or "unavailable"
+            return out
+        payload, err = self.call_tool("verify_email", {"email": email})
+        if err:
+            out["error"] = err
+            return out
+        if payload is None:
+            out["error"] = "empty_result"
+            return out
+        if self.db.salesql_verify_daily_used() < self.verify_cap:
+            self.db.salesql_verify_daily_spend(1)
+            out["credit_charged"] = 1
+        raw = ""
+        valid_flag = None
+        for d in _iter_dicts(payload):
+            for k in ("status", "result", "verification_status", "email_status", "state", "verdict"):
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    raw = v.strip().lower()
+                    break
+            if raw:
+                break
+            if valid_flag is None and isinstance(d.get("valid"), bool):
+                valid_flag = d.get("valid")
+            if valid_flag is None and isinstance(d.get("is_valid"), bool):
+                valid_flag = d.get("is_valid")
+        if not raw and valid_flag is not None:
+            raw = "valid" if valid_flag else "invalid"
+        mapped = _map_salesql_status(raw)
+        detail = f"salesql:{raw or 'unknown'}"
+        if mapped == VERIFY_VALID:
+            detail = f"salesql:{raw} (valid)"
+        out.update({"status": mapped, "raw_status": raw, "detail": detail})
+        return out
+
+    # ---- payload parsers ----
+    @staticmethod
+    def pick_organization(payload) -> str:
+        """Extract an organization name/id hint from search_organizations payload."""
+        if not payload:
+            return ""
+        for d in _iter_dicts(payload):
+            for k in ("name", "organization_name", "company_name", "organization", "company", "id"):
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        return ""
+
+    @staticmethod
+    def parse_people(payload) -> list[dict]:
+        """Extract people dicts ({name, linkedin_url, title, email}) from search_people payload."""
+        out: list[dict] = []
+        if not payload:
+            return out
+
+        def _cand(d: dict) -> dict | None:
+            name = str(d.get("name") or d.get("full_name") or d.get("fullName") or
+                       f"{d.get('first_name', '')} {d.get('last_name', '')}".strip()).strip()
+            li = str(d.get("linkedin_url") or d.get("linkedinUrl") or d.get("linkedin") or
+                     d.get("profile_url") or d.get("profileUrl") or "").strip()
+            title = str(d.get("title") or d.get("position") or d.get("headline") or
+                        d.get("job_title") or d.get("role") or "").strip()
+            email = str(d.get("email") or d.get("work_email") or d.get("obfuscated_email") or
+                        d.get("email_obfuscated") or "").strip().lower()
+            if "@" not in email or "*" in email:
+                email = ""
+            if not name and not li:
+                return None
+            if not (li or title or email or d.get("first_name") or d.get("last_name")):
+                return None
+            return {"name": name, "linkedin_url": li, "title": title, "email": email}
+
+        for d in _iter_dicts(payload):
+            c = _cand(d)
+            if c:
+                out.append(c)
+        # dedupe by linkedin_url or lowercase name
+        seen, uniq = set(), []
+        for c in out:
+            key = (c["linkedin_url"].lower().split("?")[0].rstrip("/")) or c["name"].lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            uniq.append(c)
+        return uniq
+
+    @staticmethod
+    def parse_enriched_person(payload, cand: dict | None = None) -> dict | None:
+        """Extract a normalized finder hit from enrich_person payload (email + verification status)."""
+        cand = cand or {}
+        if not payload:
+            return None
+        email = raw_status = linkedin_url = name = title = ""
+        for d in _iter_dicts(payload):
+            if not email:
+                for k in ("email", "work_email", "email_address", "professional_email", "value"):
+                    v = d.get(k)
+                    if isinstance(v, str) and "@" in v and "." in v.split("@")[-1] and "*" not in v:
+                        email = v.strip().lower()
+                        break
+            if not raw_status:
+                for k in ("email_status", "status", "verification_status", "email_verification_status"):
+                    v = d.get(k)
+                    if isinstance(v, str) and v.strip():
+                        raw_status = v.strip().lower()
+                        break
+                if not raw_status:
+                    ver = d.get("verification")
+                    if isinstance(ver, dict):
+                        v = ver.get("status") or ver.get("result")
+                        if isinstance(v, str) and v.strip():
+                            raw_status = v.strip().lower()
+            if not linkedin_url:
+                for k in ("linkedin_url", "linkedinUrl", "linkedin", "profile_url"):
+                    v = d.get(k)
+                    if isinstance(v, str) and "linkedin.com" in v.lower():
+                        linkedin_url = v.strip()
+                        break
+            if not name:
+                for k in ("full_name", "fullName", "name"):
+                    v = d.get(k)
+                    if isinstance(v, str) and v.strip():
+                        name = v.strip()
+                        break
+            if not title:
+                for k in ("title", "position", "headline", "job_title"):
+                    v = d.get(k)
+                    if isinstance(v, str) and v.strip():
+                        title = v.strip()
+                        break
+        if not email:
+            return None
+        nm = name or str(cand.get("name") or "")
+        parts = nm.split()
+        vs = _map_salesql_status(raw_status)
+        return {
+            "email": email,
+            "first": parts[0] if parts else "",
+            "last": parts[-1] if len(parts) > 1 else "",
+            "name": nm,
+            "position": title or str(cand.get("title") or ""),
+            "role": (title or str(cand.get("title") or "")).lower() or "unknown",
+            "linkedin_url": linkedin_url or str(cand.get("linkedin_url") or ""),
+            "verification_status": vs or None,
+        }
+
+
 # ------------------------- Enricher waterfall -------------------------
-_KNOWN_PROVIDERS = {"post_inline", "site_inline", "hunter", "datagma", "snov", "tomba", "pattern", "manual"}
+_KNOWN_PROVIDERS = {"post_inline", "site_inline", "hunter", "datagma", "snov", "tomba", "salesql", "pattern", "manual"}
 
 
 class Enricher:
@@ -1455,23 +2387,69 @@ class Enricher:
         self.datagma = DatagmaClient(settings, db)
         self.snov = SnovClient(settings, db)
         self.tomba = TombaClient(settings, db)
+        self.salesql = SalesQLMCPClient(settings, db)
+        self.reoon = ReoonClient(settings, db)
         self.zerobounce = ZeroBounceClient(settings, db)
         self.prospeo_verify = prospeo_verify_factory(settings)
         self.gemini = gemini or GeminiClient(settings)
+        self._finder_attempts: list[dict] = []
+        self._verifier_attempts: list[dict] = []
+
+    # ---- audit trail helpers: [{provider, outcome, error_code_or_reason}] ----
+    def _note_finder(self, provider: str, outcome: str, reason: str = ""):
+        """Record/merge one finder-provider attempt (one entry per provider per lead; never downgrade accepted)."""
+        entries = self._finder_attempts
+        reason_s = str(reason or "")[:160]
+        for e in entries:
+            if e.get("provider") == provider:
+                if e.get("outcome") in ("accepted", "cache_hit"):
+                    return
+                e["outcome"] = outcome
+                e["error_code_or_reason"] = reason_s
+                return
+        entries.append({"provider": provider, "outcome": outcome, "error_code_or_reason": reason_s})
+
+    def _note_verifier(self, provider: str, outcome: str, reason: str = ""):
+        self._verifier_attempts.append({"provider": provider, "outcome": outcome,
+                                        "error_code_or_reason": str(reason or "")[:160]})
+
+    def _zb_skip_reason(self) -> str:
+        zb = self.zerobounce
+        if not zb.key:
+            return "no_key"
+        if zb.disabled:
+            return "disabled"
+        if zb.throttled:
+            return "throttled_429"
+        if zb.cap_reached():
+            return "monthly_cap"
+        return "unavailable"
 
     def _verify_with_meta(self, email: str) -> tuple[str, str, str]:
-        """Returns (status, detail, email_verifier). Never calls verifiers on bounced/cache-fresh valid emails."""
+        """Returns (status, detail, email_verifier). SQLite cache first; strict fail-through verifier waterfall."""
         if self.db.email_bounced(email):
+            self._note_verifier("none", "rejected", "previously_bounced")
             return VERIFY_INVALID, "previously bounced address", "none"
         cached = self.db.recent_verified_email(email, getattr(self.settings, "email_verification_cache_days", 30))
         if cached is not None:
             ver_label = cached["email_verifier"] or ("hunter_finder" if cached["email_provider"] == "hunter" else "zerobounce")
+            self._note_verifier(ver_label, "cache_hit", "recent_verification_cache")
             return normalize_verify_status(cached["verify_status"]), "cached recent verification (0 credits)", ver_label
-        hv = self.hunter.verify if self.hunter.available else None
+        skip_reasons: dict[str, str] = {}
         zb = self.zerobounce.validate if self.zerobounce.available else None
+        if zb is None:
+            skip_reasons["zerobounce"] = self._zb_skip_reason()
+        sq = self.salesql.verify_email if self.salesql.verify_available else None
+        if sq is None:
+            skip_reasons["salesql_verify"] = self.salesql.verify_skip_reason()
+        rn = self.reoon.verify if self.reoon.available else None
+        if rn is None:
+            skip_reasons["reoon"] = self.reoon.skip_reason()
+        hv = self.hunter.verify if self.hunter.available else None
         return verify_email_detailed(
             email, self.settings, hunter_verifier=hv, prospeo_verifier=self.prospeo_verify,
-            zerobounce_verifier=zb)
+            zerobounce_verifier=zb, salesql_verifier=sq, reoon_verifier=rn,
+            attempt_sink=self._verifier_attempts, skip_reasons=skip_reasons)
 
     def _verify(self, email: str, use_hunter: bool = True) -> tuple[str, str]:
         st, det, _ = self._verify_with_meta(email)
@@ -1535,6 +2513,28 @@ class Enricher:
         return "", "hunter_finder status missing/unverified", ""
 
     def enrich(self, lead):
+        """Public entry point: resets per-lead audit trails and persists finder/verifier attempts on the lead."""
+        self._finder_attempts = []
+        self._verifier_attempts = []
+        try:
+            return self._enrich_impl(lead)
+        finally:
+            try:
+                lead.finder_attempts = list(self._finder_attempts)
+                lead.verifier_attempts = list(self._verifier_attempts)
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _max_contacts_for(lead, settings) -> int:
+        """MAX_CONTACTS_PER_COMPANY, but only 1 on the linkedin_post lane."""
+        base = max(1, int(getattr(settings, "max_contacts_per_company", 2) or 2))
+        src = str(getattr(lead, "source", "") or "").strip().lower()
+        if src in ("linkedin", "wellfound", "paste") or str(getattr(lead, "lane", "") or "").lower() == "paste":
+            return 1
+        return base
+
+    def _enrich_impl(self, lead):
         """Fill lead.contact_* / verify_* / email_provider / email_verifier / status in place. Returns lead."""
         domain = canonical_company_domain(getattr(lead, "company_domain", "") or "") or normalize_domain(getattr(lead, "domain", "") or "")
         if domain and is_blocked_domain(domain):
@@ -1617,93 +2617,41 @@ class Enricher:
         if _try_inline(site_emails, "site_inline", False):
             return lead
 
-        # --- 2) Hunter Email Finder (primary finder; 1.0 credit incl. verification) ---
+        # --- 2) Finder waterfall (strict fail-through; every provider isolated in try/except) ---
+        # Hunter -> Datagma -> Snov.io -> Tomba.io -> SalesQL MCP (FINDER_WATERFALL_ORDER overridable).
+        # Walk ALL providers until MAX_CONTACTS_PER_COMPANY (1 on linkedin_post) verified named contacts are
+        # collected OR every provider has been attempted. Missing key/cap/breaker/network/timeout/malformed
+        # JSON/HTTP 4xx-5xx/empty or role-only result jumps straight to the next provider.
         people = self._people_for_lead(lead)
-        if domain and people and self.hunter.available and not self.hunter.finder_cap_reached():
-            for person in people[:2]:
-                hit = self.hunter.find_email(person["first"], person.get("last", ""), domain,
-                                             full_name=person.get("name", ""))
-                if not hit:
-                    continue
-                email = (hit.get("email") or "").strip().lower()
-                if not email or email in tried or self.db.email_bounced(email):
-                    continue
-                tried.add(email)
-                pos = (hit.get("position") or "").strip().lower()
-                role = person.get("role") or "unknown"
-                if role in ("", "unknown", "generic") and pos and pos != "unknown":
-                    role = pos
-                name = person.get("name") or f"{person['first']} {person.get('last', '')}".strip()
-                st, det, verifier = self._hunter_finder_status(email, hit)
-                if st:
-                    if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
-                        _remember_catchall(email, person["first"], person.get("last", ""), name, role, "hunter", verifier, det)
-                    elif _acceptable(st):
-                        return self._stamp(lead, email, "hunter", det, status=st, verifier=verifier, role=role,
-                                           name=name, first=person["first"], last=person.get("last", ""))
-                    continue
-                # Finder returned email with missing/unverified status -> treat as unverified finder hit
-                st, det, verifier = self._verify_with_meta(email)
-                if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
-                    _remember_catchall(email, person["first"], person.get("last", ""), name, role, "hunter", verifier, det)
-                elif _acceptable(st):
-                    return self._stamp(lead, email, "hunter", det, status=st, verifier=verifier, role=role,
-                                       name=name, first=person["first"], last=person.get("last", ""))
-
-        # --- 3) Datagma fallback strictly behind Hunter ---
-        # DATAGMA_FALLBACK_ON_MISS=1: after Hunter miss OR Hunter cap (or Hunter unavailable).
-        # DATAGMA_FALLBACK_ON_MISS=0: ONLY after Hunter monthly cap (or Hunter key absent).
-        hunter_cap_hit = self.hunter.finder_cap_reached() or not bool(getattr(self.hunter, "key", ""))
-        on_miss = bool(getattr(self.settings, "datagma_fallback_on_miss", True))
-        if self.datagma.available and domain and (hunter_cap_hit or on_miss):
-            for person in people[:2]:
-                if not person.get("name") and not person.get("first"):
-                    continue
-                d = self.datagma.find_email(
-                    full_name=person.get("name", ""), domain=domain,
-                    company=getattr(lead, "company", "") or "",
-                    linkedin_slug=person.get("linkedin_url", "") or "")
-                if not d:
-                    continue
-                email = (d.get("email") or "").strip().lower()
-                if not email or not clean_email_address(email) or self.db.email_bounced(email) or email in tried:
-                    continue
-                tried.add(email)
-                pos = (d.get("position") or d.get("title") or "").strip().lower()
-                role = person.get("role") or (pos if pos and pos != "unknown" else "unknown")
-                name = person.get("name") or f"{d.get('first_name','')} {d.get('last_name','')}".strip()
-                dst = d.get("email_verification_status") or VERIFY_UNKNOWN
-                if dst == VERIFY_VALID:
-                    # Datagma already verified the email (+1 Datagma credit) — do NOT spend ZB/Hunter verify on it
-                    return self._stamp(lead, email, "datagma",
-                                       f"datagma findEmail verified (+1 credit; raw={d.get('raw_status') or 'ok'})",
-                                       status=VERIFY_VALID, verifier="datagma", role=role,
-                                       name=name, first=person.get("first") or d.get("first_name", ""),
-                                       last=person.get("last") or d.get("last_name", ""))
-                if dst == VERIFY_CATCH_ALL:
-                    _remember_catchall(email, person.get("first", ""), person.get("last", ""), name, role,
-                                       "datagma", "datagma", "datagma catch_all / Most Probable (0 Datagma credits)")
-            # loop continues in case one of the people had verified while another was catch-all
-
-        # --- 3b) Snov.io fallback (after existing providers; never called once company has enough contacts) ---
-        max_contacts = max(1, int(getattr(self.settings, "max_contacts_per_company", 2) or 2))
+        max_contacts = self._max_contacts_for(lead, self.settings)
         existing_named = self.db.count_verified_named_contacts(domain, exclude_lead_id=getattr(lead, "id", None)) if domain else 0
         found_named: list[str] = []
 
         def _named_reached() -> bool:
             return existing_named + len(found_named) >= max_contacts
 
-        if domain and not _named_reached() and self.snov.available:
-            self._snov_fallback(lead, domain, people, tried, found_named, existing_named,
-                                max_contacts, _remember_catchall)
+        if domain and not _named_reached():
+            dispatch = {
+                "hunter": self._hunter_fallback,
+                "datagma": self._datagma_fallback,
+                "snov": self._snov_fallback,
+                "tomba": self._tomba_fallback,
+                "salesql": self._salesql_fallback,
+            }
+            for provider in getattr(self.settings, "finder_order", ["hunter", "datagma", "snov", "tomba", "salesql"]):
+                if _named_reached():
+                    break
+                fn = dispatch.get(provider)
+                if fn is None:
+                    continue
+                try:
+                    fn(lead, domain, people, tried, found_named, existing_named, max_contacts, _remember_catchall)
+                except Exception as e:  # noqa: BLE001
+                    self._note_finder(provider, "error", type(e).__name__)
+                    log.warning("Finder provider %s raised %s — failing through to next provider",
+                                provider, redact_secrets(type(e).__name__))
 
-        # --- 3c) Tomba.io fallback (after Snov.io; skipped immediately once MAX_CONTACTS_PER_COMPANY reached) ---
-        if domain and not _named_reached() and self.tomba.available:
-            self._tomba_fallback(lead, domain, people, tried, found_named, existing_named,
-                                 max_contacts, _remember_catchall)
-
-        # Snov.io / Tomba.io produced an acceptable verified contact -> stop the waterfall here
-        # (never fall through to role-account last resort / pattern guessing when a good contact exists).
+        # A finder produced an acceptable verified contact -> stop before role-account last resort / pattern guessing.
         if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
             return lead
 
@@ -1770,7 +2718,8 @@ class Enricher:
         return lead
 
     def _record_extra_contact(self, lead, email: str, name: str, first: str, last: str,
-                              role: str, provider: str, verifier: str, status: str):
+                              role: str, provider: str, verifier: str, status: str,
+                              linkedin_url: str = ""):
         """Persist an additional verified named contact (beyond lead.contact_email) on the lead."""
         dms = list(getattr(lead, "decision_makers", None) or [])
         for dm in dms:
@@ -1779,15 +2728,17 @@ class Enricher:
         dms.append({"name": name or f"{first} {last}".strip(), "role": role or "unknown",
                     "first": first, "last": last, "email": email,
                     "email_provider": provider, "email_verifier": verifier,
-                    "verify_status": status, "verified": True})
+                    "verify_status": status, "verified": True,
+                    "linkedin_url": linkedin_url or ""})
         lead.decision_makers = dms
 
     def _accept_finder_hit(self, lead, hit: dict, provider: str, tried: set[str],
                            found_named: list[str], remember_catchall) -> bool:
-        """Accept one fallback-finder hit ONLY when it is a verified named contact.
+        """Accept one finder hit ONLY when it is a verified named contact.
 
         Skips generic role mailboxes, bounced addresses, accept_all/catch_all (unless
         ALLOW_ACCEPT_ALL_SEND=1), invalid and unverified guesses. Returns True when accepted.
+        Hit may override the built-in detail/verifier label via `detail`/`verifier_label`.
         """
         email = (hit.get("email") or "").strip().lower()
         if not email or not clean_email_address(email) or email in tried or self.db.email_bounced(email):
@@ -1807,20 +2758,22 @@ class Enricher:
         if role in ("", "unknown", "generic") and pos and pos.lower() != "unknown":
             role = pos.lower()
         role = role or "unknown"
+        v_label = str(hit.get("verifier_label") or provider).strip() or provider
+        v_detail = str(hit.get("detail") or "").strip()
         vs = normalize_verify_status(hit.get("verification_status")) if hit.get("verification_status") else ""
         if vs == VERIFY_VALID:
-            st, det, verifier = VERIFY_VALID, f"{provider} finder built-in verification:valid (1 credit)", provider
+            st, det, verifier = VERIFY_VALID, (v_detail or f"{provider} finder built-in verification:valid (1 credit)"), v_label
         elif vs == VERIFY_CATCH_ALL:
             if self.settings.allow_accept_all_send:
-                st, det, verifier = VERIFY_CATCH_ALL, f"{provider} finder built-in status:catch_all", provider
+                st, det, verifier = VERIFY_CATCH_ALL, (v_detail or f"{provider} finder built-in status:catch_all"), v_label
             else:
-                remember_catchall(email, first, last, name, role, provider, provider,
-                                  f"{provider} finder status:catch_all (NOT verified)")
+                remember_catchall(email, first, last, name, role, provider, v_label,
+                                  v_detail or f"{provider} finder status:catch_all (NOT verified)")
                 return False
         elif vs in (VERIFY_INVALID, "spamtrap", "abuse", "do_not_mail"):
             return False
         else:
-            # Missing/unverified status -> verify with existing chain (ZeroBounce -> Hunter Verifier -> MX)
+            # Missing/unverified status -> verify with the verifier waterfall (cache -> ZB -> SalesQL -> Reoon -> MX)
             st, det, verifier = self._verify_with_meta(email)
             if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
                 remember_catchall(email, first, last, name, role, provider, verifier, det)
@@ -1828,13 +2781,138 @@ class Enricher:
             if st not in self.settings.sendable_verify_statuses:
                 return False
         found_named.append(email)
+        linkedin_url = str(hit.get("linkedin_url") or "")
         if not (getattr(lead, "contact_email", "") or "").strip() or \
                 getattr(lead, "verify_status", "") not in self.settings.sendable_verify_statuses:
             self._stamp(lead, email, provider, det, status=st, verifier=verifier, role=role,
                         name=name, first=first, last=last)
         else:
-            self._record_extra_contact(lead, email, name, first, last, role, provider, verifier, st)
+            self._record_extra_contact(lead, email, name, first, last, role, provider, verifier, st,
+                                       linkedin_url=linkedin_url)
         return True
+
+    def _hunter_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                         found_named: list[str], existing_named: int, max_contacts: int,
+                         remember_catchall) -> None:
+        """Hunter Email Finder (1.0 credit incl. built-in verification; 3-key fallback inside the client)."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if _reached():
+            return
+        hc = self.hunter
+        if not hc.available:
+            reason = hc.skip_reason() or "unavailable"
+            if reason != "no_key":
+                self._note_finder("hunter", "skipped", reason)
+            return
+        if hc.finder_cap_reached():
+            self._note_finder("hunter", "skipped", "monthly_cap")
+            return
+        if not people:
+            self._note_finder("hunter", "skipped", "no_people")
+            return
+        hits = 0
+        last_err = ""
+        for person in people[:max(1, max_contacts)]:
+            if _reached() or not hc.available or hc.finder_cap_reached():
+                break
+            first = person.get("first") or (person.get("name") or "").split(" ")[0]
+            if not first and not person.get("name"):
+                continue
+            hit = hc.find_email(first, person.get("last", ""), domain, full_name=person.get("name", ""))
+            if not hit:
+                if hc.last_error:
+                    last_err = hc.last_error
+                continue
+            email = (hit.get("email") or "").strip().lower()
+            if not email or email in tried or self.db.email_bounced(email):
+                continue
+            pos = (hit.get("position") or "").strip().lower()
+            role = person.get("role") or "unknown"
+            if role in ("", "unknown", "generic") and pos and pos != "unknown":
+                role = pos
+            name = person.get("name") or f"{first} {person.get('last', '')}".strip()
+            vs = normalize_verify_status(hit.get("verification_status")) if hit.get("verification_status") else ""
+            st, det, verifier = self._hunter_finder_status(email, hit)
+            if vs in (VERIFY_INVALID, "spamtrap", "abuse", "do_not_mail"):
+                tried.add(email)
+                continue
+            h = {"email": email, "first": person.get("first") or first, "last": person.get("last", ""),
+                 "name": name, "position": hit.get("position") or "", "role": role,
+                 "verification_status": vs or None, "verifier_label": verifier or None,
+                 "detail": det or None, "linkedin_url": person.get("linkedin_url", "")}
+            if self._accept_finder_hit(lead, h, "hunter", tried, found_named, remember_catchall):
+                hits += 1
+        if hits:
+            self._note_finder("hunter", "accepted", f"{hits}_contact(s)")
+        elif last_err:
+            self._note_finder("hunter", "error", last_err)
+        else:
+            self._note_finder("hunter", "miss", "no_email")
+
+    def _datagma_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                          found_named: list[str], existing_named: int, max_contacts: int,
+                          remember_catchall) -> None:
+        """Datagma `/v6/findEmail` behind Hunter (respects DATAGMA_FALLBACK_ON_MISS policy)."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if _reached():
+            return
+        dm = self.datagma
+        if not dm.available:
+            reason = dm.skip_reason() or "unavailable"
+            if reason != "no_key":
+                self._note_finder("datagma", "skipped", reason)
+            return
+        # DATAGMA_FALLBACK_ON_MISS=1: after Hunter miss OR Hunter cap (or Hunter unavailable).
+        # DATAGMA_FALLBACK_ON_MISS=0: ONLY after Hunter monthly cap (or Hunter key absent).
+        hunter_cap_hit = self.hunter.finder_cap_reached() or not bool(getattr(self.hunter, "key", ""))
+        on_miss = bool(getattr(self.settings, "datagma_fallback_on_miss", True))
+        if not (hunter_cap_hit or on_miss):
+            self._note_finder("datagma", "skipped", "disabled_on_miss_policy")
+            return
+        if not people:
+            self._note_finder("datagma", "skipped", "no_people")
+            return
+        hits = 0
+        last_err = ""
+        for person in people[:max(1, max_contacts)]:
+            if _reached() or not dm.available:
+                break
+            if not person.get("name") and not person.get("first"):
+                continue
+            d = dm.find_email(
+                full_name=person.get("name", ""), domain=domain,
+                company=getattr(lead, "company", "") or "",
+                linkedin_slug=person.get("linkedin_url", "") or "")
+            if not d:
+                if dm.last_error:
+                    last_err = dm.last_error
+                continue
+            email = (d.get("email") or "").strip().lower()
+            if not email or not clean_email_address(email) or self.db.email_bounced(email) or email in tried:
+                continue
+            pos = (d.get("position") or d.get("title") or "").strip().lower()
+            role = person.get("role") or (pos if pos and pos != "unknown" else "unknown")
+            name = person.get("name") or f"{d.get('first_name', '')} {d.get('last_name', '')}".strip()
+            dst = d.get("email_verification_status") or VERIFY_UNKNOWN
+            detail = (f"datagma findEmail verified (+1 credit; raw={d.get('raw_status') or 'ok'})"
+                      if dst == VERIFY_VALID else "datagma catch_all / Most Probable (0 Datagma credits)")
+            h = {"email": email, "first": person.get("first") or d.get("first_name", ""),
+                 "last": person.get("last") or d.get("last_name", ""), "name": name,
+                 "position": d.get("position") or d.get("title") or "", "role": role,
+                 "verification_status": dst, "verifier_label": "datagma", "detail": detail,
+                 "linkedin_url": person.get("linkedin_url", "")}
+            if self._accept_finder_hit(lead, h, "datagma", tried, found_named, remember_catchall):
+                hits += 1
+        if hits:
+            self._note_finder("datagma", "accepted", f"{hits}_contact(s)")
+        elif last_err:
+            self._note_finder("datagma", "error", last_err)
+        else:
+            self._note_finder("datagma", "miss", "no_email")
 
     def _snov_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
                        found_named: list[str], existing_named: int, max_contacts: int,
@@ -1843,32 +2921,62 @@ class Enricher:
         def _reached() -> bool:
             return existing_named + len(found_named) >= max_contacts
 
-        if not self.snov.available or _reached():
+        if _reached():
             return
+        sn = self.snov
+        if not sn.available:
+            reason = sn.skip_reason() or "unavailable"
+            if reason != "no_key":
+                self._note_finder("snov", "skipped", reason)
+            return
+        hits = 0
+        last_err = ""
+        saw_hits = False
         if people:
             for person in people[:max(1, max_contacts)]:
-                if _reached() or not self.snov.available:
+                if _reached() or not sn.available:
                     break
                 first = person.get("first") or (person.get("name") or "").split(" ")[0]
                 if not first:
                     continue
-                hits = self.snov.find_by_name(first, person.get("last", ""), domain)
-                for hit in hits or []:
+                found = sn.find_by_name(first, person.get("last", ""), domain) or []
+                if not found and sn.last_error:
+                    last_err = sn.last_error
+                for hit in found:
                     if _reached():
                         break
+                    saw_hits = True
                     if not hit.get("role"):
                         hit["role"] = person.get("role") or "unknown"
                     if not hit.get("position") and person.get("role"):
                         hit["position"] = person.get("role")
                     if not hit.get("name"):
                         hit["name"] = person.get("name") or f"{first} {person.get('last', '')}".strip()
-                    self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall)
+                    if not hit.get("linkedin_url"):
+                        hit["linkedin_url"] = person.get("linkedin_url", "")
+                    if self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall):
+                        hits += 1
         else:
             # Domain prospect/email search is ONLY used when no name is known yet
-            for hit in self.snov.domain_search(domain, limit=max(1, max_contacts)) or []:
+            found = sn.domain_search(domain, limit=max(1, max_contacts)) or []
+            if not found and sn.last_error:
+                last_err = sn.last_error
+            for hit in found:
                 if _reached():
                     break
-                self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall)
+                saw_hits = True
+                if self._accept_finder_hit(lead, hit, "snov", tried, found_named, remember_catchall):
+                    hits += 1
+        if hits:
+            self._note_finder("snov", "accepted", f"{hits}_contact(s)")
+        elif last_err:
+            self._note_finder("snov", "error", last_err)
+        elif sn.disabled:
+            self._note_finder("snov", "error", sn.last_error or "disabled")
+        elif saw_hits:
+            self._note_finder("snov", "rejected", "role_or_unverified_or_invalid")
+        else:
+            self._note_finder("snov", "miss", "no_email")
 
     def _tomba_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
                         found_named: list[str], existing_named: int, max_contacts: int,
@@ -1877,31 +2985,210 @@ class Enricher:
         def _reached() -> bool:
             return existing_named + len(found_named) >= max_contacts
 
-        if not self.tomba.available or _reached():
+        if _reached():
             return
+        tb = self.tomba
+        if not tb.available:
+            reason = tb.skip_reason() or "unavailable"
+            if reason != "no_key":
+                self._note_finder("tomba", "skipped", reason)
+            return
+        hits = 0
+        last_err = ""
+        saw_hits = False
         if people:
             for person in people[:max(1, max_contacts)]:
-                if _reached() or not self.tomba.available:
+                if _reached() or not tb.available:
                     break
                 first = person.get("first") or (person.get("name") or "").split(" ")[0]
                 if not first:
                     continue
-                hit = self.tomba.find_email(first, person.get("last", ""), domain)
+                hit = tb.find_email(first, person.get("last", ""), domain)
                 if not hit:
+                    if tb.last_error:
+                        last_err = tb.last_error
                     continue
+                saw_hits = True
                 if not hit.get("role"):
                     hit["role"] = person.get("role") or "unknown"
                 if not hit.get("position") and person.get("role"):
                     hit["position"] = person.get("role")
                 if not hit.get("name"):
                     hit["name"] = person.get("name") or f"{first} {person.get('last', '')}".strip()
-                self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall)
+                if not hit.get("linkedin_url"):
+                    hit["linkedin_url"] = person.get("linkedin_url", "")
+                if self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall):
+                    hits += 1
         else:
             # Domain Search fallback ONLY when no named founder exists
-            for hit in self.tomba.domain_search(domain, limit=max(1, max_contacts)) or []:
+            found = tb.domain_search(domain, limit=max(1, max_contacts)) or []
+            if not found and tb.last_error:
+                last_err = tb.last_error
+            for hit in found:
                 if _reached():
                     break
-                self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall)
+                saw_hits = True
+                if self._accept_finder_hit(lead, hit, "tomba", tried, found_named, remember_catchall):
+                    hits += 1
+        if hits:
+            self._note_finder("tomba", "accepted", f"{hits}_contact(s)")
+        elif last_err:
+            self._note_finder("tomba", "error", last_err)
+        elif tb.disabled:
+            self._note_finder("tomba", "error", tb.last_error or "disabled")
+        elif saw_hits:
+            self._note_finder("tomba", "rejected", "role_or_unverified_or_invalid")
+        else:
+            self._note_finder("tomba", "miss", "no_email")
+
+    @staticmethod
+    def _salesql_candidates(known_people: list[dict], payload_people: list[dict]) -> list[dict]:
+        """Merge known people with free search_people results and rank by SalesQL title priority."""
+        merged: dict[str, dict] = {}
+
+        def _key(c: dict) -> str:
+            li = str(c.get("linkedin_url") or "").lower().split("?")[0].rstrip("/")
+            return li or str(c.get("name") or "").lower()
+
+        for p in known_people or []:
+            name = str(p.get("name") or f"{p.get('first', '')} {p.get('last', '')}".strip()).strip()
+            if not name and not p.get("linkedin_url"):
+                continue
+            c = {"name": name, "linkedin_url": str(p.get("linkedin_url") or ""),
+                 "title": str(p.get("role") or ""), "email": ""}
+            merged[_key(c)] = c
+        for p in payload_people or []:
+            if not p.get("name") and not p.get("linkedin_url"):
+                continue
+            c = dict(p)
+            k = _key(c)
+            match = merged.get(k)
+            if not match and c.get("name"):
+                for vv in merged.values():
+                    if vv.get("name") and vv["name"].lower() == c["name"].lower():
+                        match = vv
+                        break
+            if match is not None:
+                if c.get("linkedin_url"):
+                    match["linkedin_url"] = c["linkedin_url"]
+                if c.get("title"):
+                    match["title"] = c["title"]
+                if c.get("email"):
+                    match["email"] = c["email"]
+                if c.get("name") and not match.get("name"):
+                    match["name"] = c["name"]
+            else:
+                merged[k] = c
+        cands = list(merged.values())
+        cands.sort(key=lambda c: (_salesql_title_priority(c.get("title") or ""), 0 if c.get("linkedin_url") else 1))
+        return [c for c in cands if c.get("name") or c.get("linkedin_url")]
+
+    def _salesql_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                          found_named: list[str], existing_named: int, max_contacts: int,
+                          remember_catchall) -> None:
+        """SalesQL MCP finder: free search_organizations -> search_people -> SQLite cache -> enrich_person."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if _reached():
+            return
+        sq = self.salesql
+        if not sq.available:
+            reason = sq.skip_reason() or "unavailable"
+            if reason != "no_key":
+                self._note_finder("salesql", "skipped", reason)
+            return
+        try:
+            if not sq.ensure_ready():
+                self._note_finder("salesql", "error", sq.last_error or sq.breaker_reason or "init_failed")
+                return
+            if not sq.available:
+                # get_account_status may have disabled enrichment independently (balance 0) or tripped the breaker
+                if sq.disabled:
+                    self._note_finder("salesql", "error", sq.breaker_reason or sq.skip_reason() or "circuit_open")
+                else:
+                    self._note_finder("salesql", "skipped", sq.skip_reason() or "balance_zero")
+                return
+            company = getattr(lead, "company", "") or ""
+            # Free calls (0 credits): search_organizations -> search_people (obfuscated emails + linkedin_url)
+            org_payload, org_err = sq.search_organizations(domain, company)
+            if org_err:
+                self._note_finder("salesql", "error", org_err)
+                return
+            org_hint = sq.pick_organization(org_payload)
+            people_payload, pp_err = sq.search_people(domain, company, org_hint)
+            if pp_err:
+                self._note_finder("salesql", "error", pp_err)
+                return
+            cands = self._salesql_candidates(people, sq.parse_people(people_payload))
+            if not cands:
+                self._note_finder("salesql", "miss", "no_people")
+                return
+            hits = 0
+            saw_hits = False
+            last_err = ""
+            enrich_calls = 0
+            max_enrich = max(2, max_contacts * 2)
+            for cand in cands:
+                if _reached() or not sq.available or enrich_calls >= max_enrich:
+                    break
+                # SQLite cache check BEFORE spending any credit (by linkedin_url or name+domain)
+                cached = self.db.cache_lookup_person(
+                    linkedin_url=cand.get("linkedin_url", ""), name=cand.get("name", ""), domain=domain,
+                    max_age_days=getattr(self.settings, "email_verification_cache_days", 30))
+                if cached and cached.get("email"):
+                    c_name = cached.get("name") or cand.get("name") or ""
+                    c_parts = c_name.split()
+                    hit = {
+                        "email": cached["email"], "first": c_parts[0] if c_parts else "",
+                        "last": c_parts[-1] if len(c_parts) > 1 else "", "name": c_name,
+                        "position": cand.get("title") or cached.get("role") or "",
+                        "role": cand.get("title") or cached.get("role") or "unknown",
+                        "linkedin_url": cand.get("linkedin_url") or cached.get("linkedin_url") or "",
+                        "verification_status": "valid", "cached": True,
+                        "verifier_label": cached.get("email_verifier") or "salesql",
+                        "detail": "salesql cache hit (0 credits)",
+                    }
+                    if self._accept_finder_hit(lead, hit, "salesql", tried, found_named, remember_catchall):
+                        hits += 1
+                        self._note_finder("salesql", "cache_hit", "cached_verified")
+                        continue
+                enrich_calls += 1
+                name = cand.get("name") or ""
+                parts = name.split()
+                # Prefer linkedin_url (single call per person — never bulk; bulk <=10 on Free)
+                payload, err = sq.enrich_person(
+                    linkedin_url=cand.get("linkedin_url", ""), name=name,
+                    first_name=parts[0] if parts else "", last_name=parts[-1] if len(parts) > 1 else "",
+                    domain=domain, company=company)
+                if err:
+                    last_err = err
+                    if err.startswith(("http_5", "timeout", "http_404", "http_451", "http_499", "http_400", "not_found", "malformed")):
+                        continue  # per-lead skip on transient error
+                    break  # breaker / scope / credits -> stop SalesQL for this lead
+                hit = sq.parse_enriched_person(payload, cand)
+                if not hit or not hit.get("email"):
+                    continue
+                saw_hits = True
+                email = hit["email"]
+                # 1 credit ONLY when an email is returned (no match = 0)
+                if self.db.salesql_daily_used() < sq.cap:
+                    self.db.salesql_daily_spend(1)
+                if is_role_account(email) or hit.get("generic"):
+                    continue
+                if self._accept_finder_hit(lead, hit, "salesql", tried, found_named, remember_catchall):
+                    hits += 1
+            if hits:
+                self._note_finder("salesql", "accepted", f"{hits}_contact(s)")
+            elif last_err:
+                self._note_finder("salesql", "error", last_err)
+            elif saw_hits:
+                self._note_finder("salesql", "rejected", "role_or_unverified_or_invalid")
+            else:
+                self._note_finder("salesql", "miss", "no_email")
+        except Exception as e:  # noqa: BLE001
+            self._note_finder("salesql", "error", type(e).__name__)
+            log.warning("SalesQL finder failed: %s", redact_secrets(type(e).__name__))
 
     def _stamp(self, lead, email: str, provider: str = "site_inline", detail: str = "",
                *, status: str | None = None, verifier: str = "", role: str = "",

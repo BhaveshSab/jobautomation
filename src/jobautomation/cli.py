@@ -424,6 +424,12 @@ def cmd_stats(args):
           f"(IST daily rollover; fallback after Hunter + Datagma; {'enabled' if (settings.snov_client_id and settings.snov_client_secret) else 'keys not set — disabled'})")
     print(f"  tomba_{ist_today()} lookups: {db.tomba_daily_used()}/{settings.tomba_daily_cap} "
           f"(IST daily rollover; fallback after Snov.io; {'enabled' if (settings.tomba_api_key and settings.tomba_secret_key) else 'keys not set — disabled'})")
+    print(f"  salesql_{ist_today()} enrichment credits: {db.salesql_daily_used()}/{settings.salesql_daily_cap} "
+          f"(IST daily rollover; final fallback finder; {'enabled' if settings.salesql_mcp_key else 'key not set — disabled'})")
+    print(f"  salesql_verify_{ist_today()} credits: {db.salesql_verify_daily_used()}/{settings.salesql_verify_daily_cap} "
+          f"(separate pool; fallback verifier #2; {'enabled' if settings.salesql_mcp_key else 'key not set — disabled'})")
+    print(f"  reoon_{ist_today()} verifications: {db.reoon_daily_used()}/{settings.reoon_daily_cap} "
+          f"(IST daily rollover; Power Mode only; fallback verifier #3; {'enabled' if settings.reoon_api_key else 'key not set — disabled'})")
     print(f"  manual_jobs (apply_manual pool): {db.conn.execute('SELECT COUNT(*) c FROM manual_jobs').fetchone()['c']}")
     for r in db.conn.execute("SELECT source, COUNT(*) c FROM manual_jobs GROUP BY source ORDER BY c DESC LIMIT 10").fetchall():
         print(f"     manual_jobs[{r['source'] or '?'}]: {r['c']}")
@@ -569,7 +575,41 @@ def cmd_doctor(args):
     else:
         print(f"  [-] Tomba.io finder: TOMBA_API_KEY / TOMBA_SECRET_KEY not set (disabled — optional fallback after Snov.io) | "
               f"daily ledger tomba_{ist_today()}: {tomba_used}/{settings.tomba_daily_cap}")
-    print(f"       MAX_CONTACTS_PER_COMPANY={settings.max_contacts_per_company} (waterfall stops once reached; downstream backup finders skipped)")
+    print(f"       MAX_CONTACTS_PER_COMPANY={settings.max_contacts_per_company} (1 on linkedin_post; waterfall stops once reached; downstream finders skipped)")
+
+    # SalesQL MCP (final fallback finder #5 + fallback verifier #2) and Reoon (fallback verifier #3).
+    sq_on = bool(settings.salesql_mcp_key)
+    sq_used = db.salesql_daily_used() if db is not None else 0
+    sq_vused = db.salesql_verify_daily_used() if db is not None else 0
+    if sq_on:
+        sq_state = "enabled" if (sq_used < settings.salesql_daily_cap or sq_vused < settings.salesql_verify_daily_cap) else "daily caps reached"
+        print(f"  [{'!' if sq_state != 'enabled' else '✓'}] SalesQL MCP: SALESQL_MCP_KEY set — {sq_state} "
+              f"(Streamable HTTP {settings.salesql_mcp_url}; Bearer auth; initialize/tools/list/get_account_status once per run)")
+        print(f"       Local ledgers: salesql_{ist_today()} enrich {sq_used}/{settings.salesql_daily_cap} (1 credit only when email returned) | "
+              f"salesql_verify_{ist_today()} verify {sq_vused}/{settings.salesql_verify_daily_cap} (separate pool)")
+    else:
+        print(f"  [-] SalesQL MCP: SALESQL_MCP_KEY not set (disabled — optional final fallback finder/verifier) | "
+              f"ledgers salesql_{ist_today()}: {sq_used}/{settings.salesql_daily_cap}, salesql_verify_{ist_today()}: {sq_vused}/{settings.salesql_verify_daily_cap}")
+    reoon_on = bool(settings.reoon_api_key)
+    reoon_used = db.reoon_daily_used() if db is not None else 0
+    if reoon_on:
+        from .enrich import ReoonClient
+        rc = ReoonClient(settings, db) if db is not None else None
+        bal = rc.check_balance() if rc is not None else None
+        if rc is not None and rc.disabled:
+            print(f"  [!] Reoon verifier: DISABLED ({rc.disabled_reason}) — check REOON_API_KEY / balance. "
+                  f"Local ledger reoon_{ist_today()}: {reoon_used}/{settings.reoon_daily_cap}")
+        else:
+            bal_txt = (f"daily={bal.get('remaining_daily_credits')} instant={bal.get('remaining_instant_credits')}"
+                       if isinstance(bal, dict) and (bal.get("remaining_daily_credits") is not None or bal.get("remaining_instant_credits") is not None)
+                       else "unavailable")
+            print(f"  [{'!' if reoon_used >= settings.reoon_daily_cap else '✓'}] Reoon verifier: REOON_API_KEY set — enabled "
+                  f"(Power Mode ONLY, timeout {settings.reoon_timeout_seconds}s, concurrency<=5, max 5 threads) | balance {bal_txt}")
+            print(f"       Local ledger reoon_{ist_today()}: {reoon_used}/{settings.reoon_daily_cap} (credit only when status != unknown; IST rollover)")
+    else:
+        print(f"  [-] Reoon verifier: REOON_API_KEY not set (disabled — optional final fallback verifier after ZeroBounce + SalesQL) | "
+              f"daily ledger reoon_{ist_today()}: {reoon_used}/{settings.reoon_daily_cap}")
+    print(f"       Waterfall order: finders={','.join(settings.finder_order)} | verifiers={','.join(settings.verifier_order)}")
 
     print(f"  [-] Himalayas source: works KEYLESS (HIMALAYAS_API_KEY {'set (optional)' if settings.himalayas_api_key else 'not set — fine, keyless used'})")
     print(f"  [-] Bluesky source: {'authenticated bsky.social cursor search (BLUESKY_HANDLE + BLUESKY_APP_PASSWORD set)' if (settings.bluesky_handle and settings.bluesky_app_password) else 'unauth api.bsky.app page-1/until keyset mode (cursor avoided to prevent 403; optional BLUESKY_HANDLE + BLUESKY_APP_PASSWORD in .env for auth mode)'}")
