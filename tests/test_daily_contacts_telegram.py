@@ -46,6 +46,7 @@ def _mock_all(monkeypatch):
                             "ok": True, "transient": False, "homepage_ok": True, "pages_fetched": 1, "emails": []}))
     monkeypatch.setattr(pl, "run_manual_track", lambda s, d: {"jsearch": 0, "gmail_digest": 0})
     monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [])
+    monkeypatch.setattr(pl, "resolve_company_domain", lambda *a, **kw: "")
     monkeypatch.setattr(pl, "_draft_for_lead", lambda lead, s, d, g, p, note="": _stamp_draft(lead))
     monkeypatch.setattr(gmod.GeminiClient, "classify_lead",
                         lambda self, text, **kw: {**self.heuristic_classify(text), "is_genuine": True,
@@ -310,6 +311,7 @@ def test_candidate_priority_puts_fresh_funding_and_hiring_posts_before_yc():
 
 def test_run_daily_limit_processes_funded_rss_before_yc(settings, db, monkeypatch):
     _mock_all(monkeypatch)
+    settings.lane_rotation = False  # pin funding-first mode regardless of today's IST day
     settings.max_candidates_per_run = 1
     yc = _lead(company="YcCo", domain="ycco.ai", source="yc", funded=True,
                contact_email="founder@ycco.ai", contact_name="Ada Lovelace", contact_first="Ada")

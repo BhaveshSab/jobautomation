@@ -187,8 +187,15 @@ class Settings:
     funded_daily_reserved_slots: int = field(default_factory=lambda: _int("FUNDED_DAILY_RESERVED_SLOTS", 3))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
-    # Resolve missing company website from funding-news headlines via web search before enrichment
+    # Resolve missing company website from funding-news headlines / job boards via web search
     resolve_company_domain: bool = field(default_factory=lambda: _bool("RESOLVE_COMPANY_DOMAIN", True))
+    # Daily lane rotation (IST day of month): odd = funding-first, even = YC/hiring-first
+    lane_rotation: bool = field(default_factory=lambda: _bool("LANE_ROTATION", True))
+    # YC directory rows have no dated funding recency, so use gentler score gates for genuine YC companies
+    yc_pre_score_floor: int = field(default_factory=lambda: max(0, _int("YC_PRE_SCORE_FLOOR", 15)))
+    yc_score_threshold: int = field(default_factory=lambda: max(0, _int("YC_SCORE_THRESHOLD", 30)))
+    # Cap domain web lookups for domain-less hiring/board leads per run (Gemini + Bing + site checks)
+    max_domain_resolutions_per_run: int = field(default_factory=lambda: max(0, _int("MAX_DOMAIN_RESOLUTIONS_PER_RUN", 12)))
 
     send_mode: str = field(default_factory=lambda: os.environ.get("SEND_MODE", "draft").strip().lower())
     sender_display_name: str = field(default_factory=lambda: os.environ.get("SENDER_DISPLAY_NAME", "Bhavesh Sabnani").strip() or "Bhavesh Sabnani")

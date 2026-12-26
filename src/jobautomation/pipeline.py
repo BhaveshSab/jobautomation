@@ -23,7 +23,8 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
-from .db import Database, utcnow
+from .company_search import resolve_company_domain
+from .db import Database, IST, utcnow
 from .enrich import Enricher, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .models import (
@@ -637,17 +638,46 @@ def _signal_ts(lead: Lead) -> float:
     return dt.timestamp() if dt else 0.0
 
 
-def candidate_priority(lead: Lead) -> tuple:
+def lane_rotation_day(settings=None, *, now: datetime | None = None) -> tuple[int, bool]:
+    """IST day-of-month and whether today is funding-first (odd) or YC/hiring-first (even)."""
+    now = now or datetime.now(IST)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=IST)
+    day = now.astimezone(IST).day
+    enabled = True if settings is None else bool(getattr(settings, "lane_rotation", True))
+    # Rotation off -> always funding-first (legacy behaviour); on -> odd funding-first, even YC/hiring-first.
+    return day, ((not enabled) or (day % 2 == 1))
+
+
+def candidate_priority(lead: Lead, *, funding_first: bool = True) -> tuple:
     """Pre-classification priority (higher = processed first within MAX_CANDIDATES_PER_RUN).
 
-    Fresh funding news and real hiring posts are processed first; YC directory rows (no hiring or
-    funding-news signal, usually low score) come last so they cannot crowd out funded startups.
+    Odd IST days (funding-first): fresh funding news first, then hiring posts, YC last.
+    Even IST days (YC/hiring-first): YC directory and hiring posts first, funding news after.
     """
     s = (lead.source or "").strip().lower()
     fresh_funding = 1 if (is_funding_rss(lead) and lead.funded) else 0
     hiring_post = 1 if (is_job_like(s) and not is_paste_like(s)) else 0
-    return (0 if s == "yc" else 1, fresh_funding, hiring_post,
-            1 if is_startup_cold_pitch(lead) else 0, int(lead.funded or 0), 1 if lead.intern else 0)
+    pitch = 1 if is_startup_cold_pitch(lead) else 0
+    if funding_first:
+        return (1 if s != "yc" else 0, fresh_funding, hiring_post,
+                pitch, int(lead.funded or 0), 1 if lead.intern else 0, 0)
+    return (1 if (s == "yc" or hiring_post) else 0, 1 if s == "yc" else 0, hiring_post,
+            fresh_funding, pitch, int(lead.funded or 0), 1 if lead.intern else 0)
+
+
+def _pre_score_floor(lead: Lead, settings) -> int:
+    floor = max(0, int(getattr(settings, "score_threshold", 50) or 50) - 15)
+    if (lead.source or "").strip().lower() == "yc":
+        floor = min(floor, max(0, int(getattr(settings, "yc_pre_score_floor", 15) or 0)))
+    return floor
+
+
+def _final_score_threshold(lead: Lead, settings) -> int:
+    threshold = max(0, int(getattr(settings, "score_threshold", 50) or 50))
+    if (lead.source or "").strip().lower() == "yc":
+        threshold = min(threshold, max(0, int(getattr(settings, "yc_score_threshold", 30) or 0)))
+    return threshold
 
 
 def sort_leads_globally(leads: list[Lead]) -> list[Lead]:
@@ -655,10 +685,17 @@ def sort_leads_globally(leads: list[Lead]) -> list[Lead]:
     return sorted(leads, key=lambda l: (int(l.funding_tier or 0), int(l.score or 0), _signal_ts(l)), reverse=True)
 
 
-def enrichment_order(leads: list[Lead], settings) -> list[Lead]:
-    """Apply FUNDED_DAILY_RESERVED_SLOTS: recently funded startups get first claim on daily draft slots,
-    then the rest of the queue follows global (funding_tier, score, signal_date) order.
+def enrichment_order(leads: list[Lead], settings, *, funding_first: bool = True) -> list[Lead]:
+    """Paid-credit queue order.
+
+    Funding-first days: FUNDED_DAILY_RESERVED_SLOTS gives recently funded startups first claim,
+    then global (funding_tier, score, signal_date) order.
+    YC/hiring-first days: YC and hiring posts lead, funded reserved slots are disabled, then
+    global (funding_tier, score, signal_date) order within each lane.
     """
+    if not funding_first:
+        return sorted(leads, key=lambda l: (candidate_priority(l, funding_first=False)[:4],
+                                            int(l.funding_tier or 0), int(l.score or 0), _signal_ts(l)), reverse=True)
     ordered = sort_leads_globally(leads)
     reserved_n = max(0, int(getattr(settings, "funded_daily_reserved_slots", 3) or 0))
     reserved = [l for l in ordered if int(l.funding_tier or 0) >= 1][:reserved_n]
@@ -890,6 +927,8 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     gemini = GeminiClient(settings)
     enricher = Enricher(settings, db, gemini=gemini)  # shared Gemini rate pacing across classification & people lookup
     profile = load_profile()
+    _day, funding_first = lane_rotation_day(settings)
+    log.info("lane rotation: IST day %d -> %s", _day, "funding-first" if funding_first else "YC/hiring-first")
 
     # Stage 2: merge & dedup by canonical company domain; separate retries from fresh leads
     merged = deduplicate_and_merge(leads, settings, db)
@@ -922,12 +961,42 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             continue
         to_process.append((lead, retry_id))
 
-    # Rough pre-batch order so `--limit` and MAX_CANDIDATES_PER_RUN consider promising leads first:
-    # fresh funding news + real hiring posts first, YC directory rows last.
-    to_process.sort(key=lambda pair: candidate_priority(pair[0]), reverse=True)
+    # Rough pre-batch order so `--limit` and MAX_CANDIDATES_PER_RUN follow today's lane rotation:
+    # odd IST days funding-first, even IST days YC/hiring-first.
+    to_process.sort(key=lambda pair: candidate_priority(pair[0], funding_first=funding_first), reverse=True)
     max_batch = limit if limit is not None else int(getattr(settings, "max_candidates_per_run", 80) or 80)
     capped_for_run = max(0, len(to_process) - max(0, max_batch)) if max_batch > 0 else len(to_process)
     to_process = to_process[:max(0, max_batch)] if max_batch > 0 else []
+
+    # Stage 3.5: resolve the official website for domain-less hiring/board (and funding) leads
+    # BEFORE site fetch + scoring. Job-board posts often have no company domain; without this
+    # they get board-page site text, low stack scores, and die with `no_email_found` at enrichment.
+    resolutions_used = 0
+    max_resolutions = int(getattr(settings, "max_domain_resolutions_per_run", 12) or 0)
+    resolve_cache: dict[str, str] = {}
+    if getattr(settings, "resolve_company_domain", True) and max_resolutions > 0:
+        for lead, _rid in to_process:
+            s = (lead.source or "").lower()
+            if (lead.domain or lead.company_domain or resolutions_used >= max_resolutions
+                    or is_paste_like(s) or not (is_job_like(s) or is_funding_rss(lead))):
+                continue
+            ckey = (lead.company or "").strip().lower()
+            if len(ckey) < 2:
+                continue
+            if ckey in resolve_cache:
+                dom = resolve_cache[ckey]
+            else:
+                ctx = " ".join([(lead.role or ""), (lead.raw_text or "")[:240]])
+                dom = resolve_company_domain(lead.company, context=ctx,
+                                             article_url=lead.source_url or "", gemini=gemini)
+                resolve_cache[ckey] = dom
+                resolutions_used += 1
+            if dom:
+                lead.domain = dom
+                lead.company_domain = canonical_company_domain(dom) or dom
+                lead.site_fetched = False
+                lead.site_text = ""
+                summary["domains_resolved_early"] += 1
 
     # Stage 4: fetch site text for ALL surviving candidates BEFORE any score drop
     survivors: list[tuple[Lead, int | None]] = []
@@ -989,7 +1058,7 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             continue
 
         lead.score = score_lead(lead, settings)  # also sets funding_tier
-        pre_floor = max(0, int(settings.score_threshold) - 15)
+        pre_floor = _pre_score_floor(lead, settings)
         if lead.score < pre_floor:
             # Score drop happens ONLY AFTER site fetch + Gemini classification (spec Section 1.4)
             lead.status = STATUS_REJECTED_SCORE
@@ -1004,7 +1073,7 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     sorted_survivors = sort_leads_globally(survivor_leads)
     # Keep mapping lead -> retry_id (key by id())
     retry_map = {id(l): rid for l, rid in survivors}
-    ordered_leads = enrichment_order(sorted_survivors, settings)
+    ordered_leads = enrichment_order(sorted_survivors, settings, funding_first=funding_first)
 
     # Stage 8 & 9: enrich from top of sorted queue down, stop at DAILY_DRAFT_CAP / caps
     drafted_this_run = 0
@@ -1039,9 +1108,10 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             continue
 
         lead.score = score_lead(lead, settings)
-        if lead.score < settings.score_threshold:
+        final_threshold = _final_score_threshold(lead, settings)
+        if lead.score < final_threshold:
             lead.status = STATUS_REJECTED_SCORE
-            lead.last_error = f"post-enrichment score {lead.score} < {settings.score_threshold}"
+            lead.last_error = f"post-enrichment score {lead.score} < {final_threshold}"
             _persist(db, lead, rid)
             summary[STATUS_REJECTED_SCORE] += 1
             continue
