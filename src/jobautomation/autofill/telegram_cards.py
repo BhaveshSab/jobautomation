@@ -51,11 +51,23 @@ def mark_applied(db, run_id: int) -> bool:
 
 
 def enqueue_for_url(db, url: str) -> int | None:
+    """Queue an autofill run for url (the user's tap is the gesture).
+
+    Idempotent: an already queued/in-flight run for the same url is returned
+    instead of double-opening a browser."""
     import urllib.parse
     try:
         domain = urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
     except Exception:
         domain = ""
+    try:
+        row = db.conn.execute(
+            "SELECT id FROM autofill_runs WHERE url=? AND status IN ('queued','landing','filling') ORDER BY id DESC LIMIT 1",
+            (url,)).fetchone()
+        if row:
+            return int(row["id"])
+    except Exception:
+        pass
     return queue_autofill_run(db, url, domain)
 
 
@@ -104,12 +116,11 @@ def maybe_send_apply_cards(settings, db, bot, *, limit: int = 3) -> int:
             continue
         import urllib.parse
         domain = urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
-        qid = queue_autofill_run(db, url, domain, "")
-        if qid is None:
-            continue
+        # Do NOT enqueue here — the tap is the human gesture. ja:fill:<manual_jobs.id>
+        # is enqueued by the callback handler (review.py) when you actually tap the button.
         text = (f"🤖 Apply-manually job: {r['title']}" + (f" — {r['company']}" if r["company"] else "") +
                 f"\n{domain}\nTap Autofill Form and I'll open it, fill the known fields, and STOP before submit.")
-        mid = bot.send_autofill_card(text, qid, "🤖 Autofill Form", f"ja:fill:{qid}")
+        mid = bot.send_autofill_card(text, rid, "🤖 Autofill Form", f"ja:fill:{rid}")
         if mid:
             sent += 1
             new_ids.append(rid)

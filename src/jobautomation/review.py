@@ -476,7 +476,20 @@ def telegram_review(settings, db: Database, bot, *, watch: bool = True):
                         ok = mark_applied(db, ident_i)
                         bot.answer(cq["id"], "Marked Applied ✓" if ok else "Could not update")
                     elif action == "fill":
-                        bot.answer(cq["id"], "Tap is queued — run `jobauto autofill-worker` if it doesn't start in the bot daemon")
+                        try:
+                            row = db.conn.execute(
+                                "SELECT application_link FROM manual_jobs WHERE id=?",
+                                (ident_i,)).fetchone()
+                        except Exception:
+                            row = None
+                        url = (row["application_link"] if row else "") or ""
+                        if not url.startswith("http"):
+                            bot.answer(cq["id"], "That job has no application URL")
+                        else:
+                            rid = enqueue_for_url(db, url)
+                            bot.answer(cq["id"],
+                                       "Queued ✓ — `jobauto autofill-worker` will open it and STOP before submit"
+                                       if rid else "Could not queue — check logs")
                     else:
                         bot.answer(cq["id"], "unknown autofill action")
                     continue
