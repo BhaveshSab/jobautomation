@@ -268,6 +268,45 @@ _VERIFIED_URLS = {
     "https://bhaveshsabnani.tech",
 }
 _DEMO_VIDEO_PHRASE = "demo video available here"
+_GITHUB_PROFILE_LINE = "GitHub: https://github.com/BhaveshSab"
+_PORTFOLIO_LINE = "Portfolio: https://bhaveshsabnani.tech"
+
+
+def _ensure_required_links(body: str) -> str:
+    """Deterministically add the mandatory link lines the model omitted (portfolio + GitHub profile) so a draft is
+    never rejected just for a missing link line. Never duplicates an existing link and never rewrites the prose."""
+    urls = re.findall(r"https?://[^\s)<>]+", body or "")
+    norms = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:!?)")).lower() for u in urls]
+    add_lines: list[str] = []
+    if "https://bhaveshsabnani.tech" not in norms:
+        add_lines.append(_PORTFOLIO_LINE)
+    has_github = any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norms)
+    if not has_github:
+        add_lines.append(_GITHUB_PROFILE_LINE)
+    if not add_lines:
+        return body
+    lines = (body or "").splitlines()
+    # Insert before the CV line when present, else before the sign-off block ("Thanks," / "Bhavesh ...").
+    insert_at = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*my cv is attached\b", ln, re.I):
+            insert_at = i
+            break
+    if insert_at is None:
+        tail = len(lines)
+        for i in range(len(lines) - 1, -1, -1):
+            s = lines[i].strip()
+            if not s:
+                continue
+            if s in ("Thanks,", "Best,", "Regards,") or s == "Bhavesh" or s.startswith("Bhavesh "):
+                tail = i
+            else:
+                break
+        insert_at = tail
+    block = list(add_lines) + [""]
+    if insert_at > 0 and lines[insert_at - 1].strip():
+        block = [""] + block
+    return "\n".join(lines[:insert_at] + block + lines[insert_at:]).strip()
 
 
 def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
@@ -331,14 +370,14 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
     if "https://bhaveshsabnani.tech" not in norm:
         raise DraftValidationError(f"body must include the portfolio link {PORTFOLIO_URL} (mandatory in every email)")
     if is_linkedin:
-        if not (2 <= len(urls) <= 3):
+        if not (2 <= len(urls) <= 4):
             raise DraftValidationError(
-                f"LinkedIn body must contain 2-3 verified URLs (project GitHub link + portfolio {PORTFOLIO_URL}, "
+                f"LinkedIn body must contain 2-4 verified URLs (project GitHub link(s) + portfolio {PORTFOLIO_URL}, "
                 f"optional GitHub profile, found {len(urls)})")
     else:
-        if not (3 <= len(urls) <= 4):
+        if not (3 <= len(urls) <= 5):
             raise DraftValidationError(
-                f"email body must contain 3-4 URLs (project GitHub link + GitHub profile + portfolio {PORTFOLIO_URL}, "
+                f"email body must contain 3-5 URLs (project GitHub link(s) + GitHub profile + portfolio {PORTFOLIO_URL}, "
                 f"optional demo link, found {len(urls)})")
         if not any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norm):
             raise DraftValidationError("email body must include a GitHub link (https://github.com/BhaveshSab or a GitHub Pages demo link)")
@@ -363,6 +402,32 @@ def _clean_emdashes(text: str) -> str:
     t = str(text or "").replace("—", ", ")
     t = t.replace(",,", ",").replace(" ,", ",").replace(",.", ".")
     t = re.sub(r"[ \t]{2,}", " ", t)
+    return t
+
+
+_FLUFF_REPLACEMENTS = [
+    (re.compile(r"\brobust production infrastructure\b", re.I), "production infrastructure"),
+    (re.compile(r"\bboilerplate infrastructure\b", re.I), "infrastructure"),
+    (re.compile(r"\bgoverned platform\b", re.I), "platform"),
+    (re.compile(r"\bsupply(?:ing)? essential services\b", re.I), "essential services"),
+    (re.compile(r"\byou can also review my code here\b", re.I), "the code is here"),
+    (re.compile(r"\bi love that\b", re.I), "I like that"),
+    (re.compile(r"\bto the team,?\s+i bring\b", re.I), "I bring"),
+]
+
+
+def _scrub_banned_fluff(text: str) -> str:
+    """Neutralize the fixed shared fluff phrases and expanded acronyms deterministically (same idea as the em-dash
+    cleaner) so a draft is never review-blocked just for one boilerplate phrase or spelled-out acronym."""
+    t = text or ""
+    for rx, repl in _FLUFF_REPLACEMENTS:
+        t = rx.sub(repl, t)
+    try:
+        from .autofill import qa_writer as _qw
+        for acr, rx, _pl in _qw._ACRONYM_RULES:
+            t = rx.sub(acr, t)
+    except Exception:  # noqa: BLE001
+        pass
     return t
 
 
@@ -453,7 +518,8 @@ def _links_audit_line(body: str, facts, role_match: dict) -> str:
         elif info.get("kind") == "github":
             line = f"{info.get('project') or 'repo'} -> {u} (OK)"
         elif nu in _qw._PROFILE_ROOT_URLS:
-            line = f"profile URL {u} (not a project repo)"
+            line = (f"portfolio URL {u} (OK)" if "bhaveshsabnani.tech" in nu
+                    else f"profile URL {u} (not a project repo)")
         else:
             line = f"{info.get('project') or info.get('kind') or 'link'} -> {u} (OK)"
         if line not in parts:
@@ -564,6 +630,8 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
             raise DraftValidationError("gemini returned unparseable JSON")
         body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
         body_clean = _clean_emdashes(body_clean)
+        body_clean = _scrub_banned_fluff(body_clean)
+        body_clean = _ensure_required_links(body_clean)
         first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
         if first_name.lower() in ("?", "unknown", "team"):
             first_name = ""
@@ -656,16 +724,22 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     if is_application and shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors):
         # ONE targeted rewrite listing the exact shared-linter codes; if the rewrite is rejected or hard
         # errors survive, the original valid draft is kept as a review-blocked draft (never promoted).
-        issues = [e for e in shared_audit.errors if e.severity in ("hard", "warn", "style")]
-        rw_block = "\n".join(f"- [{e.code}] {e.message}" for e in issues)
-        rw_prompt = (base_prompt
-                     + "\n=== SHARED LINTER VIOLATIONS — REWRITE THE WHOLE EMAIL AND FIX EVERY ONE ===\n"
-                     + rw_block
-                     + "\nKeep the exact subject/greeting, the numbered sub-question format, the exact repo URL and the sign-off.\n")
-        try:
-            parsed = _run(rw_prompt)
-        except Exception as e:  # noqa: BLE001
-            log.info("application email targeted rewrite rejected (%s) — keeping review-blocked draft", e)
+        for _rw_attempt in range(2):
+            if not (is_application and shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors)):
+                break
+            issues = [e for e in shared_audit.errors if e.severity in ("hard", "warn", "style")]
+            rw_block = "\n".join(f"- [{e.code}] {e.message}" for e in issues)
+            rw_prompt = (base_prompt
+                         + "\n=== SHARED LINTER VIOLATIONS — FIX EVERY ONE WITH THE SMALLEST POSSIBLE EDIT ===\n"
+                         + rw_block
+                         + "\nKeep the exact subject/greeting, the numbered sub-question format, the exact repo URL and the "
+                           "sign-off. Do not rewrite sentences that have no listed issue, and never introduce a new banned "
+                           "word, cliché or expanded acronym.\n")
+            try:
+                parsed = _run(rw_prompt)
+            except Exception as e:  # noqa: BLE001
+                log.info("application email targeted rewrite rejected (%s) — keeping review-blocked draft", e)
+                break
     lead.review_blocked = bool(is_application and shared_audit is not None and shared_audit.hard_errors)
     if is_application and shared_audit is not None and facts is not None:
         audit_payload = shared_audit.to_dict()

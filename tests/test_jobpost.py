@@ -233,6 +233,29 @@ def test_cold_outreach_lead_never_attaches_resume(settings, db):
     assert "Portfolio: https://bhaveshsabnani.tech" in gem.prompts[0]  # portfolio link is required in every email
 
 
+def test_draft_for_lead_auto_adds_missing_portfolio_link_instead_of_rejecting(settings, db):
+    """Regression (Supero paste): a draft with only 2 URLs used to fail validation; the mandatory links are now
+    added deterministically instead of rejecting the draft."""
+    from jobautomation import pipeline as pl
+    from jobautomation.sources import collect_paste_text
+
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    body_without_portfolio = GOOD_APPLICATION_BODY.replace("Portfolio: https://bhaveshsabnani.tech\n\n", "")
+    gem = _FakeDraftGemini(body_without_portfolio)
+    out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert "Portfolio: https://bhaveshsabnani.tech" in out.body
+    assert out.attach_resume is True
+    # a body missing both the portfolio and the GitHub profile still validates after auto-fill
+    body_min = (body_without_portfolio
+                .replace("Other projects are on my GitHub profile: https://github.com/BhaveshSab.\n\n", "")
+                .replace(" (Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)",
+                         " (Demo video available here)"))
+    out2 = pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(body_min),
+                              {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert "Portfolio: https://bhaveshsabnani.tech" in out2.body
+    assert "GitHub: https://github.com/BhaveshSab" in out2.body
+
+
 def test_gmail_alert_hiring_mail_always_attaches_resume(settings, db):
     from jobautomation import pipeline as pl
 

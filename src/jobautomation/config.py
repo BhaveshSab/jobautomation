@@ -122,12 +122,14 @@ class Settings:
     gemini_draft_timeout_seconds: int = field(default_factory=lambda: _int("GEMINI_DRAFT_TIMEOUT_SECONDS", 90))
     gemini_min_interval_seconds: float = field(default_factory=lambda: _float("GEMINI_MIN_INTERVAL_SECONDS", 4.0))
     # ---- Backup LLM providers (OpenAI-compatible Chat Completions) ----
-    # Used automatically when every Gemini key/model fails (quota/429/5xx/timeout/missing key).
-    # Keys are optional; set them yourself in .env (OPENROUTER_API_KEY / GROQ_API_KEY).
+    # Used automatically when Gemini fails (quota/429/5xx/timeout/missing key): after LLM_BACKUP_AFTER_FAILURES
+    # failed Gemini attempts the client immediately switches to the best live backup model, and also as the
+    # final fallback if every Gemini key/model is exhausted.
+    # Keys are optional; set them yourself in .env (OPENROUTER_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY).
     openrouter_api_key: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY", "").strip())
-    # "openrouter/auto" lets OpenRouter route each request to the best available model at that moment.
-    openrouter_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free").strip() or "google/gemma-4-26b-a4b-it:free")
-    openrouter_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL_FALLBACKS", "deepseek/deepseek-chat-v3-0324:free,meta-llama/llama-3.3-70b-instruct:free").strip())
+    # "openrouter/free" routes each request to a currently available free model (verified live Dec 2026).
+    openrouter_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free")
+    openrouter_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL_FALLBACKS", "prime-intellect/intellect-4:free,recursive/flint-v1.1:free").strip())
     # Optional dedicated draft model for emails (empty -> same as OPENROUTER_MODEL, i.e. best available).
     openrouter_draft_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_DRAFT_MODEL", "").strip())
     openrouter_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_DRAFT_MODEL_FALLBACKS", "").strip())
@@ -139,20 +141,24 @@ class Settings:
     groq_api_key3: str = field(default_factory=lambda: os.environ.get("GROQ_API_KEY3", "").strip())
     # Groq's strongest hosted open-weight model by default; override with GROQ_MODEL if Groq retires it.
     groq_model: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b")
-    groq_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL_FALLBACKS", "openai/gpt-oss-20b,qwen/qwen3.8-27b").strip())
+    groq_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GROQ_MODEL_FALLBACKS", "qwen/qwen3.8-27b,openai/gpt-oss-20b").strip())
     groq_draft_model: str = field(default_factory=lambda: os.environ.get("GROQ_DRAFT_MODEL", "").strip())
     groq_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GROQ_DRAFT_MODEL_FALLBACKS", "").strip())
     groq_timeout_seconds: int = field(default_factory=lambda: _int("GROQ_TIMEOUT_SECONDS", 60))
     # NVIDIA NIM (build.nvidia.com) — OpenAI-compatible endpoint, key starts with "nvapi-".
     nvidia_api_key: str = field(default_factory=lambda: os.environ.get("NVIDIA_API_KEY", "").strip())
     nvidia_base_url: str = field(default_factory=lambda: os.environ.get("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions").strip() or "https://integrate.api.nvidia.com/v1/chat/completions")
-    nvidia_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL", "deepseek-ai/deepseek-v3.1").strip() or "deepseek-ai/deepseek-v3.1")
-    nvidia_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL_FALLBACKS", "openai/gpt-oss-120b,meta/llama-3.3-70b-instruct").strip())
+    nvidia_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL", "qwen/qwen4-35b-a3b").strip() or "qwen/qwen4-35b-a3b")
+    nvidia_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_MODEL_FALLBACKS", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning").strip())
     nvidia_draft_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL", "").strip())
     nvidia_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL_FALLBACKS", "").strip())
     nvidia_timeout_seconds: int = field(default_factory=lambda: _int("NVIDIA_TIMEOUT_SECONDS", 60))
-    # Order in which backup providers are tried after Gemini: comma-separated "openrouter,groq,nvidia".
-    llm_backup_order: str = field(default_factory=lambda: os.environ.get("LLM_BACKUP_ORDER", "openrouter,groq,nvidia").strip() or "openrouter,groq,nvidia")
+    # Order in which backup providers are tried after Gemini: comma-separated "groq,nvidia,openrouter".
+    # Default puts the strongest verified live model first (Groq openai/gpt-oss-120b).
+    llm_backup_order: str = field(default_factory=lambda: os.environ.get("LLM_BACKUP_ORDER", "groq,nvidia,openrouter").strip() or "groq,nvidia,openrouter")
+    # After this many failed Gemini attempts (429/5xx/timeout/bad key/non-JSON) in one call, switch to the
+    # backup provider immediately instead of grinding through every Gemini key+model first.
+    llm_backup_after_failures: int = field(default_factory=lambda: max(1, _int("LLM_BACKUP_AFTER_FAILURES", 3)))
     hunter_api_key: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY", "").strip())
     hunter_api_key2: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY2", "").strip())
     hunter_api_key3: str = field(default_factory=lambda: os.environ.get("HUNTER_API_KEY3", "").strip())

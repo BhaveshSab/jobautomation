@@ -382,8 +382,9 @@ class GeminiClient:
         }
         try:
             r = http.post(url, json=payload, headers=headers, timeout=timeout)
-            if r.status_code == 400 and "response_format" in (r.text or "").lower():
-                # Some routed models reject json_object mode — retry once without it.
+            if r.status_code == 400 and payload.get("response_format") is not None:
+                # Some routed models reject json_object mode (or fail JSON validation when reasoning eats the token
+                # budget) — retry once without response_format.
                 payload.pop("response_format", None)
                 r = http.post(url, json=payload, headers=headers, timeout=timeout)
         except Exception as e:  # noqa: BLE001
@@ -481,6 +482,8 @@ class GeminiClient:
                                               max_output_tokens=max_output_tokens, task=task)
         candidates = self._candidate_models(task)
         models_tried: set[str] = set()
+        gemini_failures = 0
+        backup_after = max(1, int(getattr(self.settings, "llm_backup_after_failures", 3) or 3))
         for model in candidates + [None]:
             if model is None:
                 disc = self._discover_model(models_tried)
@@ -505,10 +508,16 @@ class GeminiClient:
                     # A hanging model rarely gets better by trying the same model on another key.
                     # Move straight to the next fallback model (keys already handle 429/5xx/401 rotation).
                     log.warning("gemini %s timed out — moving to next fallback model", model)
+                    gemini_failures += 1
                     break
                 if status == "next_model":
+                    gemini_failures += 1
                     break
+                if status == "retry_key":
+                    gemini_failures += 1
+                    continue
                 if status == "bad_key":
+                    gemini_failures += 1
                     continue
                 if status == "ok":
                     parsed = parse_json_loose(detail)
@@ -517,8 +526,19 @@ class GeminiClient:
                         self.last_used_key_label = f"key#{_key_num}"
                         return parsed
                     log.warning("gemini %s returned non-JSON — trying next key", model)
+                    gemini_failures += 1
                     continue
-        # Every Gemini key/model failed or timed out -> try OpenRouter / Groq backups.
+            # Gemini looks unhealthy (repeated 429/5xx/timeouts/bad keys): switch to the best backup model NOW
+            # instead of grinding through every remaining Gemini key+model combination first.
+            if gemini_failures >= backup_after:
+                log.warning("gemini failed %d time(s) — switching to backup LLM provider (%s)",
+                            gemini_failures, getattr(self.settings, "llm_backup_order", "groq,nvidia,openrouter"))
+                backup = self._generate_json_backup(prompt, temperature=temperature,
+                                                    max_output_tokens=max_output_tokens, task=task)
+                if backup is not None:
+                    return backup
+                gemini_failures = 0  # backups also failed -> keep trying remaining Gemini candidates
+        # Every Gemini key/model failed or timed out -> try the backup providers (Groq / NVIDIA / OpenRouter).
         backup = self._generate_json_backup(prompt, temperature=temperature,
                                             max_output_tokens=max_output_tokens, task=task)
         if backup is not None:

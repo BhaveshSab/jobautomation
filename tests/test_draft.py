@@ -196,6 +196,45 @@ def test_validate_rejects_kagnus_emdash_and_bad_urls():
         validate_draft(dict(GOOD, body=GOOD["body"].replace("(Demo video available here)", "")))  # missing demo-video phrase
 
 
+def test_ensure_required_links_adds_missing_portfolio_and_profile_without_duplicates():
+    from jobautomation.pipeline import _ensure_required_links
+
+    body = ("Hi team,\n\n"
+            "In VendorBridge I built an Express 5 and PostgreSQL ledger with 692 automated checks.\n"
+            "Repo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here)\n\n"
+            "My CV is attached.\n\n"
+            "Thanks,\nBhavesh Sabnani")
+    out = _ensure_required_links(body)
+    assert "Portfolio: https://bhaveshsabnani.tech" in out
+    assert "GitHub: https://github.com/BhaveshSab" in out
+    assert out.count("https://github.com/BhaveshSab\n") == 1          # profile line added once
+    assert out.count("https://bhaveshsabnani.tech") == 1
+    assert out.endswith("Thanks,\nBhavesh Sabnani")
+    assert out.index("Portfolio: https://bhaveshsabnani.tech") < out.index("My CV is attached.")
+    # a body that already has both mandatory links is untouched
+    assert _ensure_required_links(out) == out
+    # a body with the GitHub Pages demo link already counts as a GitHub link (only the portfolio line is added)
+    body2 = body.replace("https://github.com/BhaveshSab/VendorBridge-kagnus",
+                         "https://bhaveshsab.github.io/assetflow/demo/")
+    out2 = _ensure_required_links(body2)
+    assert "GitHub: https://github.com/BhaveshSab" not in out2
+    assert "Portfolio: https://bhaveshsabnani.tech" in out2
+
+
+def test_scrub_banned_fluff_neutralizes_shared_fluff_phrases():
+    from jobautomation.pipeline import _scrub_banned_fluff
+
+    raw = ("Supero is a governed platform that removes boilerplate infrastructure and robust production infrastructure "
+           "work, supplying essential services. I love that. You can also review my code here: https://x.y")
+    out = _scrub_banned_fluff(raw)
+    for phrase in ("governed platform", "boilerplate infrastructure", "robust production infrastructure",
+                   "supplying essential services", "i love that", "review my code here"):
+        assert phrase not in out.lower()
+    assert "platform" in out and "infrastructure" in out
+    assert "https://x.y" in out  # links untouched
+    assert _scrub_banned_fluff("Use the Model Context Protocol with Large Language Models.") == "Use the MCP with LLM."
+
+
 def test_validate_draft_requires_portfolio_link_in_every_email():
     with pytest.raises(DraftValidationError) as ei:
         validate_draft(dict(GOOD, body=GOOD["body"].replace(" | Portfolio: https://bhaveshsabnani.tech", "")))

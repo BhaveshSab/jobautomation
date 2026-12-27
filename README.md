@@ -188,25 +188,25 @@ Every lead stores `company_domain` (canonical root domain), `first_seen_at` (loc
 
 Schema upgrades are **idempotent**: opening an existing `jobautomation.db` adds missing columns via `ALTER TABLE`, backfills `company_domain`/`first_seen_at`/`sources`, drops the old broken unique `(domain, contact_email)` index, and creates `manual_jobs` — **without losing any history**. `JOB_AUTO_DB` relative paths always resolve against the repository root, so Windows Task Scheduler or cron launched from another directory never opens an empty database.
 
-## Backup LLM APIs — OpenRouter + Groq (3-key pool) + NVIDIA NIM (automatic failover)
+## Backup LLM APIs — Groq (best live model first) + NVIDIA NIM + OpenRouter (automatic early failover)
 
-Gemini stays first. If every Gemini key/model fails (429/503/timeout/non-JSON, or no Gemini key set), `GeminiClient.generate_json()` automatically falls through to OpenAI-compatible Chat Completions providers in `LLM_BACKUP_ORDER` (default `openrouter,groq,nvidia`):
+Gemini stays first. When Gemini is failing (429/503/timeout/non-JSON/bad key), `GeminiClient.generate_json()` counts the failures and **switches to the backup providers after `LLM_BACKUP_AFTER_FAILURES` (default 3) failed Gemini attempts** instead of grinding through every Gemini key+model combination first; if all backups also fail it keeps trying the remaining Gemini candidates. Providers are tried in `LLM_BACKUP_ORDER` (default `groq,nvidia,openrouter`):
 
 | Provider | Env keys | Default model | Notes |
 | --- | --- | --- | --- |
-| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` | `auto` routes every request to the **best available model at that moment** (override with `OPENROUTER_MODEL` / `OPENROUTER_DRAFT_MODEL`, fallbacks in `OPENROUTER_MODEL_FALLBACKS`) |
-| Groq | `GROQ_API_KEY`, `GROQ_API_KEY2`, `GROQ_API_KEY3` | `openai/gpt-oss-120b` | Strongest hosted open-weight model first, then `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`; a 429/bad key on one key tries the next key for the same model before switching models |
-| NVIDIA NIM | `NVIDIA_API_KEY` | `deepseek-ai/deepseek-v3.1` | `build.nvidia.com` endpoint `https://integrate.api.nvidia.com/v1/chat/completions` (override via `NVIDIA_BASE_URL`); fallbacks `openai/gpt-oss-120b`, `meta/llama-3.3-70b-instruct` |
+| Groq | `GROQ_API_KEY`, `GROQ_API_KEY2`, `GROQ_API_KEY3` | `openai/gpt-oss-120b` | Strongest verified live model and fastest (≈1 s); fallbacks `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`; a 429/bad key on one key tries the next key for the same model before switching models |
+| NVIDIA NIM | `NVIDIA_API_KEY` | `qwen/qwen4-35b-a3b` | `build.nvidia.com` endpoint `https://integrate.api.nvidia.com/v1/chat/completions` (override via `NVIDIA_BASE_URL`); fallback `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` (retired `deepseek-ai/deepseek-v3.1` / `meta/llama-3.3-70b-instruct` removed — they return 404/410) |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/free` | Routes each request to a currently available free model (free tier is heavily rate-limited: `google/gemma-4-*:free`, `z-ai/glm-5.3:free` return 429); fallbacks `prime-intellect/intellect-4:free`, `recursive/flint-v1.1:free` |
 
-- **Drafting emails** (`task="draft"`: cold emails, LinkedIn replies, follow-ups) always requests the strongest model configured: Gemini draft chain first (`GEMINI_DRAFT_MODEL` → fallbacks), then `OPENROUTER_DRAFT_MODEL` (or `OPENROUTER_MODEL`, default `openrouter/auto`), then `GROQ_DRAFT_MODEL` (or `GROQ_MODEL`), then `NVIDIA_DRAFT_MODEL` (or `NVIDIA_MODEL`).
-- Failover rules: 401/402/403 disables that **key** for 10 min (next Groq key is tried); 429 cools down only that key+model for 30 s; 404/5xx/non-JSON moves to the next model; a 400 mentioning `response_format` retries once without JSON mode; timeouts move to the next provider. `gemini.last_used_model` / `last_used_key_label` record which provider+model+key answered (e.g. `openrouter:openrouter/auto`, `groq#key2`).
+- **Drafting emails** (`task="draft"`: cold emails, LinkedIn replies, follow-ups) requests the strongest model configured: Gemini draft chain first (`GEMINI_DRAFT_MODEL` → fallbacks), then the backup chain above (Groq `openai/gpt-oss-120b` first); `*_DRAFT_MODEL` env vars override the draft model per provider.
+- Failover rules: 401/402/403 disables that **key** for 10 min (next Groq key is tried); 429 cools down only that key+model for 30 s; 404/5xx/non-JSON moves to the next model; any 400 on JSON mode retries once without `response_format` (Groq `gpt-oss` returns 400 `json_validate_failed` on small token budgets); timeouts move to the next provider. `gemini.last_used_model` / `last_used_key_label` record which provider+model+key answered (e.g. `groq:openai/gpt-oss-120b`, `groq#key2`).
 - `jobauto doctor --ping` checks all backup keys and reports which provider answered. Keys are optional and read from `.env` only — add them yourself.
 
 ## Free-tier stack (₹0)
 
 | Piece | Service | Allowance & credit hygiene |
 | --- | --- | --- |
-| Hybrid classification + drafting | Gemini free tier (`gemini-3.5-flash-lite` default) → OpenRouter → Groq (3-key pool) → NVIDIA NIM backups | Paced by `GEMINI_MIN_INTERVAL_SECONDS`, 429/503 backoff, dynamic 404 fallback to live Gemini 3 models; backup providers are only called after Gemini fails |
+| Hybrid classification + drafting | Gemini free tier (`gemini-3.5-flash-lite` default) → Groq `openai/gpt-oss-120b` → NVIDIA `qwen/qwen4-35b-a3b` → OpenRouter free | Paced by `GEMINI_MIN_INTERVAL_SECONDS`, 429/503 backoff, dynamic 404 fallback to live Gemini 3 models; backups take over after 3 failed Gemini attempts (`LLM_BACKUP_AFTER_FAILURES`) |
 | Primary email finder | Hunter Email Finder | `HUNTER_MONTHLY_CAP=50`; **1.0 credit includes verification** (`email_verifier='hunter_finder'`; ZB & Email Verifier skipped on verified hits) |
 | Secondary email finder | Datagma `/v6/findEmail` | `DATAGMA_MONTHLY_CAP=90` cushion under Free 100/mo; `datagma_YYYY-MM` ledger; verified=+1, Most Probable/catch-all=0 & held; never calls `/v2/guessformat` |
 | Primary email verifier (inline / non-Finder emails) | ZeroBounce `/v2/validate` | `ZEROBOUNCE_MONTHLY_CAP=95` cushion under Free 100/mo; POST form body (key never in URL); `unknown` costs 0 credits and is not sendable |

@@ -32,6 +32,8 @@ def _backup_settings(monkeypatch, **env):
         "OPENROUTER_MODEL_FALLBACKS": "deepseek/deepseek-chat-v3-0324:free",
         "GROQ_MODEL": "openai/gpt-oss-120b",
         "GROQ_MODEL_FALLBACKS": "llama-3.3-70b-versatile",
+        "LLM_BACKUP_ORDER": "openrouter,groq,nvidia",
+        "LLM_BACKUP_AFTER_FAILURES": "3",
     }
     base.update(env)
     for k, v in base.items():
@@ -165,6 +167,25 @@ def test_response_format_rejected_retries_without_it(settings, monkeypatch):
     assert seen[:2] == [True, False]
 
 
+def test_groq_json_validate_400_retries_without_response_format(settings, monkeypatch):
+    """Groq gpt-oss models return HTTP 400 json_validate_failed when json_object mode is too strict:
+    retry the same model once without response_format before moving to the next model."""
+    s = _backup_settings(monkeypatch, LLM_BACKUP_ORDER="groq", GROQ_MODEL="openai/gpt-oss-120b")
+    seen = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        seen.append((json["model"], "response_format" in json))
+        if "response_format" in json:
+            return FakeResp(400, {"error": {"message": "Failed to validate JSON.", "code": "json_validate_failed"}})
+        return _ok('{"subject": "s", "body": "b"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    assert client.generate_json("hi", task="draft") == {"subject": "s", "body": "b"}
+    assert seen == [("openai/gpt-oss-120b", True), ("openai/gpt-oss-120b", False)]
+    assert client.last_used_model == "groq:openai/gpt-oss-120b"
+
+
 def test_no_keys_returns_none_without_network(settings, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("no network expected")
@@ -260,4 +281,82 @@ def test_nvidia_custom_base_url_and_default_order(settings, monkeypatch):
     assert client.backup_order == ["openrouter", "groq", "nvidia"]
     assert client.generate_json("hi") == {"ok": 1}
     assert seen[0][0] == "https://nim.example.com/v1/chat/completions"
-    assert seen[0][1] == "deepseek-ai/deepseek-v3.1"
+    assert seen[0][1] == "qwen/qwen4-35b-a3b"
+
+
+def test_default_backup_order_prefers_strongest_live_model(monkeypatch):
+    """No LLM_BACKUP_ORDER override -> Groq openai/gpt-oss-120b (best verified live model) is tried first."""
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    s = Settings()
+    assert s.llm_backup_order == "groq,nvidia,openrouter"
+    assert s.llm_backup_after_failures == 3
+    client = g.GeminiClient(s)
+    cands = client._backup_candidates("draft")
+    assert cands[0] == ("groq", "openai/gpt-oss-120b")
+    assert ("groq", "qwen/qwen3.8-27b") in cands and ("groq", "openai/gpt-oss-20b") in cands
+    assert ("nvidia", "qwen/qwen4-35b-a3b") in cands
+    assert ("openrouter", "openrouter/free") in cands
+    assert all(m for _, m in cands)
+
+
+def test_default_backup_models_are_live_not_retired(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-key")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
+    s = Settings()
+    assert s.groq_model == "openai/gpt-oss-120b"
+    assert s.nvidia_model == "qwen/qwen4-35b-a3b"
+    assert s.openrouter_model == "openrouter/free"
+    # the retired 410/404 models from earlier defaults must be gone
+    assert "deepseek-v3.1" not in s.nvidia_model
+    assert "meta/llama-3.3-70b-instruct" not in s.nvidia_model_fallbacks
+    assert "gemma-4-26b" not in s.openrouter_model
+
+
+def test_gemini_switches_to_backup_after_three_failures_without_grinding(settings, monkeypatch):
+    """Gemini 429/503/timeout streak -> switch to the best backup model after 3 failed attempts, not after
+    every Gemini key+model combination has been exhausted."""
+    s = _backup_settings(monkeypatch, GEMINI_API_KEY="gem-key", LLM_BACKUP_ORDER="groq,openrouter",
+                         GROQ_MODEL="openai/gpt-oss-120b")
+    s.gemini_model = "gemini-3.5-flash"
+    s.gemini_model_fallbacks = "gemini-3.5-flash-lite,gemini-3.8-flash,gemini-4-hydrogen"
+    s.gemini_draft_model = "gemini-3.8-flash"
+    s.gemini_draft_model_fallbacks = "gemini-3.5-flash,gemini-3.5-flash-lite"
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        calls.append((url, json.get("model")))
+        if url.startswith(g.API_ROOT):
+            return FakeResp(429, {"error": {"message": "quota"}})
+        return _ok('{"ok": "backup-early"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    out = client.generate_json("hi", task="draft")
+    assert out == {"ok": "backup-early"}
+    gemini_calls = [c for c in calls if c[0].startswith(g.API_ROOT)]
+    assert len(gemini_calls) == 3                     # stopped after 3 failures (not all 4+ models)
+    assert calls[-1] == (g.GROQ_URL, "openai/gpt-oss-120b")
+    assert client.last_used_model == "groq:openai/gpt-oss-120b"
+
+
+def test_backup_uses_nvidia_when_groq_fails(settings, monkeypatch):
+    s = _backup_settings(monkeypatch, NVIDIA_API_KEY="nvapi-key", LLM_BACKUP_ORDER="groq,nvidia,openrouter",
+                         NVIDIA_MODEL="qwen/qwen4-35b-a3b")
+    s.openrouter_api_key = ""
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        calls.append((url, json.get("model")))
+        if url == g.GROQ_URL:
+            return FakeResp(429, {"error": {"message": "rate limit"}})
+        return _ok('{"ok": "nvidia"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    assert client.generate_json("hi") == {"ok": "nvidia"}
+    assert calls[0] == (g.GROQ_URL, "openai/gpt-oss-120b")
+    assert calls[-1] == (g.NVIDIA_URL, "qwen/qwen4-35b-a3b")
+    assert client.last_used_model == "nvidia:qwen/qwen4-35b-a3b"
