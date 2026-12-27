@@ -414,14 +414,112 @@ def _check_application_body(body: str) -> None:
             "(no 'off your plate' line, no 'open to a chat', no offering the resume on reply)")
 
 
+def _links_audit_line(body: str, facts, role_match: dict) -> str:
+    """Audit line: which project each link belongs to and whether it is the exact repo URL."""
+    from .autofill import qa_writer as _qw
+    urls = [u.rstrip(".,;:!?)") for u in re.findall(r"https?://[^\s)<>]+", body or "")]
+    feat = str((role_match or {}).get("featured_project") or "")
+    expected = str(((role_match or {}).get("github_urls") or {}).get(feat) or "")
+    url_norms = {_qw._norm_url(u) for u in urls}
+    parts: list[str] = []
+    if feat and expected:
+        if _qw._norm_url(expected) in url_norms:
+            parts.append(f"{feat} -> {expected} (OK)")
+        elif any(n in _qw._PROFILE_ROOT_URLS for n in url_norms):
+            parts.append(f"ERROR: profile URL / repo mismatch — expected {feat} -> {expected}")
+        elif any((facts.url_info(u) or {}).get("kind") == "github" and (facts.url_info(u) or {}).get("project") not in ("", feat)
+                 for u in urls):
+            parts.append(f"ERROR: wrong project repo — expected {feat} -> {expected}")
+    for u in urls:
+        nu = _qw._norm_url(u)
+        info = facts.url_info(u) if facts is not None else None
+        if info is None:
+            line = f"ERROR: unverified URL {u}"
+        elif info.get("kind") == "github":
+            line = f"{info.get('project') or 'repo'} -> {u} (OK)"
+        elif nu in _qw._PROFILE_ROOT_URLS:
+            line = f"profile URL {u} (not a project repo)"
+        else:
+            line = f"{info.get('project') or info.get('kind') or 'link'} -> {u} (OK)"
+        if line not in parts:
+            parts.append(line)
+    return "Links: " + ("; ".join(parts[:4]) if parts else "none")
+
+
+def _render_audit_summary(audit, posting: dict, role_match: dict, lead, facts) -> str:
+    """Compact audit lines for the Telegram pre-send review card (sub-questions, links, JD, eligibility, channel, docs)."""
+    from . import question_parser as _qp, role_matcher as _rm
+    from .autofill import qa_writer as _qw
+    body = lead.body or ""
+    lines: list[str] = []
+    if audit is not None and (audit.coverage or {}).get("total"):
+        lines.append(_qp.coverage_line(audit.coverage))
+    else:
+        lines.append("Sub-questions: none posted")
+    lines.append(_links_audit_line(body, facts, role_match or {}))
+    # JD matches actually surfaced in the body
+    advs = list((role_match or {}).get("advantages") or [])
+    if advs:
+        surfaced = [a for a in advs if _qw._any_advantage_surfaced(body, [a], facts)]
+        if surfaced:
+            lines.append("JD matches surfaced: " + "; ".join(surfaced[:2]))
+        else:
+            lines.append("JD matches surfaced: none (MISSED_JD_ADVANTAGE)")
+    else:
+        lines.append("JD matches surfaced: none")
+    # eligibility flag
+    gaps = list((role_match or {}).get("eligibility_gaps") or [])
+    if gaps:
+        unaddressed = any(e.code == "ELIGIBILITY_GAP_UNADDRESSED" for e in (audit.errors if audit else []))
+        bits = []
+        for g in gaps:
+            tag = "needs your confirmation" if g.get("needs_human") else "disclosed"
+            if unaddressed:
+                tag = "NOT addressed"
+            bits.append(f"{g.get('requirement')} ({tag})")
+        note = "Eligibility flag: " + "; ".join(bits)
+        if any(g.get("needs_human") for g in gaps):
+            note += " — confirm availability yourself before sending"
+        lines.append(note)
+    else:
+        lines.append("Eligibility flag: none found")
+    # channel note
+    ch = (posting or {}).get("apply_channel") or {}
+    ch_warn = [w for w in ((posting or {}).get("warnings") or []) if w.get("code") == "APPLY_CHANNEL_WARNING"]
+    if ch_warn:
+        lines.append("Channel note: APPLY_CHANNEL_WARNING — " + str(ch_warn[0].get("message") or "")[:160])
+    elif ch.get("type"):
+        lines.append(f"Channel note: {ch.get('type')}" + (f" -> {ch.get('email')}" if ch.get("email") else "")
+                     + (" (form button also present)" if ch.get("form_button") else ""))
+    else:
+        lines.append("Channel note: unknown")
+    # docs check
+    docs = (posting or {}).get("docs_snapshot") or {}
+    if docs.get("status") == "ok":
+        lines.append("Docs check: read " + ", ".join(docs.get("urls") or []))
+    elif docs.get("status") == "not_fetched" and docs.get("warning"):
+        lines.append("Docs check: NOT read — " + str(docs.get("warning")))
+    else:
+        lines.append("Docs check: no required reading")
+    if audit is not None:
+        if audit.hard_errors:
+            lines.insert(0, "⛔ REVIEW-BLOCKED — hard errors: " + ", ".join(audit.hard_codes)
+                            + " (draft kept for review only; fix before sending, never auto-sent)")
+        elif audit.soft_codes:
+            lines.insert(0, "⚠ Soft warnings: " + ", ".join(audit.soft_codes))
+        if audit.review_codes:
+            lines.append("Review flag: " + ", ".join(audit.review_codes))
+    return "\n".join(lines)
+
+
 def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "") -> Lead:
     from .prompts import is_linkedin_lead
-    prompt = build_draft_prompt(lead, profile)
+    from . import question_parser, role_matcher
+    from .autofill import qa_writer as qa_engine
+
+    base_prompt = build_draft_prompt(lead, profile)
     if note:
-        prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
-    parsed = gemini.draft_email(prompt)
-    if parsed is None:
-        raise DraftValidationError("gemini returned unparseable JSON")
+        base_prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
     is_li = is_linkedin_lead(lead)
     post_lane = is_li or is_paste_like(lead.source) or (lead.lane or "") == "paste"
     app_info = application_instructions(lead.raw_text or "") if post_lane else {}
@@ -429,67 +527,152 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
     is_application = bool(post_lane and not is_li and (
         app_info.get("is_email_apply") or questions or posted_subject or app_info.get("asks_resume")))
-    body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
-    body_clean = _clean_emdashes(body_clean)
-    first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
-    if first_name.lower() in ("?", "unknown", "team"):
-        first_name = ""
-    lines_b = body_clean.splitlines()
-    if lines_b and lines_b[0].strip().lower().startswith("hi "):
-        lines_b[0] = f"Hi {first_name}," if first_name else "Hi team,"
-        body_clean = "\n".join(lines_b)
-    parsed["body"] = body_clean
-    parsed["subject"] = _clean_emdashes(parsed.get("subject", ""))
-    if posted_subject:
-        # The posting prescribes the exact subject line ("Subject line: Application: <role>"): use it verbatim.
-        subj_clean = _clean_emdashes(posted_subject).strip()
-        if 6 <= len(subj_clean) <= 80:
-            parsed["subject"] = subj_clean
-    cold_mode = "linkedin" if is_li else "cold"
-    parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode, questions=questions,
-                            subject_max=80 if posted_subject else None)
-    if questions:
-        _validate_question_answers(parsed, questions)
-    lead.fit = parsed["fit"]
-    lead.subject = parsed["subject"]
-    lead.body = parsed["body"]
-    lead.matched_project = str(parsed.get("matched_project", ""))[:200]
-    lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
-    lead.resume_track = parsed.get("resume_track", "ai")
-    post_asks_resume = False
-    if is_li:
-        raw_l = (lead.raw_text or "").lower()
-        post_asks_resume = bool(app_info.get("asks_resume")) or bool(
-            re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
-        lead.attach_resume = True if post_asks_resume else bool(parsed.get("attach_resume", True))
-        lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
-        lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
-        lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
+    # shared posting parse + role match (only for pasted/URL posts, deterministic, no network)
+    posting = question_parser.parse_posting(
+        lead.raw_text or "", role=lead.role or "", company=lead.company or "",
+        apply_email=(lead.contact_email or ""),
+        company_domain=lead.company_domain or lead.domain or "") if post_lane else {}
+    sub_questions = list(posting.get("sub_questions") or []) if is_application else []
+    role_title = str(posting.get("role_title") or lead.role or "").strip() if post_lane else ""
+    role_match = role_matcher.match_role(
+        lead.raw_text or "", profile=profile, duration_hint=posting.get("duration") or "") if is_application else {}
+    facts = qa_engine.load_facts(profile) if is_application else None
+    shared_audit = None
+
+    def _run(prompt_text: str):
+        nonlocal shared_audit
+        parsed = gemini.draft_email(prompt_text)
+        if parsed is None:
+            raise DraftValidationError("gemini returned unparseable JSON")
+        body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
+        body_clean = _clean_emdashes(body_clean)
+        first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
+        if first_name.lower() in ("?", "unknown", "team"):
+            first_name = ""
+        lines_b = body_clean.splitlines()
+        if lines_b and lines_b[0].strip().lower().startswith("hi "):
+            lines_b[0] = f"Hi {first_name}," if first_name else "Hi team,"
+            body_clean = "\n".join(lines_b)
+        parsed["body"] = body_clean
+        parsed["subject"] = _clean_emdashes(parsed.get("subject", ""))
+        if posted_subject:
+            # The posting prescribes the exact subject line ("Subject line: Application: <role>"): use it verbatim,
+            # unless it drops part of the exact role title (e.g. "... Intern (India)" without "Full-stack & AI").
+            subj_clean = _clean_emdashes(posted_subject).strip()
+            if 6 <= len(subj_clean) <= 80:
+                parsed["subject"] = subj_clean
+        if is_application and role_title:
+            _norm_subj = lambda s: re.sub(r"\s+", " ", str(s or "")).strip().lower()  # noqa: E731
+            if _norm_subj(role_title) not in _norm_subj(parsed.get("subject")):
+                exact_subject = _clean_emdashes(f"Application: {role_title}")
+                if len(exact_subject) <= 100:
+                    parsed["subject"] = exact_subject
+        cold_mode = "linkedin" if is_li else "cold"
+        parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode, questions=questions,
+                                subject_max=80 if posted_subject else None)
+        if questions:
+            _validate_question_answers(parsed, questions)
+        lead.fit = parsed["fit"]
+        lead.subject = parsed["subject"]
+        lead.body = parsed["body"]
+        lead.matched_project = str(parsed.get("matched_project", ""))[:200]
+        lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
+        lead.resume_track = parsed.get("resume_track", "ai")
+        post_asks_resume = False
+        if is_li:
+            raw_l = (lead.raw_text or "").lower()
+            post_asks_resume = bool(app_info.get("asks_resume")) or bool(
+                re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
+            lead.attach_resume = True if post_asks_resume else bool(parsed.get("attach_resume", True))
+            lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
+            lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
+            lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
+        else:
+            # Pasted job posts that say "send your CV/resume to <email>" get the CV attached and a body that
+            # says it is attached. Generic cold outreach still sends no attachment.
+            post_asks_resume = bool(post_lane and app_info.get("asks_resume") and is_application)
+            lead.attach_resume = bool(post_asks_resume)
+            lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
+        if lead.attach_resume and post_asks_resume and not is_li:
+            # Pasted job-post application emails: the post asked for a CV/resume, so the body must say it is attached.
+            attached_mention = re.search(
+                r"(?:attach(?:ed|ing)?|enclos(?:ed|ing)?)[^.\n]{0,40}\b(?:cv|resume|r[eé]sum[eé])\b"
+                r"|\b(?:cv|resume|r[eé]sum[eé])\b[^.\n]{0,25}\b(?:is|are)?\s*(?:attached|enclosed)\b",
+                parsed["body"], re.I)
+            if not attached_mention:
+                raise DraftValidationError(
+                    "the post asks candidates to send a CV/resume: the body must state that the CV/resume is attached "
+                    "(for example 'My CV is attached'), not offer to send it on reply")
+        if is_application:
+            _check_application_body(parsed["body"])
+        lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
+        deadline = str(parsed.get("apply_deadline") or "").strip()
+        if not deadline:
+            m_dl = re.search(r"\bapply by\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}\s+[A-Za-z]{3,9})", lead.raw_text or "", re.I)
+            if m_dl:
+                deadline = f"Apply by {m_dl.group(1)}"
+        lead.apply_deadline = deadline[:120]
+        if is_application and facts is not None:
+            answers_map = parsed.get("answers") if isinstance(parsed.get("answers"), dict) else None
+            email_meta = {
+                "kind": "application",
+                "role_title": role_title,
+                "greeting": (f"Hi {first_name}," if first_name else "Hi team,"),
+                "featured_project": str(role_match.get("featured_project") or ""),
+                "attach_resume": bool(lead.attach_resume),
+                "docs": posting.get("docs_snapshot") or {},
+            }
+            shared_audit = qa_engine.audit_text(
+                parsed["body"], facts=facts, mode="email", jd_excerpt=lead.raw_text or "",
+                question="\n".join(questions), job_title=role_title,
+                sub_questions=sub_questions or None, email_meta=email_meta, role_match=role_match,
+                docs=posting.get("docs_snapshot") or {}, company_text=(lead.raw_text or "") + "\n" + (lead.site_text or ""),
+                subject=parsed["subject"], attach_resume=bool(lead.attach_resume), answers_map=answers_map)
+        else:
+            shared_audit = None
+        return parsed
+
+    parsed = _run(base_prompt)
+    if is_application and shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors):
+        # ONE targeted rewrite listing the exact shared-linter codes; if the rewrite is rejected or hard
+        # errors survive, the original valid draft is kept as a review-blocked draft (never promoted).
+        issues = [e for e in shared_audit.errors if e.severity in ("hard", "warn", "style")]
+        rw_block = "\n".join(f"- [{e.code}] {e.message}" for e in issues)
+        rw_prompt = (base_prompt
+                     + "\n=== SHARED LINTER VIOLATIONS — REWRITE THE WHOLE EMAIL AND FIX EVERY ONE ===\n"
+                     + rw_block
+                     + "\nKeep the exact subject/greeting, the numbered sub-question format, the exact repo URL and the sign-off.\n")
+        try:
+            parsed = _run(rw_prompt)
+        except Exception as e:  # noqa: BLE001
+            log.info("application email targeted rewrite rejected (%s) — keeping review-blocked draft", e)
+    lead.review_blocked = bool(is_application and shared_audit is not None and shared_audit.hard_errors)
+    if is_application and shared_audit is not None and facts is not None:
+        audit_payload = shared_audit.to_dict()
+        audit_payload["posting"] = {
+            "role_title": posting.get("role_title") or "",
+            "location": posting.get("location") or "",
+            "duration": posting.get("duration") or "",
+            "work_mode": posting.get("work_mode") or "",
+            "reports_to": posting.get("reports_to") or "",
+            "apply_channel": posting.get("apply_channel") or {},
+            "sub_questions": sub_questions,
+            "warnings": posting.get("warnings") or [],
+            "docs_snapshot": {k: v for k, v in (posting.get("docs_snapshot") or {}).items() if k != "text"},
+        }
+        audit_payload["role_match"] = {
+            "featured_project": role_match.get("featured_project") or "",
+            "secondary_project": role_match.get("secondary_project") or "",
+            "advantages": role_match.get("advantages") or [],
+            "eligibility_gaps": role_match.get("eligibility_gaps") or [],
+            "needs_human_review": bool(role_match.get("needs_human_review")),
+            "unverified_assumptions": role_match.get("unverified_assumptions") or [],
+        }
+        lead.audit_json = json.dumps(audit_payload, ensure_ascii=False)[:8000]
+        lead.audit_summary = _render_audit_summary(shared_audit, posting, role_match, lead, facts)[:2000]
     else:
-        # Pasted job posts that say "send your CV/resume to <email>" get the CV attached and a body that
-        # says it is attached. Generic cold outreach still sends no attachment.
-        post_asks_resume = bool(post_lane and app_info.get("asks_resume") and is_application)
-        lead.attach_resume = bool(post_asks_resume)
-        lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
-    if lead.attach_resume and post_asks_resume and not is_li:
-        # Pasted job-post application emails: the post asked for a CV/resume, so the body must say it is attached.
-        attached_mention = re.search(
-            r"(?:attach(?:ed|ing)?|enclos(?:ed|ing)?)[^.\n]{0,40}\b(?:cv|resume|r[eé]sum[eé])\b"
-            r"|\b(?:cv|resume|r[eé]sum[eé])\b[^.\n]{0,25}\b(?:is|are)?\s*(?:attached|enclosed)\b",
-            parsed["body"], re.I)
-        if not attached_mention:
-            raise DraftValidationError(
-                "the post asks candidates to send a CV/resume: the body must state that the CV/resume is attached "
-                "(for example 'My CV is attached'), not offer to send it on reply")
-    if is_application:
-        _check_application_body(parsed["body"])
-    lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
-    deadline = str(parsed.get("apply_deadline") or "").strip()
-    if not deadline:
-        m_dl = re.search(r"\bapply by\s+([A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\d{1,2}\s+[A-Za-z]{3,9})", lead.raw_text or "", re.I)
-        if m_dl:
-            deadline = f"Apply by {m_dl.group(1)}"
-    lead.apply_deadline = deadline[:120]
+        lead.audit_json = ""
+        lead.audit_summary = ""
     lead.status = STATUS_DRAFTED
     if not lead.drafted_at:
         lead.drafted_at = utcnow()
@@ -575,6 +758,9 @@ def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Databas
         clone.resume_track = ""
         clone.personalization_evidence = ""
         clone.apply_deadline = ""
+        clone.audit_json = ""
+        clone.audit_summary = ""
+        clone.review_blocked = False
         clone.linkedin_comment = clone.linkedin_dm = clone.linkedin_connect_note = ""
         clone.status = STATUS_NEW
         clone.last_error = ""
@@ -1670,6 +1856,8 @@ def draft_pending(settings, db: Database, limit: int | None = None, *,
                            apply_deadline=lead.apply_deadline,
                            linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
                            linkedin_connect_note=lead.linkedin_connect_note,
+                           audit_json=lead.audit_json, audit_summary=lead.audit_summary,
+                           review_blocked=int(bool(lead.review_blocked)),
                            drafted_at=lead.drafted_at)
             done += 1
         except DraftValidationError as e:

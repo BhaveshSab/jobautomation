@@ -264,7 +264,7 @@ def test_draft_from_web_url_saves_gmail_draft_with_cv_subject_and_answers(settin
     assert row["company"] == "Supero" and row["domain"] == "supero.dev"
     assert row["role"] == "Software Engineering Intern, Full-stack & AI"
     assert row["contact_email"] == "info@supero.dev"
-    assert row["subject"] == "Application: Software Engineering Intern (India)"
+    assert row["subject"] == "Application: Software Engineering Intern, Full-stack & AI"
     assert row["attach_resume"] == 1
     assert "My CV is attached" in row["body"]
     assert len(captured) == 1

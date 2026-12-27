@@ -22,6 +22,24 @@ candidate:
     - "Programming in Modern C++, Elite (NPTEL / IIT Kharagpur, 2025, top 5% of 26,183)"
     - "250+ LeetCode (C++)"
 
+# Grounded candidate context used by the shared role matcher / writer / linter (email + /fill).
+# Honest eligibility checks compare posting requirements against these values — never guessed.
+candidate_context:
+  degree_status: "3rd-year B.Tech in Electrical Engineering"
+  university: "Punjab Engineering College (PEC), Chandigarh"
+  is_final_year: false
+  is_cs_it_major: false
+  work_mode: "remote"
+  timezone: "Asia/Kolkata (UTC+05:30)"
+  full_time_availability_note: null   # e.g. "available full-time for 6 months from Jan 2027" — null = confirm in chat
+  workflow_tools:
+    - "Claude Code"
+    - "Playwright"
+    - "GitHub Actions"
+    - "Docker Compose"
+    - "n8n"
+    - "SQLite"
+
 resume_facts: |
   VERIFIED CANDIDATE FACTS (never invent anything beyond these):
   - Bhavesh Sabnani: 3rd-year B.Tech Electrical Engineering student at Punjab Engineering College (PEC) Chandigarh.
@@ -30,18 +48,50 @@ resume_facts: |
   - Hard truth rule: GenAI (RAG, MCP, vector DBs, agentic workflows, n8n) ONLY. Never claim traditional ML, model training, fine-tuning, PyTorch/TensorFlow/scikit-learn, computer vision, OpenCV, OCR, or audio/video pipeline engineering.
 
   VERIFIED PROJECTS & EXACT URLS (GitHub links only in outreach mail — never live/deployed links):
+  Each project lists atomic verified lines (mechanism, metric, stack, failure mode). For every startup / careers
+  page / LinkedIn post, pick the 1-2 lines per project that match the post; never write anything not listed here.
   - VendorBridge — https://github.com/BhaveshSab (GitHub profile; demo video available here)
-    Node.js/Express 5 + PostgreSQL/Prisma + React 19 ERP with a row-locked append-only double-entry ledger, signed Stripe webhook settlement, and 692 automated checks.
-    (Best for: Node/Express, React, Postgres, Redis, transactional integrity, fintech/B2B SaaS, full-stack.)
+    (Best for: Node/Express, React/TypeScript UI, Postgres, Redis, transactional integrity, fintech/B2B SaaS, full-stack.)
+    - Node.js 22 + Express 5 + PostgreSQL/Prisma + React 19 accounts-payable ERP on a 25-model schema with 66 REST endpoints.
+    - Append-only double-entry ledger: postings are row-locked with SELECT ... FOR UPDATE so concurrent payments can't corrupt balances.
+    - Stripe test-mode Checkout settles through signed webhooks, and settlement is idempotent so a replayed webhook can't double-credit an invoice.
+    - Money is stored in fixed-point DECIMAL money columns guarded by 17 triggers and 37 CHECK constraints.
+    - httpOnly JWT auth, vendor-scoped RBAC and Redis rate limiting.
+    - React 19 single-page app with 23 routes and route-level code splitting.
+    - Automated checks across 8 suites, including 76-check and 106-check Chromium end-to-end suites.
+    - Deployed on Vercel + Neon PostgreSQL + Upstash Redis with 15 Prisma migrations.
+    - Multi-tenant B2B workflows with Zod request validation.
   - AssetFlow — https://github.com/BhaveshSab/assetflow (demo video available here: https://bhaveshsab.github.io/assetflow/demo/)
-    NestJS + PostgreSQL asset/maintenance ERP deployed with Terraform on AWS EC2, 451 tests, and a 14 s row-verified S3 restore.
-    (Best for: NestJS, TypeScript, DevOps/Terraform/AWS, observability, ERP/SaaS.)
+    (Best for: NestJS, React/TypeScript UI, DevOps/Terraform/AWS, observability, ERP/SaaS.)
+    - NestJS + PostgreSQL asset and maintenance ERP with 100 HTTP handlers across 18 controllers and 4-role authorization.
+    - Row locks, a GiST exclusion constraint and a transactional outbox stop conflicting asset allocations and overlapping bookings.
+    - 451 automated checks (Jest, Vitest and Supertest) run against embedded PostgreSQL (PGlite), wired into a 12-job GitHub Actions CI pipeline.
+    - k6 load test: 35.4 ms p95 latency and 0.00% errors over 4,392 requests at 25 VUs.
+    - 14 s row-verified S3 restore: after restoring from S3 every table is compared row by row; local restore RTO is 8 s.
+    - Failed deploys roll back automatically in 48 s, and a full host rebuild takes 39.4 min.
+    - Terraform provisions the EC2 instance, security group, Elastic IP, S3 bucket and IAM role; 18 Prometheus alert rules with Grafana dashboards.
+    - Redis and BullMQ run background jobs, Docker Compose brings up the local stack, and Nginx fronts the API.
+    - React + TypeScript front end over a NestJS REST API with Prisma and JWT auth.
+    - React front end with 17 React.lazy views, a 146 kB first load, a WAI-ARIA 1.2 combobox and 128 Testing Library tests.
   - AuditLens — https://github.com/BhaveshSab/auditlens (demo video available here: https://bhaveshsab.github.io/auditlens/demo/)
-    FastAPI-based audit investigation platform (with MCP read-only tools and PostgreSQL/pgvector RAG retrieval with verbatim citations).
     (Best for: Python, FastAPI, PostgreSQL, RAG/MCP/GenAI, audit/compliance/evaluation workflows, fintech/legal AI.)
+    - FastAPI audit investigation platform where every answer has to be grounded and citable, with refusals preferred over confident guesses.
+    - Official MCP stdio server exposing 6 read-only tools.
+    - Hybrid retrieval over PostgreSQL full-text search and pgvector with reciprocal-rank fusion; recall@5 is 0.796 for single-agent retrieval.
+    - Evidence, policy and adjudicator agents return strict JSON-schema output, and every claim carries a verbatim citation from the source document.
+    - A refusal gate blocks ungrounded claims instead of answering confidently without evidence.
+    - Synthetic evaluation harness: 62 cases run with 3 live repeats (558 rows), 88.2% single-agent accuracy and 86.0% multi-agent accuracy.
+    - Cost per non-error finding is $0.00169 for the single agent.
+    - 17 prompt-injection cases (153 rows) tested with 0 wrong non-refusal verdicts.
+    - 118 passing tests across 3 GitHub Actions CI jobs; React front end, Redis and Docker round out the stack.
   - Cuebolt — https://github.com/BhaveshSab/cuebolt (demo video available here: https://bhaveshsab.github.io/Cuebolt/demo/)
-    TypeScript computer-use AI agent with concurrent async agent loops and intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks (929 ms p95 time-to-first-command).
     (Best for: AI agents, LLM tool use, automation, agentic workflows.)
+    - TypeScript computer-use AI agent with four concurrent async loops (observe, listen, infer, execute), latest-frame backpressure and intent/UI fencing.
+    - Time to first command is 929 ms p95 concurrent and 974 ms p95 sequential; 19.0% lower mean final-intent-to-action latency over 30 paired trials.
+    - Allowlisted click, wait and screenshot actions are hash-validated against a fresh UI snapshot: 30/30 acknowledged clicks, 0 wrong clicks.
+    - Mid-stream focus switch: one click executed, 3 queued clicks fenced mid-stream, 0 stray clicks.
+    - React 19 and WebRTC on the front end, DeepSeek for inference, Deepgram for voice, and a .NET 8 UI Automation layer.
+    - LLM tool use stays on an allowlist of actions instead of trusting raw model click output.
   - Smart Energy Monitor (EE minor project — no public URL, describe without a link or link GitHub profile https://github.com/BhaveshSab):
     ESP32 + PZEM-004T metering, live MQTT telemetry, relay overload protection.
     (Best for: IoT, smart appliances, energy/cleantech, embedded + MQTT backend.)
@@ -52,6 +102,7 @@ resume_facts: |
   ROLE-BASED PROJECT PAIRINGS (default = 2 projects, always lead with the first):
   - General backend / SaaS / DevOps / infra: AssetFlow (lead) + VendorBridge
   - Full-Stack (Frontend / Backend): VendorBridge (lead) + AssetFlow
+  - Frontend / React / TS UI: VendorBridge (lead, 23-route React 19 SPA) + AssetFlow (17 React.lazy views, WAI-ARIA 1.2 combobox, 128 Testing Library tests)
   - Fintech / payments / billing / ledger / transactional data: VendorBridge (lead) + AssetFlow
   - Full-Stack + AI (hybrid): AssetFlow (lead) + AuditLens (or Cuebolt when agentic)
   - AI / GenAI / Agent roles: Cuebolt (lead) + AuditLens
@@ -184,6 +235,7 @@ autofill:
         - "k6: p95 35.4 ms and 0.00% errors over 4,392 requests at 25 VUs"
         - "14 s row-verified S3 restore, 48 s automatic rollback on failed deploy, 39.4 min full host rebuild"
         - "Terraform for EC2, security group, Elastic IP, S3 bucket and IAM role; 18 Prometheus alert rules"
+        - "React front end: 17 React.lazy views, 146 kB first load, WAI-ARIA 1.2 combobox, 128 Testing Library tests"
       links: ["https://github.com/BhaveshSab/assetflow", "https://bhaveshsabnani.tech/assetflow"]
     - name: "AuditLens"
       role: "Evidence-Grounded Policy Review"
@@ -264,29 +316,53 @@ autofill:
       live_url: "https://bhaveshsabnani.tech/assetflow"
       live_url_requires_login: true
       public_overview_url: "https://bhaveshsab.github.io/assetflow/demo/"
-      domains: ["backend", "fullstack", "reliability", "devops"]
+      has_readme_demo_video: true
+      capabilities: ["asset and maintenance ERP", "row-verified S3 restore", "Terraform on AWS EC2", "GitHub Actions CI pipeline", "Prometheus and Grafana observability", "k6 load testing", "4-role authorization (RBAC)", "row locks and GiST exclusion constraints", "transactional outbox", "NestJS and PostgreSQL backend", "React UI with React.lazy code-split views and a WAI-ARIA 1.2 combobox"]
+      # Atomic verified lines (same text as resume_facts -> VERIFIED PROJECTS). Relevance-selected per posting.
+      evidence_lines:
+        - "NestJS + PostgreSQL asset and maintenance ERP with 100 HTTP handlers across 18 controllers and 4-role authorization."
+        - "Row locks, a GiST exclusion constraint and a transactional outbox stop conflicting asset allocations and overlapping bookings."
+        - "451 automated checks (Jest, Vitest and Supertest) run against embedded PostgreSQL (PGlite), wired into a 12-job GitHub Actions CI pipeline."
+        - "k6 load test: 35.4 ms p95 latency and 0.00% errors over 4,392 requests at 25 VUs."
+        - "14 s row-verified S3 restore: after restoring from S3 every table is compared row by row; local restore RTO is 8 s."
+        - "Failed deploys roll back automatically in 48 s, and a full host rebuild takes 39.4 min."
+        - "Terraform provisions the EC2 instance, security group, Elastic IP, S3 bucket and IAM role; 18 Prometheus alert rules with Grafana dashboards."
+        - "Redis and BullMQ run background jobs, Docker Compose brings up the local stack, and Nginx fronts the API."
+        - "React + TypeScript front end over a NestJS REST API with Prisma and JWT auth."
+        - "React front end with 17 React.lazy views, a 146 kB first load, a WAI-ARIA 1.2 combobox and 128 Testing Library tests."
+      real_failure_modes:
+        - "A file-level restore can look successful while rows are missing, so AssetFlow compares every table row by row after restoring from S3 (14 s)."
+        - "A failed deploy can leave the host half-updated, so the pipeline rolls back automatically in 48 s."
+        - "Two bookings can grab the same asset at once, so row locks, a GiST exclusion constraint and a transactional outbox stop conflicting allocations from committing."
+      lessons_learned:
+        - {text: "A restore isn't proven until the rows are compared, not just the backup file.", verified: false}
+        - {text: "Conflict-free allocation is a database constraint problem before it's an application-logic problem.", verified: false}
+      domains: ["backend", "fullstack", "frontend", "reliability", "devops"]
       stack: ["NestJS", "TypeScript", "PostgreSQL", "Terraform", "AWS EC2", "S3"]
-      stack_exact: ["NestJS", "TypeScript", "React", "PostgreSQL", "Prisma", "Redis", "BullMQ", "Docker", "Docker Compose", "Nginx", "Terraform", "AWS EC2", "S3", "IAM", "Prometheus", "Grafana", "GitHub Actions", "k6", "JWT", "REST API", "Git", "Jest", "Vitest", "Supertest", "PGlite"]
+      stack_exact: ["NestJS", "TypeScript", "React", "PostgreSQL", "Prisma", "Redis", "BullMQ", "Docker", "Docker Compose", "Nginx", "Terraform", "AWS EC2", "S3", "IAM", "Prometheus", "Grafana", "GitHub Actions", "k6", "JWT", "REST API", "Git", "Jest", "Vitest", "Supertest", "PGlite", "Testing Library"]
       forbidden_claims: ["Kubernetes", "k8s", "AWS Lambda", "GraphQL", "Kafka", "MongoDB", "Django", "PyTorch", "TensorFlow"]
       problem: "Asset/maintenance ERP needed trustworthy state and recoverability"
       problem_one_liner: "An asset/maintenance ERP whose database restores had to be provably correct, not just file-level"
       key_mechanism: "NestJS + PostgreSQL ERP deployed with Terraform on AWS EC2; row-verified S3 restore of the database"
       tradeoff_or_challenge: "Making restore correctness provable instead of hopeful — restores are row-verified, not just file-level"
       canonical_metrics:
-        - {value: "451", unit: "automated checks", context: "Jest + Vitest + Supertest checks against embedded PostgreSQL"}
-        - {value: "14", unit: "s", context: "row-verified S3 restore"}
-        - {value: "8", unit: "s", context: "local restore RTO"}
-        - {value: "100", unit: "HTTP handlers", context: "across 18 controllers"}
-        - {value: "18", unit: "controllers", context: "NestJS API"}
-        - {value: "4", unit: "roles", context: "role-based authorization"}
-        - {value: "18", unit: "Prometheus alert rules", context: "observability"}
-        - {value: "12", unit: "CI jobs", context: "GitHub Actions pipeline"}
-        - {value: "35.4", unit: "ms p95", context: "k6 load test"}
-        - {value: "0.00", unit: "% errors", context: "k6 load test"}
-        - {value: "4,392", unit: "requests", context: "k6 at 25 VUs"}
-        - {value: "25", unit: "VUs", context: "k6 load test"}
-        - {value: "48", unit: "s", context: "automatic rollback on failed deploy"}
-        - {value: "39.4", unit: "min", context: "full host rebuild"}
+        - {value: "451", unit: "automated checks", context: "Jest + Vitest + Supertest checks against embedded PostgreSQL", source: "AssetFlow README"}
+        - {value: "14", unit: "s", context: "row-verified S3 restore", source: "AssetFlow README"}
+        - {value: "8", unit: "s", context: "local restore RTO", source: "AssetFlow README"}
+        - {value: "100", unit: "HTTP handlers", context: "across 18 controllers", source: "AssetFlow README"}
+        - {value: "18", unit: "controllers", context: "NestJS API", source: "AssetFlow README"}
+        - {value: "4", unit: "roles", context: "role-based authorization", source: "AssetFlow README"}
+        - {value: "18", unit: "Prometheus alert rules", context: "observability", source: "AssetFlow README"}
+        - {value: "12", unit: "CI jobs", context: "GitHub Actions pipeline", source: "AssetFlow README"}
+        - {value: "35.4", unit: "ms p95", context: "k6 load test", source: "AssetFlow README"}
+        - {value: "0.00", unit: "% errors", context: "k6 load test", source: "AssetFlow README"}
+        - {value: "4,392", unit: "requests", context: "k6 at 25 VUs", source: "AssetFlow README"}
+        - {value: "25", unit: "VUs", context: "k6 load test", source: "AssetFlow README"}
+        - {value: "48", unit: "s", context: "automatic rollback on failed deploy", source: "AssetFlow README"}
+        - {value: "39.4", unit: "min", context: "full host rebuild", source: "AssetFlow README"}
+        - {value: "17", unit: "React.lazy views", context: "frontend code-split routes", source: "candidate-confirmed 2026-12-27"}
+        - {value: "146", unit: "kB first load", context: "frontend bundle", source: "candidate-confirmed 2026-12-27"}
+        - {value: "128", unit: "Testing Library tests", context: "frontend component tests", source: "candidate-confirmed 2026-12-27"}
       must_include_when_relevant: ["451 automated checks", "14 s row-verified S3 restore", "Terraform on AWS EC2", "NestJS + PostgreSQL ERP"]
       verified_metrics: ["451 automated checks", "14 s row-verified S3 restore"]
       allowed_claims:
@@ -297,11 +373,35 @@ autofill:
     VendorBridge:
       name: "VendorBridge"
       url: "https://github.com/BhaveshSab"
-      github_url: "https://github.com/BhaveshSab"
+      # Exact public repo URL NOT confirmed for outreach: the GitHub profile is not a project repo link,
+      # so it stays null until you confirm the exact repo URL (do not invent it here).
+      github_url: null
+      github_url_status: "needs_confirmation"
       live_url: "https://bhaveshsabnani.tech"
       live_url_requires_login: false
       public_overview_url: "https://bhaveshsabnani.tech"
-      domains: ["backend", "fullstack", "fintech", "integrity"]
+      has_readme_demo_video: true
+      capabilities: ["multi-tenant B2B ERP", "append-only double-entry ledger", "row locks (SELECT FOR UPDATE)", "signed Stripe webhook settlement", "payments and billing", "vendor-scoped RBAC", "Redis rate limiting", "React 19 single-page app", "fixed-point money columns with triggers and CHECK constraints"]
+      # Atomic verified lines (same text as resume_facts -> VERIFIED PROJECTS). Relevance-selected per posting.
+      # NOTE: the 692 total is NOT listed here on purpose (verification: needs_confirmation) -> never written in emails.
+      evidence_lines:
+        - "Node.js 22 + Express 5 + PostgreSQL/Prisma + React 19 accounts-payable ERP on a 25-model schema with 66 REST endpoints."
+        - "Append-only double-entry ledger: postings are row-locked with SELECT ... FOR UPDATE so concurrent payments can't corrupt balances."
+        - "Stripe test-mode Checkout settles through signed webhooks, and settlement is idempotent so a replayed webhook can't double-credit an invoice."
+        - "Money is stored in fixed-point DECIMAL money columns guarded by 17 triggers and 37 CHECK constraints."
+        - "httpOnly JWT auth, vendor-scoped RBAC and Redis rate limiting."
+        - "React 19 single-page app with 23 routes and route-level code splitting."
+        - "Automated checks across 8 suites, including 76-check and 106-check Chromium end-to-end suites."
+        - "Deployed on Vercel + Neon PostgreSQL + Upstash Redis with 15 Prisma migrations."
+        - "Multi-tenant B2B workflows with Zod request validation."
+      real_failure_modes:
+        - "Optimistic balance updates corrupt totals under concurrent payments, so postings are row-locked and append-only."
+        - "Unsigned or replayed Stripe webhooks could double-credit invoices, so settlement verifies the signature and stays idempotent."
+        - "Money rounding drifts in floating point, so amounts use fixed-point DECIMAL(14,2) columns guarded by 17 triggers and 37 CHECK constraints."
+      lessons_learned:
+        - {text: "Ledger invariants belong in the database (row locks, triggers, CHECK constraints), not only in application code.", verified: false}
+        - {text: "Webhook settlement has to be signature-checked and idempotent before it touches money.", verified: false}
+      domains: ["backend", "fullstack", "frontend", "fintech", "integrity"]
       stack: ["Node.js", "Express 5", "React 19", "PostgreSQL", "Prisma", "Stripe"]
       stack_exact: ["Node.js", "Express 5", "React 19", "PostgreSQL", "Prisma", "Redis", "Stripe", "Zod", "Vercel", "Neon", "Upstash", "JWT", "REST API", "Git", "GitHub Actions"]
       forbidden_claims: ["Kubernetes", "Terraform", "AWS", "Kafka", "MongoDB", "GraphQL", "Django", "PyTorch", "TensorFlow"]
@@ -310,16 +410,19 @@ autofill:
       key_mechanism: "Row-locked append-only double-entry ledger with signed Stripe webhook settlement"
       tradeoff_or_challenge: "Optimistic shortcuts corrupt balances; ledger uses row locking + double-entry appends instead"
       canonical_metrics:
-        - {value: "692", unit: "automated checks", context: "across 8 suites"}
-        - {value: "8", unit: "suites", context: "automated checks"}
-        - {value: "25", unit: "models", context: "Prisma/PostgreSQL schema"}
-        - {value: "66", unit: "REST endpoints", context: "Express 5 API"}
-        - {value: "17", unit: "triggers", context: "database guards"}
-        - {value: "37", unit: "CHECK constraints", context: "database guards"}
-        - {value: "23", unit: "routes", context: "React 19 SPA"}
-        - {value: "76", unit: "checks", context: "Chromium suite"}
-        - {value: "106", unit: "checks", context: "Chromium suite"}
-        - {value: "15", unit: "migrations", context: "Prisma migrations"}
+        # Check-count drift 430+ vs 692: the public README lists per-suite counts (227+76+106+80+49+87+41+54+21 = 741)
+        # and states neither 430+ nor 692. 692 is the value in the resume/experience block; it is the only locked value
+        # until you confirm which count is authoritative. Do not cite 430+ or 741.
+        - {value: "692", unit: "automated checks", context: "across 8 suites", source: "resume + experience highlights (needs confirmation; README suite table sums to 741)", verification: "needs_confirmation"}
+        - {value: "8", unit: "suites", context: "automated checks", source: "resume + experience highlights"}
+        - {value: "25", unit: "models", context: "Prisma/PostgreSQL schema", source: "VendorBridge README"}
+        - {value: "66", unit: "REST endpoints", context: "Express 5 API", source: "resume + experience highlights"}
+        - {value: "17", unit: "triggers", context: "database guards", source: "resume + experience highlights"}
+        - {value: "37", unit: "CHECK constraints", context: "database guards", source: "resume + experience highlights"}
+        - {value: "23", unit: "routes", context: "React 19 SPA", source: "resume + experience highlights"}
+        - {value: "76", unit: "checks", context: "Chromium suite", source: "VendorBridge README"}
+        - {value: "106", unit: "checks", context: "Chromium suite", source: "VendorBridge README"}
+        - {value: "15", unit: "migrations", context: "Prisma migrations", source: "resume + experience highlights"}
       must_include_when_relevant: ["row-locked append-only double-entry ledger", "signed Stripe webhook settlement", "692 automated checks"]
       verified_metrics: ["692 automated checks"]
       allowed_claims:
@@ -335,6 +438,26 @@ autofill:
       live_url: "https://bhaveshsab.github.io/auditlens/demo/"
       live_url_requires_login: false
       public_overview_url: "https://bhaveshsab.github.io/auditlens/demo/"
+      has_readme_demo_video: true
+      capabilities: ["MCP stdio server with read-only tools", "RAG with PostgreSQL pgvector and full-text hybrid retrieval", "claim-level verbatim citations", "refusal gate over confident guesses", "audit and compliance investigation workflows", "evaluation harness with live repeats", "prompt-injection testing", "FastAPI backend"]
+      # Atomic verified lines (same text as resume_facts -> VERIFIED PROJECTS). Relevance-selected per posting.
+      evidence_lines:
+        - "FastAPI audit investigation platform where every answer has to be grounded and citable, with refusals preferred over confident guesses."
+        - "Official MCP stdio server exposing 6 read-only tools."
+        - "Hybrid retrieval over PostgreSQL full-text search and pgvector with reciprocal-rank fusion; recall@5 is 0.796 for single-agent retrieval."
+        - "Evidence, policy and adjudicator agents return strict JSON-schema output, and every claim carries a verbatim citation from the source document."
+        - "A refusal gate blocks ungrounded claims instead of answering confidently without evidence."
+        - "Synthetic evaluation harness: 62 cases run with 3 live repeats (558 rows), 88.2% single-agent accuracy and 86.0% multi-agent accuracy."
+        - "Cost per non-error finding is $0.00169 for the single agent."
+        - "17 prompt-injection cases (153 rows) tested with 0 wrong non-refusal verdicts."
+        - "118 passing tests across 3 GitHub Actions CI jobs; React front end, Redis and Docker round out the stack."
+      real_failure_modes:
+        - "A fluent answer without evidence is worse than no answer in audit, so a refusal gate and claim-level verbatim citations block ungrounded claims."
+        - "Evidence documents can carry injected instructions, so 17 prompt-injection cases were tested with 0 wrong non-refusal verdicts."
+        - "Single-shot retrieval misses policy clauses, so hybrid full-text plus pgvector retrieval fuses both rankings before answering."
+      lessons_learned:
+        - {text: "In audit work, refusing with a citation beats a confident wrong answer.", verified: false}
+        - {text: "Grounded systems need an evaluation harness and injection tests, not just a demo.", verified: false}
       domains: ["genai", "rag", "mcp", "agents", "python"]
       stack: ["FastAPI", "Python", "PostgreSQL", "pgvector", "MCP"]
       stack_exact: ["Python", "FastAPI", "React", "PostgreSQL", "pgvector", "MCP", "Redis", "Docker", "GitHub Actions", "RAG", "JSON", "REST API", "Git"]
@@ -344,19 +467,19 @@ autofill:
       key_mechanism: "Official MCP stdio server with 6 read-only tools plus PostgreSQL/pgvector RAG retrieval with verbatim citations"
       tradeoff_or_challenge: "Precision over recall — refusing with a citation beats a confident wrong answer in audit"
       canonical_metrics:
-        - {value: "6", unit: "read-only MCP tools", context: "official MCP stdio server"}
-        - {value: "118", unit: "passing tests", context: "test suite"}
-        - {value: "3", unit: "CI jobs", context: "GitHub Actions"}
-        - {value: "62", unit: "cases", context: "synthetic evaluation harness"}
-        - {value: "3", unit: "live repeats", context: "evaluation harness runs"}
-        - {value: "558", unit: "rows", context: "evaluation harness results"}
-        - {value: "88.2", unit: "%", context: "single-agent accuracy"}
-        - {value: "86.0", unit: "%", context: "multi-agent accuracy"}
-        - {value: "0.796", unit: "recall@5", context: "single-agent retrieval"}
-        - {value: "0.00169", unit: "cost per non-error finding", context: "single-agent; USD"}
-        - {value: "17", unit: "prompt-injection cases", context: "153 rows"}
-        - {value: "153", unit: "rows", context: "prompt-injection cases"}
-        - {value: "0", unit: "wrong non-refusal verdicts", context: "prompt-injection cases"}
+        - {value: "6", unit: "read-only MCP tools", context: "official MCP stdio server", source: "AuditLens README"}
+        - {value: "118", unit: "passing tests", context: "test suite", source: "AuditLens README"}
+        - {value: "3", unit: "CI jobs", context: "GitHub Actions", source: "AuditLens README"}
+        - {value: "62", unit: "cases", context: "synthetic evaluation harness", source: "AuditLens README"}
+        - {value: "3", unit: "live repeats", context: "evaluation harness runs", source: "AuditLens README"}
+        - {value: "558", unit: "rows", context: "evaluation harness results", source: "AuditLens README"}
+        - {value: "88.2", unit: "%", context: "single-agent accuracy", source: "AuditLens README"}
+        - {value: "86.0", unit: "%", context: "multi-agent accuracy", source: "AuditLens README"}
+        - {value: "0.796", unit: "recall@5", context: "single-agent retrieval", source: "AuditLens README"}
+        - {value: "0.00169", unit: "cost per non-error finding", context: "single-agent; USD", source: "AuditLens README"}
+        - {value: "17", unit: "prompt-injection cases", context: "153 rows", source: "AuditLens README"}
+        - {value: "153", unit: "rows", context: "prompt-injection cases", source: "AuditLens README"}
+        - {value: "0", unit: "wrong non-refusal verdicts", context: "prompt-injection cases", source: "AuditLens README"}
       must_include_when_relevant: ["6 read-only MCP tools", "PostgreSQL/pgvector RAG with verbatim citations", "refusal gate"]
       verified_metrics: ["6 read-only MCP tools", "118 passing tests", "88.2% single-agent accuracy"]
       allowed_claims:
@@ -372,6 +495,22 @@ autofill:
       live_url: "https://bhaveshsab.github.io/Cuebolt/demo/"
       live_url_requires_login: false
       public_overview_url: "https://bhaveshsab.github.io/Cuebolt/demo/"
+      has_readme_demo_video: true
+      capabilities: ["computer-use AI agent", "concurrent async agent loops", "intent and UI fencing", "LLM tool use with allowlisted actions", "async UI automation", "agentic workflows", "hash-validated UI snapshots"]
+      # Atomic verified lines (same text as resume_facts -> VERIFIED PROJECTS). Relevance-selected per posting.
+      evidence_lines:
+        - "TypeScript computer-use AI agent with four concurrent async loops (observe, listen, infer, execute), latest-frame backpressure and intent/UI fencing."
+        - "Time to first command is 929 ms p95 concurrent and 974 ms p95 sequential; 19.0% lower mean final-intent-to-action latency over 30 paired trials."
+        - "Allowlisted click, wait and screenshot actions are hash-validated against a fresh UI snapshot: 30/30 acknowledged clicks, 0 wrong clicks."
+        - "Mid-stream focus switch: one click executed, 3 queued clicks fenced mid-stream, 0 stray clicks."
+        - "React 19 and WebRTC on the front end, DeepSeek for inference, Deepgram for voice, and a .NET 8 UI Automation layer."
+        - "LLM tool use stays on an allowlist of actions instead of trusting raw model click output."
+      real_failure_modes:
+        - "A stale click after the user changes intent mid-stream is a real-world bug, so intent/UI fencing fenced 3 queued clicks mid-stream with 0 stray clicks."
+        - "Concurrent loops can act on an outdated screen, so latest-frame backpressure and hash-validated UI snapshots gate every action (30/30 acknowledged clicks, 0 wrong clicks)."
+      lessons_learned:
+        - {text: "An agent is only as safe as its ability to cancel stale actions when intent changes.", verified: false}
+        - {text: "Allowlisted, hash-validated actions beat trusting the model's click output.", verified: false}
       domains: ["genai", "rag", "mcp", "agents"]
       stack: ["TypeScript", "LLM tool use", "concurrent agent loops"]
       stack_exact: ["TypeScript", "Node.js", "React 19", "WebRTC", "DeepSeek", "Deepgram", ".NET 8", "LLM tool use", "WebSockets", "Git"]
@@ -381,13 +520,13 @@ autofill:
       key_mechanism: "Concurrent async agent loops with intent/UI fencing that fenced 3 queued clicks mid-stream with 0 stray clicks"
       tradeoff_or_challenge: "Speed vs safety — fence queues aggressively when intent shifts instead of executing stale actions"
       canonical_metrics:
-        - {value: "3", unit: "queued clicks", context: "fenced mid-stream"}
-        - {value: "0", unit: "stray clicks", context: "after mid-stream intent switch"}
-        - {value: "929", unit: "ms p95", context: "time-to-first-command (concurrent)"}
-        - {value: "974", unit: "ms p95", context: "time-to-first-command (sequential)"}
-        - {value: "19.0", unit: "%", context: "lower mean final-intent-to-action latency over 30 paired trials"}
-        - {value: "30", unit: "paired trials", context: "latency comparison"}
-        - {value: "30", unit: "acknowledged clicks", context: "30/30 hash-validated"}
+        - {value: "3", unit: "queued clicks", context: "fenced mid-stream", source: "CueBolt README"}
+        - {value: "0", unit: "stray clicks", context: "after mid-stream intent switch", source: "CueBolt README"}
+        - {value: "929", unit: "ms p95", context: "time-to-first-command (concurrent)", source: "CueBolt README"}
+        - {value: "974", unit: "ms p95", context: "time-to-first-command (sequential)", source: "CueBolt README"}
+        - {value: "19.0", unit: "%", context: "lower mean final-intent-to-action latency over 30 paired trials", source: "CueBolt README"}
+        - {value: "30", unit: "paired trials", context: "latency comparison", source: "CueBolt README"}
+        - {value: "30", unit: "acknowledged clicks", context: "30/30 hash-validated", source: "CueBolt README"}
       must_include_when_relevant: ["3 queued clicks fenced mid-stream", "0 stray clicks", "929 ms p95 time-to-first-command"]
       verified_metrics: ["929 ms p95 time-to-first-command", "3 queued clicks fenced mid-stream", "0 stray clicks"]
       allowed_claims:

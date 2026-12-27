@@ -87,9 +87,16 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
     row = db.get_lead(lead_id) if lead_id else None
     if row is None and fallback_url:
         row = db.find_by_source_url(fallback_url)
-    if row is not None and row["status"] in DRAFT_PENDING_STATUSES:
+    if row is not None and row["status"] in DRAFT_PENDING_STATUSES and not row["review_blocked"]:
         ensure_gmail_draft(row["id"], settings, db)
         row = db.get_lead(row["id"])
+    if row is not None and row["review_blocked"]:
+        # Shared-linter hard errors survived the rewrite: keep the draft for review only, never promote it.
+        audit = str(row["audit_summary"] or "").strip()
+        send_msg(bot, f"⛔ Review-blocked draft for {row['company']} — hard linter errors survived the rewrite. "
+                      f"NOT ready to send and NOT saved as a Gmail draft. Regenerate or fix it first."
+                      + (f"\n\n{audit}" if audit else ""))
+        return "review_blocked"
     if row is not None and row["status"] == "gmail_draft":
         if not str(row["contact_email"] or "").strip():
             who = str(row["contact_name"] or "").strip()
@@ -100,6 +107,9 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
             return "gmail_draft"
         # Compact one-line receipt only — never the full email text in Telegram
         send_msg(bot, compact_sent_line(row))
+        audit = str(row["audit_summary"] or "").strip()
+        if audit:
+            send_msg(bot, audit)
         return "gmail_draft"
     if status == "duplicate" or (row is not None and row["status"] == "duplicate"):
         send_msg(bot, "ℹ️ Looks like we already contacted or drafted this company recently (company cooldown). Not creating a duplicate.")

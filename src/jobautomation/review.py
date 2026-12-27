@@ -92,8 +92,13 @@ def render_card(row) -> str:
     if attachment:
         label = "Application link (Himalayas, verbatim)" if source == "himalayas" else "Application link"
         lines.append(f"{label}: {attachment}")
+    if _get(row, "review_blocked", 0):
+        lines.append("⛔ REVIEW-BLOCKED — hard linter errors survived the rewrite; this draft is NOT ready to send")
     body = (_get(row, "body") or "").strip()
     out = "\n".join(lines) + f"\n\n{body}\n"
+    audit_summary = (_get(row, "audit_summary") or "").strip()
+    if audit_summary:
+        out += f"\n--- Shared engine audit ---\n{audit_summary}\n"
     if _get(row, "linkedin_dm") or _get(row, "linkedin_comment"):
         out += (
             f"\n--- Companion LinkedIn copy (for you to paste) ---\n"
@@ -162,6 +167,9 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
     allow_override = bool(manual_override or row["manual_override"])
     if row["status"] not in DRAFT_PENDING_STATUSES:
         return False, f"lead {lead_id} is not awaiting approval (status={row['status']})"
+    if _get(row, "review_blocked", 0) and not manual_override:
+        return False, (f"⛔ lead {lead_id} is REVIEW-BLOCKED (hard linter errors survived the rewrite) — "
+                       f"regenerate or fix the draft before approving; nothing was sent or saved")
 
     sending = settings.send_mode == "send"
     if sending and db.sends_made_today() >= settings.daily_send_cap:
@@ -222,6 +230,9 @@ def save_draft_without_recipient(lead_id: int, settings, db: Database) -> tuple[
         return False, f"lead {lead_id} not found"
     if row["status"] not in DRAFT_PENDING_STATUSES:
         return False, f"lead {lead_id} is not awaiting approval (status={row['status']})"
+    if _get(row, "review_blocked", 0):
+        return False, (f"⛔ lead {lead_id} is REVIEW-BLOCKED (hard linter errors survived the rewrite) — "
+                       f"regenerate or fix the draft before saving it as a Gmail draft")
     if not (row["subject"] or "").strip() or not (row["body"] or "").strip():
         return False, "lead has no subject/body"
     attach_pdf = _get(row, "attach_resume", 1)
@@ -253,6 +264,9 @@ def ensure_gmail_draft(lead_id: int, settings, db: Database) -> tuple[bool, str]
     row = db.get_lead(lead_id)
     if row is None:
         return False, f"lead {lead_id} not found"
+    if _get(row, "review_blocked", 0):
+        return False, (f"⛔ lead {lead_id} is REVIEW-BLOCKED (hard linter errors survived the rewrite) — "
+                       f"not saved to Gmail; regenerate or fix the draft first")
     if row["status"] == "gmail_draft" and row["gmail_draft_id"]:
         return True, f"already saved as Gmail DRAFT ({row['gmail_draft_id']})"
     if row["contact_email"]:
@@ -284,7 +298,9 @@ def regen_lead(lead_id: int, settings, db: Database, note: str = "") -> tuple[bo
                    personalization_evidence=lead.personalization_evidence,
                    apply_deadline=lead.apply_deadline,
                    linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
-                   linkedin_connect_note=lead.linkedin_connect_note)
+                   linkedin_connect_note=lead.linkedin_connect_note,
+                   audit_json=lead.audit_json, audit_summary=lead.audit_summary,
+                   review_blocked=int(bool(lead.review_blocked)))
     return True, f"🔁 Regenerated: {lead.subject}"
 
 
@@ -317,7 +333,9 @@ def release_held_lead(lead_id: int, settings, db: Database, *, allow_send_catcha
                    personalization_evidence=lead.personalization_evidence,
                    apply_deadline=lead.apply_deadline,
                    linkedin_comment=lead.linkedin_comment, linkedin_dm=lead.linkedin_dm,
-                   linkedin_connect_note=lead.linkedin_connect_note)
+                   linkedin_connect_note=lead.linkedin_connect_note,
+                   audit_json=lead.audit_json, audit_summary=lead.audit_summary,
+                   review_blocked=int(bool(lead.review_blocked)))
     return True, f"Released & drafted lead {lead_id} — run jobauto review to approve"
 
 

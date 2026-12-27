@@ -12,6 +12,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+from .. import question_parser
 from . import qa_writer
 from .perceiver import Perception, Field
 
@@ -489,6 +490,30 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
     out: list[FieldAction] = []
     pass2_fields: list[Field] = []
 
+    # Shared engine for /fill: parse the scraped posting once and match the role once, so every
+    # open-ended box is written with the same prompt/audit as the email drafter (no second ruleset).
+    posting: dict = {}
+    try:
+        posting = question_parser.parse_posting(jd_excerpt or "", role=job_title or "")
+    except Exception as e:  # noqa: BLE001
+        log.info("posting parse failed in /fill: %s", type(e).__name__)
+        posting = {}
+    open_labels = [f.label for f in perception.fields
+                   if qa_writer.is_open_ended(f.label, f.rows, f.maxlength)]
+    role_match: dict = {}
+    try:
+        role_match = facts.match_role(
+            "\n".join([jd_excerpt or "", job_title or ""] + open_labels),
+            duration_hint=str(posting.get("duration") or ""))
+    except Exception as e:  # noqa: BLE001
+        log.info("role match failed in /fill: %s", type(e).__name__)
+        role_match = {}
+    if role_match.get("needs_human_review"):
+        for assumption in role_match.get("unverified_assumptions") or []:
+            warnings.append(f"eligibility check: {assumption} — confirm before submitting")
+        if role_match.get("eligibility_gap_note"):
+            warnings.append(f"eligibility gap: {role_match['eligibility_gap_note']}")
+
     for f in perception.fields:
         # "Relevant Skills"-style boxes -> compact skills list (deterministic, before open-ended)
         sk = _skills_action(f, af)
@@ -499,7 +524,9 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
         if qa_writer.is_open_ended(f.label, f.rows, f.maxlength):
             res = qa_writer.write_answer(client, f.label, facts=facts, jd_excerpt=jd_excerpt,
                                          ctx=ctx, maxlength=f.maxlength, rows=f.rows,
-                                         job_title=job_title)
+                                         job_title=job_title,
+                                         role_match=role_match or None,
+                                         duration_hint=str(posting.get("duration") or ""))
             qtag = _qa_tag(f.label)
             res_warnings = list(res.get("warnings") or [])
             for w in res_warnings:

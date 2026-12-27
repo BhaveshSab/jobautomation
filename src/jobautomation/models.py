@@ -125,11 +125,14 @@ class Lead:
     linkedin_comment: str = ""
     linkedin_dm: str = ""
     linkedin_connect_note: str = ""
+    audit_json: str = ""            # shared linter verdict (JSON): hard/soft/review codes, coverage, links
+    audit_summary: str = ""         # compact human audit lines shown on the Telegram review card
+    review_blocked: bool = False    # hard lint errors survived the rewrite -> never promoted to ready-to-send
 
     def to_row(self) -> dict:
         d = asdict(self)
         for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
-                  "pub_date_is_updated", "site_fetched", "manual_override", "attach_resume"):
+                  "pub_date_is_updated", "site_fetched", "manual_override", "attach_resume", "review_blocked"):
             d[b] = int(bool(getattr(self, b)))
         d["remote_india_eligible"] = None if self.remote_india_eligible is None else int(bool(self.remote_india_eligible))
         d["stack_hits"] = ",".join(self.stack_hits or [])
@@ -144,7 +147,7 @@ class Lead:
         keys = set(cls.__dataclass_fields__)
         data = {k: row[k] for k in row.keys() if k in keys}
         for b in ("remote", "stipend_signal", "unpaid_signal", "intern", "funded",
-                  "pub_date_is_updated", "site_fetched", "manual_override"):
+                  "pub_date_is_updated", "site_fetched", "manual_override", "review_blocked"):
             data[b] = bool(data.get(b, 0))
         data["attach_resume"] = True if data.get("attach_resume") is None else bool(data.get("attach_resume"))
         rie = data.get("remote_india_eligible")

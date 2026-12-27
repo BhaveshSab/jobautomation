@@ -168,34 +168,60 @@ def _list_bot_daemon_pids() -> list[int]:
     import subprocess
     me = os.getpid()
     out = ""
+    ppid_of: dict[int, int] = {}
     try:
         if os.name == "nt":
+            # pid, parent pid, command line — parent pid lets us skip our own children (the venv
+            # pythonw.exe redirector spawns the real interpreter as a child with the same command line,
+            # so without this the fresh daemon would kill itself while replacing the old one).
             ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe' } | "
-                  "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+                  "ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }")
             r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
                                capture_output=True, text=True, timeout=25,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             out = r.stdout or ""
         else:
-            r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=10)
             out = r.stdout or ""
     except Exception:  # noqa: BLE001
         return []
-    pids: list[int] = []
+    rows: list[tuple[int, int, str]] = []
     for line in out.splitlines():
         line = line.strip()
         if not line:
             continue
-        parts = line.split("\t", 1) if os.name == "nt" else line.split(None, 1)
-        if len(parts) != 2:
+        if os.name == "nt":
+            parts = line.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            try:
+                pid, ppid = int(parts[0].strip()), int(parts[1].strip())
+            except ValueError:
+                continue
+            rows.append((pid, ppid, parts[2]))
+        else:
+            parts = line.split(None, 2)
+            if len(parts) != 3:
+                continue
+            try:
+                pid, ppid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            rows.append((pid, ppid, parts[2]))
+    ppid_of = {pid: ppid for pid, ppid, _ in rows}
+
+    def _is_descendant(pid: int) -> bool:
+        cur, hops = pid, 0
+        while cur and cur != me and hops < 12:
+            cur = ppid_of.get(cur, 0)
+            hops += 1
+        return cur == me
+
+    pids: list[int] = []
+    for pid, _ppid, cmd in rows:
+        if pid == me or _is_descendant(pid):
             continue
-        try:
-            pid = int(parts[0].strip())
-        except ValueError:
-            continue
-        if pid == me:
-            continue
-        low = parts[1].lower().replace("\\", "/")
+        low = cmd.lower().replace("\\", "/")
         has_bot = ("jobautomation.cli bot" in low) or ("jobautomation" in low and " bot" in low and "cli" in low)
         if has_bot and " fill" not in low and " doctor" not in low:
             pids.append(pid)
@@ -682,12 +708,24 @@ def cmd_doctor(args):
         db = None
         check(f"DB writable ({settings.db_path})", False, str(e))
 
+    p = {}
     try:
         from .profile import load_profile
         p = load_profile()
         check("config/profile.yaml loads", bool(p.get("resume_facts")))
     except Exception as e:  # noqa: BLE001
         check("config/profile.yaml loads", False, str(e))
+    try:
+        from .role_matcher import profile_evidence_gaps
+        gaps = profile_evidence_gaps(p)
+        if gaps:
+            print(f"  [!] Profile evidence needs confirmation ({len(gaps)} item(s) — drafts stay honest, but confirm these):")
+            for g in gaps:
+                print(f"       - {g}")
+        else:
+            print("  [✓] Profile evidence complete (github_url, verified metrics, lessons_learned, candidate_context)")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [!] Profile evidence check skipped: {e}")
     for cfg in ("feeds.yaml", "watchlist.yaml"):
         check(f"config/{cfg} present", (REPO_ROOT / "config" / cfg).exists(), required=True)
 

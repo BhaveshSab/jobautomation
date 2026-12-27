@@ -126,6 +126,59 @@ SUPERO_QUESTION_ANSWERS = [
                "https://github.com/BhaveshSab/auditlens. That taught me to verify every claim against the source."},
 ]
 
+# Shared-engine compliant rewrite: exact full role title in the subject, every atomic sub-question answered
+# in the page's numbered format (1a, 1b, 2, 3, 4a, 4b, 4c), eligibility gap disclosed honestly, exact repo URL,
+# "My CV is attached.", sign-off "Thanks,\nBhavesh Sabnani". 0 hard / 0 soft linter findings.
+SUPERO_GOOD_SUBJECT = "Application: Software Engineering Intern, Full-stack & AI"
+SUPERO_GOOD_BODY = (
+    "Hi team,\n\n"
+    "1a. What I like about Supero is that it treats the backend as the product: sign-in, tenants, roles, workflows "
+    "and deploys come ready, so the part AI writes can stay small. I also like that this role sits on the MCP "
+    "surface, which is where I already spend my time.\n\n"
+    "1b. I'm applying because the role asks for the two things I practise most: building on AI coding agents and "
+    "writing tests that try to break them. The posting also says the platform is live, so the bugs I find would "
+    "matter to real users.\n\n"
+    "2. In my own words, Supero gives AI-built apps a production backend: data models, sign-in, role and field "
+    "permissions, APIs, workflows, integrations and deployment, all driven from Claude, Cursor or Copilot through "
+    "an MCP server. The app keeps its own UI and logic; Supero owns the parts that must not fail quietly.\n\n"
+    "3. A team would pick a platform like Supero because writing a backend from scratch means re-solving tenant "
+    "isolation, permissions, audit trails and rollback for every app. Those are the parts that break under real "
+    "users, and each gap becomes the team's to find and fix. A shared platform gets them right once.\n\n"
+    "4a. I'd bring a habit of testing the unhappy path. I'm a 3rd-year Electrical Engineering student at Punjab "
+    "Engineering College, not a final-year CS or IT student, so I don't meet that requirement as written, and I'd "
+    "rather say so up front. I can confirm my 6-month remote availability once we chat.\n\n"
+    "4b. In AssetFlow, I built a NestJS and PostgreSQL ERP for asset allocation and deployed it with Terraform on "
+    "AWS EC2, with 451 automated checks and a row-verified S3 restore in 14 seconds. Other projects are on my "
+    "GitHub profile: https://github.com/BhaveshSab.\n\n"
+    "4c. AssetFlow taught me that a restore isn't proven until the rows are compared, not just the backup file.\n\n"
+    "AssetFlow repo and demo: https://github.com/BhaveshSab/assetflow "
+    "(Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)\n\n"
+    "My CV is attached.\n\n"
+    "Thanks,\nBhavesh Sabnani"
+)
+SUPERO_GOOD_ANSWERS = [
+    {"question": EXPECTED_QUESTIONS[0],
+     "answer": "What I like about Supero is that it treats the backend as the product: sign-in, tenants, roles, "
+               "workflows and deploys come ready, so the part AI writes can stay small. I'm applying because the "
+               "role asks for the two things I practise most: building on AI coding agents and writing tests that "
+               "try to break them."},
+    {"question": EXPECTED_QUESTIONS[1],
+     "answer": "In my own words, Supero gives AI-built apps a production backend: data models, sign-in, role and "
+               "field permissions, APIs, workflows, integrations and deployment, all driven from Claude, Cursor or "
+               "Copilot through an MCP server. The app keeps its own UI and logic; Supero owns the parts that must "
+               "not fail quietly."},
+    {"question": EXPECTED_QUESTIONS[2],
+     "answer": "A team would pick a platform like Supero because writing a backend from scratch means re-solving "
+               "tenant isolation, permissions, audit trails and rollback for every app. Those are the parts that "
+               "break under real users, and each gap becomes the team's to find and fix. A shared platform gets "
+               "them right once."},
+    {"question": EXPECTED_QUESTIONS[3],
+     "answer": "I'd bring a habit of testing the unhappy path. In AssetFlow, I built a NestJS and PostgreSQL ERP "
+               "for asset allocation and deployed it with Terraform on AWS EC2, with 451 automated checks and a "
+               "row-verified S3 restore in 14 seconds. AssetFlow taught me that a restore isn't proven until the "
+               "rows are compared, not just the backup file."},
+]
+
 
 def test_cloudflare_obfuscated_apply_email_is_decoded():
     html = (
@@ -272,12 +325,16 @@ def test_draft_for_lead_uses_posted_subject_attaches_cv_and_answers_questions(se
     lead = _supero_lead()
     gem = _FakeQuestionGemini()
     out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
-    assert out.subject == "Application: Software Engineering Intern (India)"  # posted subject wins over the model's
+    # posted subject must carry the exact full role title (never the truncated "... Intern (India)" variant)
+    assert out.subject == "Application: Software Engineering Intern, Full-stack & AI"
     assert out.attach_resume is True
     assert "My CV is attached" in out.body
     assert "off your plate" not in out.body
     assert "open to a chat" not in out.body
     assert "question_answers" in gem.prompts[0]
+    # the old unnumbered body survives only as a review-blocked draft (hard shared-linter errors)
+    assert out.review_blocked is True
+    assert "MISSING_SUBQUESTION" in (out.audit_json or "") and "UNNUMBERED_PROMPT_LIST" in (out.audit_json or "")
 
 
 def test_draft_rejects_missing_question_answers(settings, db):
@@ -415,7 +472,8 @@ class _SuperoGemini:
 
     def draft_email(self, prompt):
         self.prompts.append(prompt)
-        return _FakeQuestionGemini().draft_email(prompt)
+        return _FakeQuestionGemini(body=SUPERO_GOOD_BODY, answers=SUPERO_GOOD_ANSWERS,
+                                   subject=SUPERO_GOOD_SUBJECT).draft_email(prompt)
 
 
 def test_process_lead_supero_paste_uses_careers_apply_email_subject_cv_and_answers(settings, db, monkeypatch):
@@ -450,13 +508,14 @@ def test_process_lead_supero_paste_uses_careers_apply_email_subject_cv_and_answe
     row = db.get_lead(lead.id)
     assert row["company"] == "Supero"
     assert row["contact_email"] == "info@supero.dev"        # not a finder-guessed live@supero.dev
-    assert row["subject"] == "Application: Software Engineering Intern (India)"
+    assert row["subject"] == "Application: Software Engineering Intern, Full-stack & AI"
     assert row["attach_resume"] == 1
     assert "My CV is attached" in row["body"]
     assert "off your plate" not in row["body"] and "open to a chat" not in row["body"]
+    assert row["review_blocked"] == 0
     assert len(captured) == 1
     assert captured[0]["to_addr"] == "info@supero.dev"
-    assert captured[0]["subject"] == "Application: Software Engineering Intern (India)"
+    assert captured[0]["subject"] == "Application: Software Engineering Intern, Full-stack & AI"
     assert captured[0]["attachment_path"] == settings.backend_resume_path
     prompt = gem.prompts[0]
     assert "ANSWER THESE 4 QUESTIONS" in prompt

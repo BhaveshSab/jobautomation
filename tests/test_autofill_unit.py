@@ -720,6 +720,46 @@ def test_bot_daemon_identity_check(monkeypatch):
     assert cli._is_jobauto_bot_pid(4242) is False
 
 
+def test_bot_daemon_pid_list_skips_own_children(monkeypatch):
+    """The venv pythonw.exe redirector spawns the real interpreter as a child with the same command
+    line; the fresh daemon must not kill that child while replacing the old daemon."""
+    import os
+    import subprocess as sp
+    from types import SimpleNamespace
+    from jobautomation import cli
+
+    me = os.getpid()
+    child = me + 1000
+    cmd = r'"C:/x/.venv/Scripts/pythonw.exe" -m jobautomation.cli bot'
+    rows = "\n".join([
+        f"{me}\t1\t{cmd}",
+        f"{child}\t{me}\t{cmd}",           # our own venv child -> never kill
+        f"4242\t1\t{cmd}",                  # older daemon -> replace
+        f"5555\t1\t\"python.exe\" -m jobautomation.cli fill https://x",  # a /fill run -> never kill
+    ])
+    monkeypatch.setattr(sp, "run", lambda *a, **k: SimpleNamespace(stdout=rows))
+    assert cli._list_bot_daemon_pids() == [4242]
+
+
+def test_bot_daemon_identity_check(monkeypatch):
+    """The launcher may only replace a process that is really another `jobauto bot` daemon."""
+    import os
+    from jobautomation import cli
+    assert cli._is_jobauto_bot_pid(0) is False
+    assert cli._is_jobauto_bot_pid(os.getpid()) is False
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//pythonw.exe" -m jobautomation.cli bot')
+    assert cli._is_jobauto_bot_pid(4242) is True
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//python.exe" -m jobautomation.cli fill https://example.com')
+    assert cli._is_jobauto_bot_pid(4242) is False
+    monkeypatch.setattr(cli, "_pid_command_line", lambda pid: "notepad.exe")
+    assert cli._is_jobauto_bot_pid(4242) is False
+    # nothing to replace -> no lock stealing
+    monkeypatch.setattr(cli, "_list_bot_daemon_pids", lambda: [])
+    assert cli._replace_stale_bot_daemon() is False
+
+
 def test_launch_session_closes_profile_holders_and_retries_after_lock_error(tmp_path, monkeypatch):
     from jobautomation.autofill import browser as br
     from jobautomation.autofill.env import AutofillConfig

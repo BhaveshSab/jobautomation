@@ -90,15 +90,20 @@ If it fits both sides, we put the role and its terms in writing.
 # Valid cold-lane body (2-3 verified GitHub URLs, "Demo video available here", 65-160 words, ends with Bhavesh).
 GOOD_APPLICATION_BODY = (
     "Hi team,\n\n"
-    "I'm applying for the Software Engineer Intern (Full Stack) role at MAGDOX. My CV is attached. "
-    "I build across Go, PostgreSQL, TypeScript, React and Python, and I test what I ship: in VendorBridge I built an "
-    "Express 5 and PostgreSQL double-entry ledger with row locks, signed Stripe webhook settlement and 692 automated "
-    "checks (https://github.com/BhaveshSab, Demo video available here). In AssetFlow I built a NestJS and PostgreSQL "
-    "ERP with Terraform on AWS EC2, 451 tests and a 14 s row-verified S3 restore: "
-    "https://github.com/BhaveshSab/assetflow\n\n"
-    "Working on FDIE's firmware analysis features, tests and automation fits how I build, and I would welcome the short "
-    "Go or Python task as the next step.\n\n"
-    "Bhavesh"
+    "I'm applying for the Software Engineer Intern (Full Stack) role at MAGDOX. I'm a 3rd-year Electrical Engineering "
+    "student at Punjab Engineering College, so my degree is in Electrical Engineering, not CS or IT, and I'd rather "
+    "say that up front. I can confirm my 3-month remote availability once we chat.\n\n"
+    "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP on a 25-model schema with 66 REST "
+    "endpoints. The ledger is append-only and row-locked with SELECT ... FOR UPDATE, Stripe test-mode Checkout "
+    "settles through signed webhooks, and automated checks span 8 suites, including 76-check and 106-check "
+    "Chromium end-to-end suites.\n\n"
+    "In AssetFlow I built a NestJS and PostgreSQL asset ERP deployed with Terraform on AWS EC2, backed by 451 "
+    "automated checks and a 14 s row-verified S3 restore. Other projects are on my GitHub profile: "
+    "https://github.com/BhaveshSab.\n\n"
+    "AssetFlow repo and demo: https://github.com/BhaveshSab/assetflow "
+    "(Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)\n\n"
+    "My CV is attached.\n\n"
+    "Thanks,\nBhavesh Sabnani"
 )
 
 
@@ -209,7 +214,7 @@ def test_draft_for_lead_rejects_body_that_offers_resume_on_reply(settings, db):
     from jobautomation.sources import collect_paste_text
 
     lead, _ = collect_paste_text(MAGDOX_POST)
-    bad_body = GOOD_APPLICATION_BODY.replace("My CV is attached. ", "Happy to share my resume on reply. ")
+    bad_body = GOOD_APPLICATION_BODY.replace("My CV is attached.", "Happy to share my resume on reply.")
     with pytest.raises(pl.DraftValidationError) as ei:
         pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(bad_body),
                            {"resume_facts": "", "templates": "", "routing_rules": ""})
@@ -221,7 +226,7 @@ def test_cold_outreach_lead_never_attaches_resume(settings, db):
 
     lead = Lead(company="Kiteflow", domain="kite.ai", source="rss:Inc42", funded=True, role="Cold startup",
                 contact_email="founder@kite.ai", raw_text="Kiteflow raised a seed round to build billing infra.")
-    gem = _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached. ", ""))
+    gem = _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached.", ""))
     out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
     assert out.attach_resume is False
 

@@ -207,6 +207,9 @@ _MIGRATION_COLS = [
     ("linkedin_connect_note", "TEXT NOT NULL DEFAULT ''"),
     ("finder_attempts", "TEXT NOT NULL DEFAULT '[]'"),
     ("verifier_attempts", "TEXT NOT NULL DEFAULT '[]'"),
+    ("audit_json", "TEXT NOT NULL DEFAULT ''"),
+    ("audit_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("review_blocked", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
