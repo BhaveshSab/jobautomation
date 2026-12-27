@@ -730,9 +730,11 @@ def test_bot_daemon_pid_list_skips_own_children(monkeypatch):
 
     me = os.getpid()
     child = me + 1000
+    parent = me + 2000
     cmd = r'"C:/x/.venv/Scripts/pythonw.exe" -m jobautomation.cli bot'
     rows = "\n".join([
-        f"{me}\t1\t{cmd}",
+        f"{me}\t{parent}\t{cmd}",
+        f"{parent}\t1\t{cmd}",             # our own venv pythonw redirector PARENT -> never kill (would kill us)
         f"{child}\t{me}\t{cmd}",           # our own venv child -> never kill
         f"4242\t1\t{cmd}",                  # older daemon -> replace
         f"5555\t1\t\"python.exe\" -m jobautomation.cli fill https://x",  # a /fill run -> never kill

@@ -217,9 +217,21 @@ def _list_bot_daemon_pids() -> list[int]:
             hops += 1
         return cur == me
 
+    # Our own ancestors: the venv pythonw.exe redirector is our PARENT and carries the same
+    # `-m jobautomation.cli bot` command line. Killing it with `taskkill /T` would take this
+    # fresh daemon down with it, so it must never be treated as an old daemon to replace.
+    ancestors: set[int] = set()
+    cur, hops = me, 0
+    while cur and hops < 12:
+        cur = ppid_of.get(cur, 0)
+        if not cur:
+            break
+        ancestors.add(cur)
+        hops += 1
+
     pids: list[int] = []
     for pid, _ppid, cmd in rows:
-        if pid == me or _is_descendant(pid):
+        if pid == me or pid in ancestors or _is_descendant(pid):
             continue
         low = cmd.lower().replace("\\", "/")
         has_bot = ("jobautomation.cli bot" in low) or ("jobautomation" in low and " bot" in low and "cli" in low)
