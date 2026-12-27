@@ -114,14 +114,129 @@ def _acquire_bot_lock():
     return fh
 
 
+def _pid_command_line(pid: int) -> str:
+    """Command line of another process (best effort). Never raises."""
+    import os
+    import subprocess
+    try:
+        if os.name == "nt":
+            ps = f"(Get-CimInstance Win32_Process -Filter \"ProcessId={int(pid)}\").CommandLine"
+            out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                                 capture_output=True, text=True, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return (out.stdout or "").strip()
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "command="],
+                             capture_output=True, text=True, timeout=10)
+        return (out.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_jobauto_bot_pid(pid: int) -> bool:
+    """True only for another `jobauto bot` daemon (never our own pid, never a /fill run)."""
+    import os
+    if pid <= 0 or pid == os.getpid():
+        return False
+    low = _pid_command_line(pid).lower().replace("\\", "/")
+    if not low:
+        return False
+    has_bot = ("jobautomation.cli bot" in low) or ("jobautomation" in low and " bot" in low and "cli" in low)
+    return has_bot and " fill" not in low and " doctor" not in low
+
+
+def _stop_pid(pid: int) -> None:
+    import os
+    import signal
+    import subprocess
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))], capture_output=True, timeout=15,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.kill(int(pid), signal.SIGTERM)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _list_bot_daemon_pids() -> list[int]:
+    """PIDs of other `jobauto bot` daemon processes (command-line match, excludes this process).
+
+    Enumerated from the process table because data/bot.lock is byte-range locked by its holder
+    on Windows, so its PID cannot be read while the old daemon is alive.
+    """
+    import os
+    import subprocess
+    me = os.getpid()
+    out = ""
+    try:
+        if os.name == "nt":
+            ps = ("Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'pythonw.exe' -or $_.Name -eq 'python.exe' } | "
+                  "ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }")
+            r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                               capture_output=True, text=True, timeout=25,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = r.stdout or ""
+        else:
+            r = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=10)
+            out = r.stdout or ""
+    except Exception:  # noqa: BLE001
+        return []
+    pids: list[int] = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split("\t", 1) if os.name == "nt" else line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            pid = int(parts[0].strip())
+        except ValueError:
+            continue
+        if pid == me:
+            continue
+        low = parts[1].lower().replace("\\", "/")
+        has_bot = ("jobautomation.cli bot" in low) or ("jobautomation" in low and " bot" in low and "cli" in low)
+        if has_bot and " fill" not in low and " doctor" not in low:
+            pids.append(pid)
+    return sorted(set(pids))
+
+
+def _replace_stale_bot_daemon() -> bool:
+    """Stop older `jobauto bot` daemon(s) that still hold data/bot.lock, then take the lock.
+
+    The launcher runs pythonw (no console), so a duplicate start used to exit silently and the
+    OLD daemon — possibly running pre-update code — kept serving Telegram. Double-clicking the
+    launcher now replaces it with the latest code. Returns True when the lock was acquired.
+    """
+    import time as _time
+    from .config import REPO_ROOT
+    pids = _list_bot_daemon_pids()
+    if not pids:
+        return False
+    try:
+        with (Path(REPO_ROOT) / "bot.log").open("a", encoding="utf-8") as f:
+            f.write(f"INFO jobauto.bot: replacing older bot daemon pid(s)={pids} (launcher restart)\n")
+    except Exception:  # noqa: BLE001
+        pass
+    for pid in pids:
+        _stop_pid(pid)
+    deadline = _time.monotonic() + 8.0
+    while _time.monotonic() < deadline:
+        if _acquire_bot_lock() is not None:
+            return True
+        _time.sleep(0.3)
+    return False
+
+
 def cmd_bot(args):
     """Run the Telegram link-listener + daily auto-draft daemon."""
     import logging
     from .config import REPO_ROOT
     _ensure_console_streams()
-    if _acquire_bot_lock() is None:
-        print("Another jobauto bot daemon is already running — this instance exits (only one may drive Telegram/browser).\n"
-              "Close the OLD bot window first (it may still be running older code after an update), then start this launcher again.")
+    if _acquire_bot_lock() is None and not _replace_stale_bot_daemon():
+        print("Another jobauto bot daemon is already running and could not be replaced — this instance exits "
+              "(only one may drive Telegram/browser).\nClose the OLD bot window / stop its process, then start this launcher again.")
         try:
             (Path(REPO_ROOT) / "bot.log").open("a", encoding="utf-8").write(
                 "WARNING jobauto.bot: duplicate bot daemon start blocked by single-instance lock\n")

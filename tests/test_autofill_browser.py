@@ -430,6 +430,80 @@ def test_one_click_pause_releases_guard_so_human_can_apply(server, tmp_path):
         br.close_session(result.browser_session)
 
 
+def test_guard_release_persists_to_new_tab_and_confirm_button_works(server, page):
+    """Handoff covers the whole browser profile: a new tab the user opens (e.g. the portal's
+    login page with its 'CONFIRM !!' declaration modal) is released too; re-arming for an
+    automation pass restores the guard."""
+    pg, ctx = page
+    pg.goto(f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+            wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    apply_guard_mode(pg, "released")
+
+    def _add_confirm_button(p):
+        p.evaluate("""() => {
+          const b = document.createElement('button');
+          b.id = 'cfm'; b.type = 'button'; b.textContent = 'CONFIRM !!';
+          b.onclick = () => { window.__confirmed = true; };
+          document.body.appendChild(b);
+        }""")
+
+    pg2 = ctx.new_page()          # brand-new tab, same persistent profile
+    pg2.goto(f"{server}/auth/register.html?role=student", wait_until="domcontentloaded")
+    assert pg2.evaluate("() => window.__jaGuardMode") == "released"
+    _add_confirm_button(pg2)
+    pg2.click("#cfm")
+    assert pg2.evaluate("() => window.__confirmed") is True
+
+    apply_guard_mode(pg2, "landing")      # automation drives again -> guard re-armed
+    pg3 = ctx.new_page()
+    pg3.goto(f"{server}/auth/register.html?role=student", wait_until="domcontentloaded")
+    assert pg3.evaluate("() => window.__jaGuardMode") == "landing"
+    _add_confirm_button(pg3)
+    pg3.click("#cfm")
+    pg3.wait_for_timeout(200)
+    assert pg3.evaluate("() => !!window.__confirmed") is False   # blocked while armed
+    pg2.close()
+    pg3.close()
+
+
+def test_guard_release_persists_to_new_tab_and_confirm_button_works(server, page):
+    """Handoff covers the whole browser profile: a new tab the user opens (e.g. the portal's
+    login page with its 'CONFIRM !!' declaration modal) is released too; re-arming for an
+    automation pass restores the guard."""
+    pg, ctx = page
+    pg.goto(f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+            wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    apply_guard_mode(pg, "released")
+
+    def _add_confirm_button(p):
+        p.evaluate("""() => {
+          const b = document.createElement('button');
+          b.id = 'cfm'; b.type = 'button'; b.textContent = 'CONFIRM !!';
+          b.onclick = () => { window.__confirmed = true; };
+          document.body.appendChild(b);
+        }""")
+
+    pg2 = ctx.new_page()          # brand-new tab, same persistent profile
+    pg2.goto(f"{server}/auth/register.html?role=student", wait_until="domcontentloaded")
+    assert pg2.evaluate("() => window.__jaGuardMode") == "released"
+    _add_confirm_button(pg2)
+    pg2.click("#cfm")
+    assert pg2.evaluate("() => window.__confirmed") is True
+
+    apply_guard_mode(pg2, "landing")      # automation drives again -> guard re-armed
+    pg3 = ctx.new_page()
+    pg3.goto(f"{server}/auth/register.html?role=student", wait_until="domcontentloaded")
+    assert pg3.evaluate("() => window.__jaGuardMode") == "landing"
+    _add_confirm_button(pg3)
+    pg3.click("#cfm")
+    pg3.wait_for_timeout(200)
+    assert pg3.evaluate("() => !!window.__confirmed") is False   # blocked while armed
+    pg2.close()
+    pg3.close()
+
+
 def test_prompt_injection_label_does_not_navigate(server, page):
     pg, ctx = page
     url = f"{server}/injection.html"

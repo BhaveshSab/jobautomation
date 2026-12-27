@@ -95,8 +95,9 @@ SUBMIT_GUARD_JS = r"""
   // without this the init script re-armed itself in 'landing' mode on every new document and
   // blocked the human's own Apply click / login form submit on the next page.
   let __jaReleasedBefore = false;
-  try { __jaReleasedBefore = (sessionStorage.getItem('__jaGuardReleased') === '1') || (window.name === '__ja_released'); }
-  catch (e) { try { __jaReleasedBefore = (window.name === '__ja_released'); } catch (e2) {} }
+  try { if (localStorage.getItem('__jaGuardReleased') === '1') __jaReleasedBefore = true; } catch (e0) {}
+  try { if (sessionStorage.getItem('__jaGuardReleased') === '1') __jaReleasedBefore = true; } catch (e1) {}
+  try { if (window.name === '__ja_released') __jaReleasedBefore = true; } catch (e2) {}
   window.__jaGuardMode = __jaReleasedBefore ? 'released' : 'landing';
   window.__jaBlocked = [];
   const FINAL = [
@@ -210,6 +211,7 @@ def apply_guard_mode(page, mode: str) -> None:
     released = "true" if mode == "released" else "false"
     persist = (
         "(() => { const r = %s; "
+        "try { if (r) localStorage.setItem('__jaGuardReleased', '1'); else localStorage.removeItem('__jaGuardReleased'); } catch (e) {} "
         "try { if (r) sessionStorage.setItem('__jaGuardReleased', '1'); else sessionStorage.removeItem('__jaGuardReleased'); } catch (e) {} "
         "try { if (r) window.name = '__ja_released'; else if (window.name === '__ja_released') window.name = ''; } catch (e) {} })()"
     ) % released

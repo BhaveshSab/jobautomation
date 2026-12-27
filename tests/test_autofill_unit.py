@@ -685,6 +685,41 @@ def test_launch_session_retries_when_driver_start_fails(tmp_path, monkeypatch):
     assert sess.mode == "launch" and state["starts"] == 3
 
 
+def test_bot_daemon_identity_check(monkeypatch):
+    """The launcher may only replace a process that is really another `jobauto bot` daemon."""
+    import os
+    from jobautomation import cli
+    assert cli._is_jobauto_bot_pid(0) is False
+    assert cli._is_jobauto_bot_pid(os.getpid()) is False
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//pythonw.exe" -m jobautomation.cli bot')
+    assert cli._is_jobauto_bot_pid(4242) is True
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//python.exe" -m jobautomation.cli fill https://example.com')
+    assert cli._is_jobauto_bot_pid(4242) is False
+    monkeypatch.setattr(cli, "_pid_command_line", lambda pid: "notepad.exe")
+    assert cli._is_jobauto_bot_pid(4242) is False
+    # nothing to replace -> no lock stealing
+    monkeypatch.setattr(cli, "_list_bot_daemon_pids", lambda: [])
+    assert cli._replace_stale_bot_daemon() is False
+
+
+def test_bot_daemon_identity_check(monkeypatch):
+    """The launcher may only replace a process that is really another `jobauto bot` daemon."""
+    import os
+    from jobautomation import cli
+    assert cli._is_jobauto_bot_pid(0) is False
+    assert cli._is_jobauto_bot_pid(os.getpid()) is False
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//pythonw.exe" -m jobautomation.cli bot')
+    assert cli._is_jobauto_bot_pid(4242) is True
+    monkeypatch.setattr(cli, "_pid_command_line",
+                        lambda pid: r'"C://x//.venv//Scripts//python.exe" -m jobautomation.cli fill https://example.com')
+    assert cli._is_jobauto_bot_pid(4242) is False
+    monkeypatch.setattr(cli, "_pid_command_line", lambda pid: "notepad.exe")
+    assert cli._is_jobauto_bot_pid(4242) is False
+
+
 def test_launch_session_closes_profile_holders_and_retries_after_lock_error(tmp_path, monkeypatch):
     from jobautomation.autofill import browser as br
     from jobautomation.autofill.env import AutofillConfig
