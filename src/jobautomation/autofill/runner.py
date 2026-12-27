@@ -305,10 +305,13 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         _db_update(db, run_id, status="paused_human", job_id=job_id,
                    landing_rounds=landing_res.rounds, error=landing_res.note[:300])
         sess.bring_to_front()
-        if notify:
-            notify(f"⏸️ Bhavesh, I paused at the sign-in/2FA screen for {domain} — log in (or solve the challenge) and press Enter in the terminal. I never type credentials.")
         if wait_human:
-            _wait_human("\n>>> Sign in / complete the challenge in the browser window, then press Enter to continue…")
+            # Interactive CLI only: the human completes the step in the open browser, then presses
+            # Enter here. In bot/daemon mode (wait_human=False) the single "Paused for you" notice
+            # below is sent instead — no terminal prompt exists there.
+            if notify:
+                notify(f"⏸️ Bhavesh, I paused on {domain}: {landing_res.note} — complete it in the browser window, then press Enter in the terminal. I never type credentials.")
+            _wait_human("\n>>> Complete the sign-in / challenge in the browser window, then press Enter to continue…")
             # re-scan after resume
             landing_res2 = landing.run_landing(page, cfg, jd_excerpt_out=jd_holder)
             jd_excerpt = jd_holder[0] if jd_holder else jd_excerpt

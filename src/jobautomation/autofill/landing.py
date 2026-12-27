@@ -29,6 +29,40 @@ _CONSENT_TEXT_RX = re.compile(
     r"^\s*(accept( all)?( cookies)?|agree|i agree|ok(ay)?|got it|allow( all)?|accept & close)\s*$", re.I)
 _LEGAL_BAN_RX = re.compile(
     r"(terms|privacy|nda|arbitration|consent|policy|agreement|legal|e-sign)", re.I)
+# "One click · your profile is sent as it is today": a portal's instant-apply button posts the
+# saved profile with no form and no confirmation step — it must never be clicked by automation.
+_ONE_CLICK_RX = re.compile(
+    r"(one[- ]click|profile (?:is|will be|gets) (?:sent|submitted)|sent as (?:it|they) (?:is|are)|"
+    r"apply instantly|instant(?:ly)? apply|application (?:is )?sent immediately)", re.I)
+_ALREADY_APPLIED_RX = re.compile(
+    r"(already applied|track this application|application (?:is |was )?(?:already )?submitted)", re.I)
+_CLOSED_RX = re.compile(
+    r"(applications? (?:have |has )?closed|no longer accepting applications)", re.I)
+_AUTH_PATH_HINTS = ("/auth", "/login", "/signin", "/sign-in", "/register", "/signup", "/sign-up")
+
+_CANDIDATE_SEL = "button, a[href], [role=button], input[type=submit], input[type=button]"
+_SCAN_CAP = 500          # AICTE-style portals put 100+ mega-menu/footer links before the real Apply
+_APPLY_SCAN_JS = """(sel) => {
+  const rx = /(apply now|apply for (this )?(job|role|position)|apply to (this )?(job|role|position)|start application|begin application|apply\\b)/i;
+  const out = [];
+  const els = document.querySelectorAll(sel);
+  for (let i = 0; i < els.length && i < 1000; i++) {
+    const el = els[i];
+    if (!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)) continue;
+    // Mega-menu / footer links like "Closing This Week · Apply before the gate shuts" are chrome,
+    // not the job's Apply trigger — they used to satisfy the SPA wait before the job even painted.
+    if (el.closest('nav, footer, [role=navigation], [role=contentinfo]')) continue;
+    const hdr = el.closest('header');
+    if (hdr && !hdr.closest('main, article, [role=main]')) continue;
+    let cs = null;
+    try { cs = window.getComputedStyle(el); } catch (e) {}
+    if (cs && (cs.visibility === 'hidden' || cs.display === 'none')) continue;
+    const t = (el.innerText || el.value || '').trim();
+    const al = el.getAttribute('aria-label') || '';
+    if ((t && t.length <= 80 && rx.test(t)) || (al && rx.test(al))) out.push(i);
+  }
+  return out;
+}"""
 
 
 @dataclass
@@ -162,23 +196,36 @@ def _dismiss_consent(page) -> int:
     return dismissed
 
 
+_HAYSTACK_ATTRS = ("aria-label", "title", "href", "data-testid", "data-automation-id",
+                   "data-job", "data-job-id", "data-jobid", "data-jid", "data-req", "data-requisition",
+                   "id", "name")
+_HAYSTACK_JS = """(e, attrs) => {
+  const parts = [];
+  const txt = (e.innerText || e.value || '').trim();
+  if (txt) parts.push(txt);
+  for (const a of attrs) { const v = e.getAttribute(a); if (v) parts.push(v); }
+  return parts.join(' ').toLowerCase();
+}"""
+
+
 def _element_haystack(el) -> str:
-    parts = []
     try:
-        parts.append(el.inner_text(timeout=300) or "")
+        return el.evaluate(_HAYSTACK_JS, list(_HAYSTACK_ATTRS)) or ""
     except Exception:
+        parts = []
         try:
-            parts.append(el.get_attribute("value") or "")
+            parts.append(el.inner_text(timeout=300) or "")
         except Exception:
-            parts.append("")
-    for attr in ("aria-label", "title", "href", "data-testid", "data-automation-id",
-                 "data-job", "data-job-id", "data-jobid", "data-jid", "data-req", "data-requisition",
-                 "id", "name"):
-        try:
-            parts.append(el.get_attribute(attr) or "")
-        except Exception:
-            pass
-    return " ".join(p for p in parts if p).lower()
+            try:
+                parts.append(el.get_attribute("value") or "")
+            except Exception:
+                parts.append("")
+        for attr in _HAYSTACK_ATTRS:
+            try:
+                parts.append(el.get_attribute(attr) or "")
+            except Exception:
+                pass
+        return " ".join(p for p in parts if p).lower()
 
 
 def _looks_like_apply(el) -> bool:
@@ -199,6 +246,78 @@ def _is_similar_card(el) -> bool:
     except Exception:
         ctx = ""
     return bool(_SIMILAR_CARD_RX.search(ctx))
+
+
+def _is_one_click_apply(el) -> bool:
+    """True for an instant-apply control: a plain button (no link, no form) whose card says
+    the saved profile is sent in one click. Clicking it would submit without review."""
+    try:
+        meta = el.evaluate(
+            "e => ({tag: (e.tagName||'').toUpperCase(), href: e.getAttribute('href')||'', "
+            "form: e.getAttribute('form')||'', type: (e.getAttribute('type')||'').toLowerCase()})") or {}
+    except Exception:
+        return False
+    if meta.get("tag") == "A" or meta.get("href") or meta.get("form"):
+        return False
+    if meta.get("type") == "submit":
+        return False
+    try:
+        ctx = el.evaluate(
+            "e => { let n = e.parentElement; const out = []; "
+            "for (let i = 0; i < 6 && n; i++, n = n.parentElement) { const t = n.innerText || ''; if (t.length <= 900) out.push(t); } "
+            "return out.join(' \\n '); }") or ""
+    except Exception:
+        ctx = ""
+    return bool(_ONE_CLICK_RX.search(ctx))
+
+
+def _apply_candidate_indices(page, candidates) -> list[int]:
+    """Indices of visible apply-like controls, pre-filtered in one JS call (fast on 150+ links)."""
+    try:
+        idxs = page.evaluate(_APPLY_SCAN_JS, _CANDIDATE_SEL)
+        if isinstance(idxs, list):
+            return [int(i) for i in idxs if isinstance(i, (int, float))][: _SCAN_CAP]
+    except Exception:
+        pass
+    out: list[int] = []
+    try:
+        n = min(candidates.count(), _SCAN_CAP)
+        for i in range(n):
+            el = candidates.nth(i)
+            if _visible(el) and _looks_like_apply(el):
+                out.append(i)
+    except Exception:
+        pass
+    return out
+
+
+def _auth_wall_note(page, blocker: str, where: str) -> str:
+    """Human-readable pause note; explains account walls and how to resume."""
+    base = f"{where}: {blocker}"
+    if blocker != "login":
+        return base
+    try:
+        path = urllib.parse.urlsplit(page.url or "").path.lower()
+    except Exception:
+        path = ""
+    if any(k in path for k in _AUTH_PATH_HINTS):
+        return ("sign-in required — the portal opened its account login/registration page. "
+                "Log in (or register) in this browser window, then re-run /fill — "
+                "I never type passwords or 2FA codes")
+    return base
+
+
+def _terminal_note(page) -> str:
+    """When there is no Apply button: distinguish 'already applied' / 'closed' from a broken page."""
+    try:
+        txt = page.inner_text("body") or ""
+    except Exception:
+        return ""
+    if _ALREADY_APPLIED_RX.search(txt):
+        return "already applied — this page shows an application status instead of an Apply button; nothing to fill"
+    if _CLOSED_RX.search(txt):
+        return "applications are closed for this posting — nothing to fill"
+    return ""
 
 
 def _tag_and_click(page, el) -> bool:
@@ -276,11 +395,12 @@ def _has_landing_trigger(page) -> bool:
     if "apply manually" in txt or "start your application" in txt:
         return True
     try:
-        cands = page.locator("button, a[href], [role=button], input[type=submit], input[type=button]")
-        n = min(cands.count(), 80)
-        for i in range(n):
+        cands = page.locator(_CANDIDATE_SEL)
+        for i in _apply_candidate_indices(page, cands):
             el = cands.nth(i)
-            if _visible(el) and _looks_like_apply(el) and not _is_similar_card(el):
+            if not _looks_like_apply(el):
+                continue
+            if _is_one_click_apply(el) or not _is_similar_card(el):
                 return True
     except Exception:
         pass
@@ -313,7 +433,7 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
 
     blocker = detect_blocker(page)
     if blocker:
-        return LandingResult("paused_human", 0, f"blocker on landing page: {blocker}", jd, job_id)
+        return LandingResult("paused_human", 0, _auth_wall_note(page, blocker, "blocker on landing page"), jd, job_id)
 
     if _form_present(page):
         return LandingResult("form", 0, "form already present on load", jd, job_id)
@@ -321,7 +441,7 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
     # SPA shells (Workday, some Greenhouse/Lever pages) can show the nav bar first and paint
     # the job/apply content several seconds later — wait a little before scanning.
     import time as _time
-    _wait_deadline = _time.monotonic() + 8.0
+    _wait_deadline = _time.monotonic() + 12.0
     while _time.monotonic() < _wait_deadline:
         if _form_present(page) or _has_landing_trigger(page):
             break
@@ -348,18 +468,29 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
         # 2) ordinary landing: job-ID-matched Apply trigger
         best = None
         best_score = 0
+        one_click = None
         try:
-            candidates = page.locator(
-                "button, a[href], [role=button], input[type=submit], input[type=button]")
-            n = min(candidates.count(), 80)
-            for i in range(n):
+            candidates = page.locator(_CANDIDATE_SEL)
+            for i in _apply_candidate_indices(page, candidates):
                 el = candidates.nth(i)
-                if not _visible(el):
+                if not _visible(el) or not _looks_like_apply(el):
                     continue
-                if not _looks_like_apply(el):
+                if _is_one_click_apply(el):
+                    if one_click is None:
+                        one_click = el
                     continue
                 if _is_similar_card(el):
                     continue
+                # A link that carries a DIFFERENT job id (e.g. /internships/1-INTERNSHIP_<other>)
+                # is a similar/related card even when its container never says "similar".
+                try:
+                    href = el.get_attribute("href") or ""
+                except Exception:
+                    href = ""
+                if tokens and href:
+                    href_toks = extract_job_tokens(href)
+                    if href_toks and not any(t in href_toks for t in tokens):
+                        continue
                 hay = _element_haystack(el)
                 score = 10
                 if tokens and any(t.lower() in hay for t in tokens):
@@ -382,19 +513,50 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
         except Exception as e:  # noqa: BLE001
             log.warning("candidate scan failed: %s", e)
 
-        if best is not None and best_score >= (100 if tokens else 15):
+        threshold = 100 if tokens else 15
+        if one_click is not None and best_score < threshold:
+            # Instant-apply button: clicking would submit the saved profile with no form and no
+            # review step. Never click — hand it to the human with the button in view.
+            try:
+                one_click.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            return LandingResult(
+                "paused_human", rnd,
+                "one-click apply — this portal submits your saved profile immediately (there is no form to fill), "
+                "so I did not click it. Review your profile and press the Apply button yourself.",
+                jd, job_id)
+
+        if best is not None and best_score >= threshold:
+            url_before = page.url or ""
             if not _tag_and_click(page, best):
                 return LandingResult("failed", rnd, "Apply click failed", jd, job_id)
-            page.wait_for_timeout(1500)
-            if not domain_allowed(page.url or "", initial_domain):
-                return LandingResult("failed", rnd,
-                                     f"stopped: the page left the application domain ({domain_of(page.url or '')})", jd, job_id)
-            blocker = detect_blocker(page)
-            if blocker:
-                return LandingResult("paused_human", rnd, f"after Apply click: {blocker}", jd, job_id)
-            if _form_present(page):
-                return LandingResult("form", rnd, f"landing click -> form (round {rnd})", jd, job_id)
-            # modal may still be opening
+            # SPA portals (Next.js etc.) navigate/repaint slowly after the click: poll for the next
+            # screen (sign-in wall or form) instead of one short fixed wait — otherwise the next
+            # round re-scans the auth page for an Apply button and reports "no Apply trigger found".
+            import time as _t
+            _deadline = _t.monotonic() + 10.0
+            while _t.monotonic() < _deadline:
+                try:
+                    page.wait_for_timeout(500)
+                except Exception:
+                    break
+                if not domain_allowed(page.url or "", initial_domain):
+                    return LandingResult("failed", rnd,
+                                         f"stopped: the page left the application domain ({domain_of(page.url or '')})", jd, job_id)
+                blocker = detect_blocker(page)
+                if blocker:
+                    return LandingResult("paused_human", rnd, _auth_wall_note(page, blocker, "after Apply click"), jd, job_id)
+                if _form_present(page):
+                    return LandingResult("form", rnd, f"landing click -> form (round {rnd})", jd, job_id)
+            try:
+                _p = urllib.parse.urlsplit(page.url or "").path.lower()
+            except Exception:
+                _p = ""
+            if any(k in _p for k in _AUTH_PATH_HINTS):
+                return LandingResult("paused_human", rnd,
+                                     _auth_wall_note(page, "login", "after Apply click"), jd, job_id)
+            # modal may still be opening — let the next round look again
             continue
 
         # no candidate good enough — stop rather than gamble
@@ -409,6 +571,9 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
             except Exception:
                 pass
             continue
+        note = _terminal_note(page)
+        if note:
+            return LandingResult("paused_human", rnd, note, jd, job_id)
         return LandingResult("failed", rnd, "no Apply trigger found on this page", jd, job_id)
 
     if _form_present(page):

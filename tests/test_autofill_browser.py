@@ -273,6 +273,72 @@ def test_workday_landing_matches_job_id_and_clicks_apply_manually(server, page):
     assert jd_holder and "React 19" in jd_holder[0]
 
 
+def test_landing_scans_past_first_80_candidates_and_pauses_at_signin(server, page):
+    """AICTE-style portal: 100+ mega-menu/footer links come before the real Apply link.
+    The landing scan must not stop at the first 80 candidates; it clicks the job-ID-matched
+    Apply link and pauses at the portal's sign-in/registration wall (never types a password)."""
+    pg, ctx = page
+    url = f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a"
+    pg.goto(url, wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    jd_holder: list[str] = []
+
+    # the real Apply link really sits beyond the old 80-candidate cap in DOM order
+    idx = pg.evaluate("""() => {
+      const els = [...document.querySelectorAll('button, a[href], [role=button], input[type=submit], input[type=button]')];
+      return els.findIndex(e => (e.innerText || '').trim() === 'Apply for this role');
+    }""")
+    assert idx > 80, idx
+
+    class Cfg:
+        max_landing_rounds = 3
+    res = landing.run_landing(pg, Cfg(), jd_excerpt_out=jd_holder)
+    assert res.job_id == "17969012876"
+    assert res.status == "paused_human", res.note
+    assert "sign-in required" in res.note, res.note
+    assert "/auth/register.html" in pg.url, pg.url
+    assert "job_other" not in pg.url          # similar-card "Apply now" links never fired
+    assert (pg.locator("#pwd").input_value() or "") == ""   # password is never typed
+    assert pg.locator("#pwd").is_visible()
+    assert jd_holder and "KORLANCE" in jd_holder[0]
+
+
+def test_landing_never_clicks_one_click_apply_button(server, page):
+    """Signed-in AICTE-style portal: Apply is a plain button that posts the saved profile
+    immediately (no form, no confirm step). Landing must pause and leave it to the human."""
+    pg, ctx = page
+    url = f"{server}/aicte_oneclick_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a"
+    pg.goto(url, wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+
+    class Cfg:
+        max_landing_rounds = 3
+    res = landing.run_landing(pg, Cfg())
+    assert res.status == "paused_human", res.note
+    assert "one-click" in res.note.lower(), res.note
+    assert pg.evaluate("() => window.__applied") is False   # button was NOT clicked
+    assert "Apply for this role" in (pg.inner_text("#applyBtn") or "")
+    assert "aicte_oneclick_landing.html" in pg.url
+
+
+def test_landing_reports_already_applied_instead_of_failed(server, page):
+    pg, ctx = page
+    pg.set_content("""
+      <html><body><main>
+        <h1>Artificial Intelligence and Machine Learning (AI/ML)</h1>
+        <span>Applied</span>
+        <p>Track this application from your dashboard</p>
+      </main></body></html>
+    """)
+    apply_guard_mode(pg, "landing")
+
+    class Cfg:
+        max_landing_rounds = 1
+    res = landing.run_landing(pg, Cfg())
+    assert res.status == "paused_human", res.note
+    assert "already applied" in res.note.lower()
+
+
 def test_prompt_injection_label_does_not_navigate(server, page):
     pg, ctx = page
     url = f"{server}/injection.html"

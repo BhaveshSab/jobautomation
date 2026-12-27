@@ -142,6 +142,7 @@ def test_set_guard_mode_script_validation():
     ("https://jobs.lever.co/acme/abc12345-1234-1234-1234-1234567890ab", "abc12345-1234-1234-1234-1234567890ab"),
     ("https://jobs.smartrecruiters.com/acme/744000123456789", "744000123456789"),
     ("https://example.com/posting/88998877", "88998877"),
+    ("https://internship.aicte-india.org/internships/1-INTERNSHIP_17969012876b1a89a71a92a", "17969012876"),
 ])
 def test_extract_job_tokens(url, expected):
     toks = landing.extract_job_tokens(url)
