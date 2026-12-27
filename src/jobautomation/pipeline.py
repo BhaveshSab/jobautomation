@@ -253,7 +253,9 @@ class DraftValidationError(Exception):
 VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
 
 
-# Cold-email links are GitHub-only (never live/deployed links such as bhaveshsabnani.tech or *.vercel.app).
+# Verified links allowed in outreach mail: GitHub links + the portfolio root (never live app links such as *.vercel.app
+# or portfolio project subpages like bhaveshsabnani.tech/assetflow). The portfolio link is included in EVERY email.
+PORTFOLIO_URL = "https://bhaveshsabnani.tech"
 _VERIFIED_URLS = {
     "https://github.com/bhaveshsab",
     "https://github.com/bhaveshsab/vendorbridge-kagnus",
@@ -263,6 +265,7 @@ _VERIFIED_URLS = {
     "https://bhaveshsab.github.io/assetflow/demo",
     "https://bhaveshsab.github.io/auditlens/demo",
     "https://bhaveshsab.github.io/cuebolt/demo",
+    "https://bhaveshsabnani.tech",
 }
 _DEMO_VIDEO_PHRASE = "demo video available here"
 
@@ -317,21 +320,30 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
     if not is_linkedin and "linkedin" in body.lower():
         raise DraftValidationError("do not mention 'LinkedIn' inside non-LinkedIn email lanes")
     urls = re.findall(r"https?://[^\s)<>]+", body)
-    if is_linkedin and not (1 <= len(urls) <= 2):
-        raise DraftValidationError(f"LinkedIn body must contain 1-2 verified URLs (found {len(urls)})")
-    if not is_linkedin:
+    norm = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:")).lower() for u in urls]
+    if len(set(norm)) != len(norm):
+        raise DraftValidationError("body must contain distinct URLs (project GitHub link + GitHub profile + portfolio, no repeats)")
+    for u, n in zip(urls, norm):
+        if n not in _VERIFIED_URLS:
+            raise DraftValidationError(
+                f"unverified or live app URL in body: {u} — use only the verified GitHub links and the portfolio link "
+                f"{PORTFOLIO_URL} (never *.vercel.app or portfolio project subpages)")
+    if "https://bhaveshsabnani.tech" not in norm:
+        raise DraftValidationError(f"body must include the portfolio link {PORTFOLIO_URL} (mandatory in every email)")
+    if is_linkedin:
         if not (2 <= len(urls) <= 3):
-            raise DraftValidationError(f"cold body must contain 2-3 URLs (project GitHub link + GitHub profile, optional demo link, found {len(urls)})")
-        norm = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:")).lower() for u in urls]
-        if len(set(norm)) != len(norm):
-            raise DraftValidationError("cold body must contain distinct URLs (project GitHub link + GitHub profile)")
-        for u, n in zip(urls, norm):
-            if n not in _VERIFIED_URLS:
-                raise DraftValidationError(f"unverified or live URL in cold body: {u} — use GitHub links only")
+            raise DraftValidationError(
+                f"LinkedIn body must contain 2-3 verified URLs (project GitHub link + portfolio {PORTFOLIO_URL}, "
+                f"optional GitHub profile, found {len(urls)})")
+    else:
+        if not (3 <= len(urls) <= 4):
+            raise DraftValidationError(
+                f"email body must contain 3-4 URLs (project GitHub link + GitHub profile + portfolio {PORTFOLIO_URL}, "
+                f"optional demo link, found {len(urls)})")
         if not any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norm):
-            raise DraftValidationError("cold body must include a GitHub link (https://github.com/BhaveshSab or a GitHub Pages demo link)")
+            raise DraftValidationError("email body must include a GitHub link (https://github.com/BhaveshSab or a GitHub Pages demo link)")
         if _DEMO_VIDEO_PHRASE not in body.lower():
-            raise DraftValidationError("cold body must include the phrase 'Demo video available here'")
+            raise DraftValidationError("email body must include the phrase 'Demo video available here'")
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
     if not lines or lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
         raise DraftValidationError("body must end strictly with 'Bhavesh' or 'Bhavesh Sabnani' on the last line (no title block)")
@@ -357,9 +369,9 @@ def _clean_emdashes(text: str) -> str:
 def _strip_banned_url_and_utc(text: str) -> str:
     t = re.sub(r"https?://vendor-bridge-kagnus\.vercel\.app[^\s]*", "https://github.com/BhaveshSab", text or "", flags=re.I)
     t = re.sub(r"vendor-bridge-kagnus\.vercel\.app", "github.com/BhaveshSab", t, flags=re.I)
-    # Live portfolio links are banned in outreach mail: rewrite any that slip through to the GitHub profile.
-    t = re.sub(r"https?://(?:www\.)?bhaveshsabnani\.tech(?:/assetflow)?[^\s)]*", "https://github.com/BhaveshSab", t, flags=re.I)
-    t = re.sub(r"(?:www\.)?bhaveshsabnani\.tech(?:/assetflow)?", "github.com/BhaveshSab", t, flags=re.I)
+    # The portfolio link is included in every email: canonicalize any portfolio subpage (e.g. /assetflow) to the root.
+    t = re.sub(r"https?://(?:www\.)?bhaveshsabnani\.tech(?:/[A-Za-z0-9/_\-]*)?", "https://bhaveshsabnani.tech", t, flags=re.I)
+    t = re.sub(r"(?<![/\w.])(?:www\.)?bhaveshsabnani\.tech(?:/[A-Za-z0-9/_\-]*)?", "bhaveshsabnani.tech", t, flags=re.I)
     t = re.sub(r"\s*\(\s*UTC\s*\+\s*0?5[:.]30\s*\)", "", t, flags=re.I)
     t = re.sub(r"\bUTC\s*\+\s*0?5[:.]30\b", "", t, flags=re.I)
     return t
@@ -585,29 +597,31 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
         lead.resume_track = parsed.get("resume_track", "ai")
         post_asks_resume = False
+        is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
         if is_li:
             raw_l = (lead.raw_text or "").lower()
             post_asks_resume = bool(app_info.get("asks_resume")) or bool(
                 re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
-            lead.attach_resume = True if post_asks_resume else bool(parsed.get("attach_resume", True))
+            # LinkedIn hiring posts always get the tailored CV attached and a body that says it is attached.
+            lead.attach_resume = True
             lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
             lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
             lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
         else:
-            # Pasted job posts that say "send your CV/resume to <email>" get the CV attached and a body that
-            # says it is attached. Generic cold outreach still sends no attachment.
+            # Hiring/application posts (pasted job posts, Gmail job-alert applications) get the tailored CV attached
+            # and a body that says it is attached. Unsolicited cold outreach still sends no attachment.
             post_asks_resume = bool(post_lane and app_info.get("asks_resume") and is_application)
-            lead.attach_resume = bool(post_asks_resume)
+            lead.attach_resume = bool(post_asks_resume or is_application or is_gmail_alert)
             lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
-        if lead.attach_resume and post_asks_resume and not is_li:
-            # Pasted job-post application emails: the post asked for a CV/resume, so the body must say it is attached.
+        if lead.attach_resume:
+            # The CV/resume PDF really is attached: the body must say it is attached, never offer to send it on reply.
             attached_mention = re.search(
                 r"(?:attach(?:ed|ing)?|enclos(?:ed|ing)?)[^.\n]{0,40}\b(?:cv|resume|r[eé]sum[eé])\b"
                 r"|\b(?:cv|resume|r[eé]sum[eé])\b[^.\n]{0,25}\b(?:is|are)?\s*(?:attached|enclosed)\b",
                 parsed["body"], re.I)
             if not attached_mention:
                 raise DraftValidationError(
-                    "the post asks candidates to send a CV/resume: the body must state that the CV/resume is attached "
+                    "the tailored CV/resume PDF is attached to this email: the body must state that the CV/resume is attached "
                     "(for example 'My CV is attached'), not offer to send it on reply")
         if is_application:
             _check_application_body(parsed["body"])
@@ -685,13 +699,17 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     return lead
 
 
-def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict) -> Lead:
+def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict,
+                      note: str = "") -> Lead:
     try:
-        return _draft_for_lead(lead, settings, db, gemini, profile)
+        return _draft_for_lead(lead, settings, db, gemini, profile, note=note)
     except DraftValidationError as first_err:
         # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
-        return _draft_for_lead(lead, settings, db, gemini, profile,
-                               note=f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
+        retry_note = (f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and "
+                      "obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
+        if note:
+            retry_note = f"{note}\n{retry_note}"
+        return _draft_for_lead(lead, settings, db, gemini, profile, note=retry_note)
 
 
 def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Database,

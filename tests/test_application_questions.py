@@ -101,6 +101,7 @@ SUPERO_ANSWER_BODY = (
     "(Demo video available here: https://bhaveshsab.github.io/assetflow/demo/). In AuditLens I built a FastAPI "
     "investigation engine with MCP read-only tools and pgvector RAG for verbatim audit citations: "
     "https://github.com/BhaveshSab/auditlens. That taught me to verify every claim against the source.\n\n"
+    "Portfolio: https://bhaveshsabnani.tech\n\n"
     "I would welcome the chance to build reference apps on Supero and write adversarial integration tests for it.\n\n"
     "Bhavesh"
 )
@@ -153,6 +154,7 @@ SUPERO_GOOD_BODY = (
     "4c. VendorBridge taught me to snapshot what was reviewed. Approval stores a versioned quotation snapshot, and "
     "the PO and invoice steps re-validate live rows against it, so pricing changed after review fails with a 409.\n\n"
     "VendorBridge repo and demo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here)\n\n"
+    "Portfolio: https://bhaveshsabnani.tech\n\n"
     "My CV is attached.\n\n"
     "Thanks,\nBhavesh Sabnani"
 )

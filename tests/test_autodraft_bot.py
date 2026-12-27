@@ -20,7 +20,8 @@ GOOD = {
              "webhook settlement and 692 automated checks. Alongside it, AssetFlow covers NestJS, Postgres, and 451 tests "
              "with a 14 s row-verified S3 restore.\n"
              "Happy to take a scoped webhook or reconciliation task off your plate as a remote intern. "
-             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab\n"
+             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab "
+             "| Portfolio: https://bhaveshsabnani.tech\n"
              "I can send my resume PDF over if useful.\n"
              "Bhavesh Sabnani"),
     "resume_track": "backend",
@@ -49,9 +50,11 @@ def test_draft_for_lead_normalizes_greeting_and_strips_utc(settings, db):
                 "across webhooks and reconciliation jobs for customer invoices.\n"
                 "I built VendorBridge with row-locked append-only ledgers, signed Stripe webhooks, and 692 automated checks, "
                 "plus AssetFlow in NestJS with 451 tests, Redis queues, and Terraform deploys on AWS EC2. "
-                "Code: https://vendor-bridge-kagnus.vercel.app\n"
+                "Code: https://vendor-bridge-kagnus.vercel.app | Repo: https://github.com/BhaveshSab/VendorBridge-kagnus "
+                "(Demo video available here) | Portfolio: https://bhaveshsabnani.tech\n"
+                "My CV is attached.\n"
                 "The problem I enjoy tackling is keeping financial records consistent under retries and partial failures. "
-                "Happy to take a scoped API task off your plate as a remote intern and share my resume PDF on reply.\n"
+                "Happy to take a scoped API task off your plate as a remote intern.\n"
                 "Bhavesh Sabnani"))
     lead = Lead(company="Byte Byte Workshop", source="linkedin", contact_name="Krish Mathur", contact_first="Krish",
                 raw_text="Hiring a backend intern: Node.js, PostgreSQL, Stripe. Email resume and GitHub.")
@@ -234,7 +237,7 @@ def test_process_gmail_alert_lead_creates_gmail_draft_zero_finder(settings, db, 
     pdf = settings.ai_resume_path
     lid_box = {}
     import jobautomation.pipeline as pl
-    def fake_draft(lead, s, d, g, p):
+    def fake_draft(lead, s, d, g, p, **kw):
         lead.subject = "OpenCo — Backend Intern"
         lead.body = "Hi there,\n" + "Great fit for your backend role. " * 20 + "\nBhavesh Sabnani"
         lead.fit = "backend"
@@ -264,7 +267,7 @@ def test_process_gmail_alert_lead_discards_when_no_email_found(settings, db, mon
     settings.send_mode = "draft"
     settings.auto_gmail_drafts = True
     import jobautomation.pipeline as pl
-    def fake_draft(lead, s, d, g, p):
+    def fake_draft(lead, s, d, g, p, **kw):
         lead.subject = "NoMailCo — Backend Intern"
         lead.body = "Hi there,\nBody\nBhavesh Sabnani"
         lead.status = "drafted"

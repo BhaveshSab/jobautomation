@@ -10,7 +10,8 @@ GOOD = {
              "Your changelog mentions idempotent ledger retries for billing events, which is close to what I have built.\n"
              "In VendorBridge I built an append-only double-entry AP ledger on PostgreSQL and Prisma with row locks, "
              "signed Stripe webhooks, and 692 automated checks. I also built AssetFlow in NestJS with a 14 s row-verified S3 restore. "
-             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab\n\n"
+             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab "
+             "| Portfolio: https://bhaveshsabnani.tech\n\n"
              "Happy to take a scoped ledger or migration task off your plate as a remote intern. "
              "Want me to send my resume PDF over?\n\nBhavesh"),
     "matched_project": "VendorBridge",
@@ -186,10 +187,37 @@ def test_validate_rejects_kagnus_emdash_and_bad_urls():
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://a.com")))
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | GitHub: https://github.com/BhaveshSab", "")))  # only 1 URL
+        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | GitHub: https://github.com/BhaveshSab", "")))  # only 2 URLs
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://github.com/BhaveshSab")))  # duplicate URL
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://bhaveshsabnani.tech/assetflow")))  # live link banned
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://bhaveshsabnani.tech/assetflow")))  # live app subpage banned
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=GOOD["body"].replace("(Demo video available here)", "")))  # missing demo-video phrase
+
+
+def test_validate_draft_requires_portfolio_link_in_every_email():
+    with pytest.raises(DraftValidationError) as ei:
+        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | Portfolio: https://bhaveshsabnani.tech", "")))
+    assert "portfolio" in str(ei.value).lower()
+    # the canonical portfolio link is accepted (3 verified URLs: repo + GitHub profile + portfolio)
+    out = validate_draft(dict(GOOD))
+    assert "https://bhaveshsabnani.tech" in out["body"]
+    # a portfolio project subpage is a live app link, not the portfolio root
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://bhaveshsabnani.tech", "https://bhaveshsabnani.tech/assetflow")))
+
+
+def test_validate_draft_linkedin_requires_portfolio_link():
+    body = ("Hi Krish,\n\n"
+            "Your post about a backend intern who can own Node.js and PostgreSQL services caught my attention.\n"
+            "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP with a row-locked append-only "
+            "double-entry ledger, signed Stripe webhook settlement and 692 automated checks.\n"
+            "In AssetFlow I built a NestJS and PostgreSQL asset ERP with 451 automated checks and a 14 s row-verified S3 restore.\n"
+            "Repo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here) | "
+            "Portfolio: https://bhaveshsabnani.tech\n"
+            "My CV is attached.\n\nBhavesh Sabnani")
+    p = {"fit": "backend", "subject": "Backend Intern | Node, Postgres (Bhavesh)", "body": body, "resume_track": "backend"}
+    assert validate_draft(dict(p), is_linkedin=True)["resume_track"] == "backend"
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(p, body=body.replace("Portfolio: https://bhaveshsabnani.tech", "")), is_linkedin=True)  # 1 URL + no portfolio

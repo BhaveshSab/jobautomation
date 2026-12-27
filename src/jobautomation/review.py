@@ -13,7 +13,7 @@ from .db import Database, utcnow
 from .gemini import GeminiClient
 from .profile import load_profile
 from .models import DRAFT_PENDING_STATUSES, Lead, STATUS_REJECTED_HARD
-from .pipeline import _draft_for_lead, DraftValidationError
+from .pipeline import _draft_for_lead, _draft_with_retry, DraftValidationError
 
 log = logging.getLogger("jobauto.review")
 
@@ -517,7 +517,7 @@ def regen_lead(lead_id: int, settings, db: Database, note: str = "") -> tuple[bo
     gemini = GeminiClient(settings)
     profile = load_profile()
     try:
-        lead = _draft_for_lead(lead, settings, db, gemini, profile, note=note)
+        lead = _draft_with_retry(lead, settings, db, gemini, profile, note=note)
     except DraftValidationError as e:
         return False, f"regen failed: {e}"
     db.update_lead(lead_id, fit=lead.fit, subject=lead.subject, body=lead.body,

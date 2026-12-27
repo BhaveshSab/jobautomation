@@ -877,6 +877,7 @@ def email_envelope_block(*, role_title: str = "", greeting: str = "", company: s
         lines.append(f"- Eligibility flag (state plainly, verbatim): {eligibility_note}")
     if featured_project and github_url:
         lines.append(f'- Link line: "{featured_project} repo and demo: {github_url}" (the exact repo URL; never the bare profile URL).')
+    lines.append('- Portfolio line: include the portfolio link https://bhaveshsabnani.tech in the body (mandatory in every email).')
     if attach_resume is True:
         lines.append('- CV line: include exactly "My CV is attached." (the CV really is attached to this email).')
     elif attach_resume is False:
@@ -900,7 +901,7 @@ NEW_SHARED_CODES = {
     "MISSING_SUBQUESTION", "UNNUMBERED_PROMPT_LIST", "BARE_PROFILE_AS_DEMO_LINK",
     "CROSS_PROJECT_LINK_MISMATCH", "MISSING_SIGN_OFF", "SUBJECT_TITLE_TRUNCATED",
     "MISSED_JD_ADVANTAGE", "HOMEPAGE_PARAPHRASE", "ELIGIBILITY_GAP_UNADDRESSED",
-    "FALSE_ATTACHMENT_CLAIM", "DOCS_NOT_READ_NOTICE",
+    "FALSE_ATTACHMENT_CLAIM", "MISSING_ATTACHMENT_CLAIM", "DOCS_NOT_READ_NOTICE",
 }
 
 
@@ -1408,9 +1409,16 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
             nu = _norm_url(u)
             if nu not in _PROFILE_ROOT_URLS:
                 continue
-            pos = t.find(u)
+            # Locate the STANDALONE occurrence of this root URL (never its prefix inside a longer repo URL such as
+            # https://github.com/BhaveshSab/VendorBridge-kagnus, which starts with the profile URL).
+            m_pos = re.search(re.escape(u) + r"(?![A-Za-z0-9/_\-])", t, re.I)
+            if not m_pos:
+                continue
+            pos = m_pos.start()
             before = t[max(0, pos - 48):pos].lower()
-            labeled = bool(re.search(r"(repo|code|demo|project|built|github|link|work)\s*:?\s*$", before))
+            if re.search(r"(?:profile|portfolio|projects?|github|links?|work)\s*:?\s*$", before):
+                continue  # explicitly labelled as the profile / portfolio link, not a project/demo link
+            labeled = bool(re.search(r"(repo|code|demo|project|built)\s*:?\s*$", before))
             single_wrong = bool(len(referenced) == 1 and ref_github and _norm_url(ref_github) not in url_norms)
             featured = str((email_meta or {}).get("featured_project") or "")
             feat_gh = facts.project(featured).get("github_url") if featured else ""
@@ -1449,6 +1457,10 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
         if m_att:
             add("FALSE_ATTACHMENT_CLAIM", "hard", m_att.span(),
                 f"claims an attachment ({m_att.group(0)!r}) but no CV/resume is attached to this email")
+    elif attach_resume is True and mode == "email":
+        if not _ATTACHMENT_CLAIM_RX.search(t):
+            add("MISSING_ATTACHMENT_CLAIM", "hard", (0, len(t)),
+                "the tailored CV/resume PDF is attached to this email but the body never says so — add 'My CV is attached.'")
 
     # honest eligibility gaps
     gaps = list((role_match or {}).get("eligibility_gaps") or [])
