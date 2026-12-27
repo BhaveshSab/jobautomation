@@ -221,7 +221,7 @@ class Settings:
     max_fetch_retries: int = field(default_factory=lambda: _int("MAX_FETCH_RETRIES", 3))
 
     score_threshold: int = field(default_factory=lambda: _int("SCORE_THRESHOLD", 50))
-    daily_draft_cap: int = field(default_factory=lambda: _int("DAILY_DRAFT_CAP", 10))
+    daily_draft_cap: int = field(default_factory=lambda: _int("DAILY_DRAFT_CAP", 20))
     # When SEND_MODE=draft and AUTO_GMAIL_DRAFTS=1, finished drafts are saved straight into Gmail Drafts
     # (with the role-matched PDF attached; To: left blank if no public email) for night review — NEVER auto-sent.
     auto_gmail_drafts: bool = field(default_factory=lambda: _bool("AUTO_GMAIL_DRAFTS", True))
@@ -230,10 +230,10 @@ class Settings:
     auto_draft_time: str = field(default_factory=lambda: os.environ.get("AUTO_DRAFT_TIME", "20:30").strip() or "20:30")
     daily_send_cap: int = field(default_factory=lambda: _int("DAILY_SEND_CAP", 10))
     # Two-lane daily slot quotas, counted in COMPANIES (not drafts/contacts):
-    # DAILY_DRAFT_CAP=10 drafts = 5 companies x max_contacts_per_company (2) -> 3 hiring + 2 funded,
+    # DAILY_DRAFT_CAP=20 drafts = 10 companies x max_contacts_per_company (2) -> 6 hiring + 4 funded,
     # with spillover when one lane has fewer qualified companies.
-    hiring_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("HIRING_DAILY_RESERVED_SLOTS", 3)))
-    funded_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("FUNDED_DAILY_RESERVED_SLOTS", 2)))
+    hiring_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("HIRING_DAILY_RESERVED_SLOTS", 6)))
+    funded_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("FUNDED_DAILY_RESERVED_SLOTS", 4)))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
     # Resolve missing company website from funding-news headlines / job boards via web search

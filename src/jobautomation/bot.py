@@ -30,7 +30,7 @@ HELP_TEXT = (
     "for it, and save it in your Gmail Drafts (resume PDF attached if the post asks for it), plus send you companion LinkedIn comment/DM text.\n"
     "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
     "• Or paste a full job post text here directly.\n"
-    "• /run — start today's daily draft batch right now (5 startups × 2 people = up to 10 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
+    "• /run — start today's daily draft batch right now (10 startups × 2 people = up to 20 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
     "• /today — today's list: which companies I wrote to and the one-line reason I picked each.\n"
     "• /list — show your recent Gmail drafts.\n"
     "• /fill <application-url> — I open the form in a visible browser, fill everything I know, and STOP before submit. You review and submit yourself. (Takes a minute; I'll message progress.)\n\n"
@@ -180,7 +180,7 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         send_msg(bot, txt or "No cold-outreach drafts yet today.")
         return "today"
     if low == "/run":
-        send_msg(bot, "⏳ Starting your daily draft batch now (cold startups: 5 companies × 2 people = up to 10 unique emails, "
+        send_msg(bot, "⏳ Starting your daily draft batch now (cold startups: 10 companies × 2 people = up to 20 unique emails, "
                       "plus Gmail job-alert internships if slots remain). I'll send one short line per email and today's company list…")
         res = run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
         send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")

@@ -435,7 +435,7 @@ def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Databas
                           gemini: GeminiClient, profile: dict) -> list[int]:
     """Draft a separate email for each additional verified contact collected for this company.
 
-    Target model: 10 unique cold emails/day = 5 companies x 2 people. Each extra verified contact
+    Target model: 20 unique cold emails/day = 10 companies x 2 people. Each extra verified contact
     (stored by the enricher in `decision_makers`) becomes its own lead row with the same company /
     domain but a different recipient, so it gets its own Gmail draft, daily-cap slot and its own
     Day-4/Day-10 follow-up thread. The LinkedIn-post lane is never expanded (always 1 contact).
@@ -767,7 +767,7 @@ def plan_daily_selection(leads: list[Lead], settings, *, funding_first: bool = F
     yc_thr = max(0, int(getattr(settings, "yc_score_threshold", 30) or 30))
     cap = max(1, int(getattr(settings, "daily_draft_cap", 10) or 10))
     per_company = max(1, int(getattr(settings, "max_contacts_per_company", 2) or 2))
-    max_companies = max(1, (cap + per_company - 1) // per_company)   # ceil(cap / per_company): 10/2=5, 3/2=2
+    max_companies = max(1, (cap + per_company - 1) // per_company)   # ceil(cap / per_company): 20/2=10, 3/2=2
     hiring_quota = min(max(0, int(getattr(settings, "hiring_daily_reserved_slots", 3) or 0)), max_companies)
     funded_quota = min(max(0, int(getattr(settings, "funded_daily_reserved_slots", 2) or 0)),
                        max_companies - hiring_quota)

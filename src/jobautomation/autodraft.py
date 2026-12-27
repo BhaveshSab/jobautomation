@@ -431,7 +431,7 @@ def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
                          send_notifications: bool = True, cold_limit: int | None = None) -> dict:
     """Run the daily batch: cold pipeline drafts + Gmail alert intern drafts, saved to Gmail Drafts.
 
-    Total new Gmail drafts per run are capped by DAILY_DRAFT_CAP (default 10 = 5 startups x 2 people;
+    Total new Gmail drafts per run are capped by DAILY_DRAFT_CAP (default 20 = 10 startups x 2 people;
     LinkedIn-post drafts never count). `cold_limit` caps how many cold candidates are processed this run.
     Nothing is ever sent — user reviews in Gmail -> Drafts at night and hits Send themselves.
     """

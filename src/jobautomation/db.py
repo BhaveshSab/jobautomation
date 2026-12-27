@@ -512,7 +512,7 @@ class Database:
     def drafts_made_today(self) -> int:
         """Count unique cold-outreach drafts created today (IST day; LinkedIn-post lane excluded).
 
-        The daily cap targets 10 unique cold emails/day (2 people per company = 5 companies), so
+        The daily cap targets 20 unique cold emails/day (2 people per company = 10 companies), so
         LinkedIn-post drafts never consume a slot and the same recipient email is only counted once.
         Drafts without a recipient (portal alerts) count individually.
         """
