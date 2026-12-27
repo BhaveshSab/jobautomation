@@ -244,6 +244,21 @@ def send_or_draft(settings, *, to_addr: str, subject: str, body: str, attachment
             "threadId": (data.get("message") or {}).get("threadId")}
 
 
+def delete_draft(settings, draft_id: str) -> bool:
+    """Delete a Gmail draft created by the bot (used when the same post is regenerated)."""
+    did = (draft_id or "").strip()
+    if not did:
+        return False
+    token = _access_token(settings)
+    import requests
+    r = requests.delete(f"{API}/drafts/{did}", headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    if r.status_code in (200, 204):
+        return True
+    if r.status_code == 404:
+        return False
+    raise RuntimeError(f"Gmail draft delete failed HTTP {r.status_code}: {r.text[:200]}")
+
+
 def _headers_dict(payload: dict) -> dict[str, str]:
     out = {}
     for h in (payload or {}).get("headers") or []:

@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 
 from .company_search import resolve_company_domain
 from .db import Database, IST, utcnow
-from .enrich import Enricher, fetch_site_text_detailed
+from .enrich import Enricher, fetch_careers_page_text, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .jobpost import application_instructions, looks_like_role_title
 from .models import (
@@ -263,12 +263,14 @@ _VERIFIED_URLS = {
 _DEMO_VIDEO_PHRASE = "demo video available here"
 
 
-def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "") -> dict:
+def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
+                   questions: list[str] | None = None, subject_max: int | None = None) -> dict:
     fit = str(parsed.get("fit", "skip")).lower()
     if fit not in ("ai", "backend", "devops", "frontend", "hw_ai"):
         raise DraftValidationError(f"fit={fit} — model chose to skip")
     subject = str(parsed.get("subject", "")).strip()
-    subj_max = 50 if is_linkedin else 58
+    questions = [q for q in (questions or []) if q]
+    subj_max = int(subject_max or (50 if is_linkedin else 58))
     if not (8 <= len(subject) <= subj_max):
         raise DraftValidationError(f"subject length {len(subject)} outside 8–{subj_max}")
     if re_match_re(subject):
@@ -288,9 +290,12 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "")
 
     body = str(parsed.get("body", "")).strip()
     words = len(body.split())
-    min_w, max_w = (70, 170) if is_linkedin else (65, 160)
+    min_w, max_w = (70, 170) if is_linkedin else (65, 160 + 45 * len(questions))
     if words < min_w or words > max_w:
-        band = "80-145 (ceiling 160)" if is_linkedin else "95-140 (stealth 80-115, ceiling 150)"
+        if questions:
+            band = f"140-{max_w} (each posted question answered in 2-3 sentences)"
+        else:
+            band = "80-145 (ceiling 160)" if is_linkedin else "95-140 (stealth 80-115, ceiling 150)"
         raise DraftValidationError(f"body {words} words outside allowed range — target {band} words")
     if "—" in body:
         raise DraftValidationError("body contains an em-dash (—) — use commas, periods, colons, or parentheses")
@@ -354,6 +359,58 @@ def _strip_banned_url_and_utc(text: str) -> str:
     return t
 
 
+_ANSWER_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "you", "your", "are", "was", "were", "have", "has", "had",
+    "will", "would", "can", "could", "should", "about", "into", "from", "they", "them", "their", "what",
+    "when", "where", "which", "who", "why", "how", "not", "but", "our", "out", "its", "one", "thing",
+    "things", "like", "also", "more", "most", "some", "any", "all", "than", "then", "there", "here", "been",
+    "being", "does", "did", "doing", "make", "made", "want", "wanted", "need", "use", "used", "using",
+}
+
+
+def _content_tokens(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9+#]{3,}", (s or "").lower()) if w not in _ANSWER_STOPWORDS}
+
+
+def _validate_question_answers(parsed: dict, questions: list[str]) -> None:
+    """A posting that lists application questions must get every question answered inside the body."""
+    answers = parsed.get("question_answers")
+    if not isinstance(answers, list) or len(answers) != len(questions):
+        raise DraftValidationError(
+            f"the post asks candidates to answer {len(questions)} question(s) in the application: return "
+            f"'question_answers' with exactly {len(questions)} entries (one per posted question, same order) "
+            "and include every answer in the body")
+    body_tokens = _content_tokens(parsed.get("body", ""))
+    for i, q in enumerate(questions, 1):
+        item = answers[i - 1]
+        ans = str(item.get("answer") or "").strip() if isinstance(item, dict) else str(item or "").strip()
+        words = len(ans.split())
+        if words < 8:
+            raise DraftValidationError(
+                f"answer to application question {i} is too short ({words} words) — write 2-3 honest sentences: {q!r}")
+        toks = _content_tokens(ans)
+        if toks:
+            covered = len(toks & body_tokens) / len(toks)
+            if covered < 0.6:
+                raise DraftValidationError(
+                    f"the body does not contain the answer to application question {i} ({q!r}) — every posted "
+                    "question must be answered in the body, in order")
+
+
+_APPLICATION_PITCH_RE = re.compile(
+    r"off your plate|open to a chat|happy to (?:share|send) (?:my |over my )?(?:resume|cv)|"
+    r"(?:send|share) (?:over |you )?my (?:resume|cv)(?: pdf)? (?:if|on reply|when)|"
+    r"would you (?:like|want) me to send (?:my |over my )?(?:resume|cv)", re.I)
+
+
+def _check_application_body(body: str) -> None:
+    m = _APPLICATION_PITCH_RE.search(body or "")
+    if m:
+        raise DraftValidationError(
+            f"this is a direct application to a posted role, not a cold pitch: remove {m.group(0)!r} "
+            "(no 'off your plate' line, no 'open to a chat', no offering the resume on reply)")
+
+
 def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "") -> Lead:
     from .prompts import is_linkedin_lead
     prompt = build_draft_prompt(lead, profile)
@@ -365,6 +422,10 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     is_li = is_linkedin_lead(lead)
     post_lane = is_li or is_paste_like(lead.source) or (lead.lane or "") == "paste"
     app_info = application_instructions(lead.raw_text or "") if post_lane else {}
+    questions = list(app_info.get("questions") or []) if post_lane else []
+    posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
+    is_application = bool(post_lane and not is_li and (
+        app_info.get("is_email_apply") or questions or posted_subject or app_info.get("asks_resume")))
     body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
     body_clean = _clean_emdashes(body_clean)
     first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
@@ -376,8 +437,16 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         body_clean = "\n".join(lines_b)
     parsed["body"] = body_clean
     parsed["subject"] = _clean_emdashes(parsed.get("subject", ""))
+    if posted_subject:
+        # The posting prescribes the exact subject line ("Subject line: Application: <role>"): use it verbatim.
+        subj_clean = _clean_emdashes(posted_subject).strip()
+        if 6 <= len(subj_clean) <= 80:
+            parsed["subject"] = subj_clean
     cold_mode = "linkedin" if is_li else "cold"
-    parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode)
+    parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode, questions=questions,
+                            subject_max=80 if posted_subject else None)
+    if questions:
+        _validate_question_answers(parsed, questions)
     lead.fit = parsed["fit"]
     lead.subject = parsed["subject"]
     lead.body = parsed["body"]
@@ -396,7 +465,7 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     else:
         # Pasted job posts that say "send your CV/resume to <email>" get the CV attached and a body that
         # says it is attached. Generic cold outreach still sends no attachment.
-        post_asks_resume = bool(post_lane and app_info.get("asks_resume") and app_info.get("is_email_apply"))
+        post_asks_resume = bool(post_lane and app_info.get("asks_resume") and is_application)
         lead.attach_resume = bool(post_asks_resume)
         lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
     if lead.attach_resume and post_asks_resume and not is_li:
@@ -409,6 +478,8 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
             raise DraftValidationError(
                 "the post asks candidates to send a CV/resume: the body must state that the CV/resume is attached "
                 "(for example 'My CV is attached'), not offer to send it on reply")
+    if is_application:
+        _check_application_body(parsed["body"])
     lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
     deadline = str(parsed.get("apply_deadline") or "").strip()
     if not deadline:
@@ -915,8 +986,16 @@ _ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role",
 _WORD_RE = re.compile(r"[a-z0-9+#]{2,}")
 
 
+_POST_BODY_SPLIT_RE = re.compile(r"--- (?:site|careers page) ---")
+
+
+def _post_body(text: str) -> str:
+    """The user-supplied post text only (site/careers-page text the bot fetched is appended after a marker)."""
+    return _POST_BODY_SPLIT_RE.split(text or "", maxsplit=1)[0]
+
+
 def _post_signature(text: str) -> str:
-    t = (text or "").split("--- site ---")[0]
+    t = _post_body(text)
     t = re.sub(r"\s+", " ", t).strip().lower()
     if not t:
         return ""
@@ -924,7 +1003,7 @@ def _post_signature(text: str) -> str:
 
 
 def _post_tokens(text: str) -> set[str]:
-    t = (text or "").split("--- site ---")[0].lower()
+    t = _post_body(text).lower()
     return set(_WORD_RE.findall(t))
 
 
@@ -981,6 +1060,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     lead.domain = domain
     lead.company_domain = canonical_company_domain(domain) if domain else ""
     existing_id = None
+    stale_draft_id = ""
     if not force and lead.company_domain:
         on_cd, why = db.is_company_on_cooldown(lead.company_domain, settings.company_cooldown_days)
         if on_cd:
@@ -992,6 +1072,8 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             if existing_id is None:
                 return "duplicate"
             lead.id = existing_id
+            old_row = db.get_lead(existing_id)
+            stale_draft_id = str((old_row["gmail_draft_id"] if old_row is not None else "") or "")
             db.update_lead(existing_id, status=STATUS_NEW, gmail_draft_id="", gmail_message_id="",
                            gmail_thread_id="", subject="", body="", attach_resume=0, drafted_at="",
                            last_error="")
@@ -1021,6 +1103,29 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             lead.last_error = "transient site fetch failure — retryable next run"
             _persist(db, lead, existing_id)
             return lead.status
+
+    # A pasted job post often stops at the role block ("Apply for this role" is a button/mailto), so the
+    # "How to apply" section (apply email, subject line, CV request, screening questions) is missing.
+    # Fetch the company's careers page and read the application instructions from it.
+    if (lead.source or "").strip().lower() == "paste" and lead.domain:
+        from .jobpost import application_instructions as _app_instr, needs_apply_lookup
+        if needs_apply_lookup(_post_body(lead.raw_text)):
+            careers_text = fetch_careers_page_text(lead.domain, settings, role_hint=lead.role)
+            if careers_text:
+                lead.raw_text = ((lead.raw_text or "").rstrip() + "\n\n--- careers page ---\n" + careers_text)[:16000]
+                from .textutil import extract_emails as _extract_emails
+                for e in _extract_emails(careers_text):
+                    if e not in lead.candidate_emails:
+                        lead.candidate_emails.append(e)
+                post_info = _app_instr(lead.raw_text)
+                apply_mail = str(post_info.get("apply_email") or "").strip()
+                if apply_mail and (post_info.get("is_email_apply") or post_info.get("asks_resume")) \
+                        and apply_mail != (lead.contact_email or "").strip().lower():
+                    lead.contact_email = apply_mail
+                    if apply_mail in lead.candidate_emails:
+                        lead.candidate_emails = [apply_mail] + [e for e in lead.candidate_emails if e != apply_mail]
+                    else:
+                        lead.candidate_emails = [apply_mail] + list(lead.candidate_emails)
 
     combined = f"{lead.raw_text[:5000]}\n\n{lead.site_text[:4500]}".strip()
     cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)
@@ -1109,6 +1214,16 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         row = db.get_lead(lid)
         if row is not None:
             lead.status = row["status"]
+    if stale_draft_id and lid and lead.status == "gmail_draft":
+        # The same post was regenerated: remove the superseded Gmail draft so only the corrected one remains.
+        new_row = db.get_lead(lid)
+        new_draft = str((new_row["gmail_draft_id"] if new_row is not None else "") or "")
+        if new_draft and new_draft != stale_draft_id:
+            try:
+                from . import gmail as gmail_mod
+                gmail_mod.delete_draft(settings, stale_draft_id)
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                log.info("could not delete superseded Gmail draft %s: %s", stale_draft_id, type(e).__name__)
     if notify_fn and lid and lead.status in DRAFT_PENDING_STATUSES + ("gmail_draft",):
         try:
             where = "Gmail Drafts" if lead.status == "gmail_draft" else "approval queue"

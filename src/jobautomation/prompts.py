@@ -221,17 +221,43 @@ def build_draft_prompt(lead, profile: dict) -> str:
     post_lane = is_li or (lead.source or "") in ("paste", "linkedin", "wellfound") or (lead.lane or "") == "paste"
     app_info = application_instructions(lead.raw_text or "") if post_lane else {}
     application_email = bool(app_info.get("is_email_apply")) and not is_li
+    questions = list(app_info.get("questions") or []) if post_lane else []
+    posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
+    is_application = bool(post_lane and not is_li and (
+        application_email or questions or posted_subject or app_info.get("asks_resume")))
     application_block = ""
-    if post_lane and (app_info.get("is_email_apply") or app_info.get("asks_resume")):
+    if post_lane and (app_info.get("is_email_apply") or app_info.get("asks_resume") or questions or posted_subject):
         app_lines = ["=== APPLICATION INSTRUCTIONS IN THE POST (MANDATORY) ==="]
         if app_info.get("apply_email"):
             app_lines.append(
                 f"- The post asks candidates to email their application to: {app_info['apply_email']} (this email is addressed there).")
+        if posted_subject:
+            app_lines.append(
+                f'- The post specifies the exact subject line: "{posted_subject}" -> use it verbatim as the "subject" value.')
+        if questions:
+            app_lines.append(
+                f"- The post asks candidates to ANSWER THESE {len(questions)} QUESTIONS in the application "
+                "(MANDATORY: answer every one, in this order):")
+            for _qi, _q in enumerate(questions, 1):
+                app_lines.append(f"    {_qi}. {_q}")
+            app_lines.append(
+                "- How to answer: 2-3 honest, specific sentences per question, grounded ONLY in resume_facts, the verified "
+                "projects in this prompt and the company facts inside target_data (never invent experience, numbers or "
+                "opinions). Write the answers as flowing paragraphs right after the greeting, in the same order, without "
+                "bullet points or numbering and without repeating the question text. Then add the CV-attached line, the "
+                "project/GitHub links and the sign-off. OVERRIDE the 95-140 word rule for this email: 140-320 words total.")
+            app_lines.append(
+                '- Also return "question_answers": a list with exactly one {"question": "<posted question>", "answer": '
+                '"<the answer exactly as written in the body>"} per posted question, in the same order.')
         if app_info.get("asks_resume"):
             app_lines.append(
                 "- Requested attachment: CV/resume. attach_resume MUST be true and the body MUST say the CV/resume is attached "
                 "(natural wording, e.g. 'My CV is attached' or 'I have attached my CV'). Never ask whether to send it. "
                 "This overrides the generic rule about unsolicited cold emails: this application is requested by the post.")
+        if app_info.get("asks_links"):
+            app_lines.append(
+                "- The post asks for a GitHub or portfolio link: include https://github.com/BhaveshSab (plus the relevant "
+                "project repo link, with the exact phrase 'Demo video available here') in the body.")
         if app_info.get("asks_linkedin_profile"):
             app_lines.append(
                 "- The post also accepts a profile link; you are emailing the CV/resume instead, so do not paste a LinkedIn URL.")
@@ -239,13 +265,15 @@ def build_draft_prompt(lead, profile: dict) -> str:
             app_lines.append(
                 f'- The post asks for: "{app_info["screening_ask"]}" -> answer this directly in the opening paragraph with 2-3 '
                 "concrete, grounded sentences on why this role suits Bhavesh (tie his verified stack and projects to the role's actual asks).")
-        if application_email:
+        if is_application:
             app_lines.append(
                 "- This is a direct application to a posted role, NOT an unsolicited cold pitch: do NOT use the "
-                "'Happy to take something scoped ... off your plate' Week-1 line and do NOT offer to send the resume on reply.")
-            app_lines.append(
-                "- Subject style: 'Application: <role title>' or '<role title> | <2-3 core stack keywords>' "
-                "(capital first letter, <=58 chars, no internal project names).")
+                "'Happy to take something scoped ... off your plate' Week-1 line, do NOT say you are 'open to a chat' "
+                "and do NOT offer to send the resume on reply.")
+            if not posted_subject:
+                app_lines.append(
+                    "- Subject style: 'Application: <role title>' or '<role title> | <2-3 core stack keywords>' "
+                    "(capital first letter, <=58 chars, no internal project names).")
             app_lines.append(
                 "- Mirror the post's concrete requirements (languages, frameworks, databases, tests, tools) using ONLY verified "
                 "skills from resume_facts; never claim a skill Bhavesh has not verified, and flag nice-to-have gaps in reason.")
@@ -282,21 +310,27 @@ def build_draft_prompt(lead, profile: dict) -> str:
             "Set attach_resume=true if the post asks for a resume/CV (or you are attaching it), else true/false per LinkedIn rules; "
             "if attach_resume=false do NOT say the PDF is attached."
         )
-    elif application_email:
+    elif is_application:
         attach_rule = (
-            "Set attach_resume=true: the post tells candidates to email their CV/resume. State naturally in the body that your "
+            "Set attach_resume=true: this is a direct application to a posted role. State naturally in the body that your "
             "CV/resume is attached (for example 'My CV is attached'), and never ask whether to send it."
         )
     else:
         attach_rule = "Set attach_resume=false on this cold email and offer to send the resume PDF on reply (do NOT say a PDF is attached)."
 
+    qa_contract = ""
+    if questions:
+        qa_contract = (
+            ', "question_answers": [{"question": "<posted question>", "answer": "<answer exactly as written in the body>"}]'
+            f" (REQUIRED: exactly {len(questions)} entries, one per posted question, same order)")
     json_contract = (
         'Output STRICT JSON ONLY with these exact keys: '
         '{"fit": "ai" | "backend" | "devops" | "frontend" | "skip", "subject": "...", "body": "...", '
         '"matched_project": "<lead project name or pair>", "resume_track": "ai" | "backend" | "devops" | "frontend", '
         '"one_line_hook": "<short hook summary>", "attach_resume": true or false, '
-        '"personalization_evidence": "<exact verbatim quote copied from target_data supporting your opener, or empty if skip>", '
-        '"apply_deadline": "<Apply by date if stated in target_data, else empty string>", '
+        '"personalization_evidence": "<exact verbatim quote copied from target_data supporting your opener, or empty if skip>"'
+        + qa_contract +
+        ', "apply_deadline": "<Apply by date if stated in target_data, else empty string>", '
         '"linkedin_comment": "<1-2 sentences on linkedin_post, else empty string>", '
         '"linkedin_dm": "<60-100 words on linkedin_post, else empty string>", '
         '"linkedin_connect_note": "<=280 chars on linkedin_post, else empty string>", '

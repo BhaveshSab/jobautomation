@@ -425,7 +425,47 @@ def is_wellfound_url(url: str) -> bool:
     return bool(url and _WELLFOUND_RE.search(url))
 
 
+_CF_HEX_HREF_RE = re.compile(r"/cdn-cgi/l/email-protection#([0-9a-fA-F]{4,})")
+_CF_ATTR_RE = re.compile(r'(<[^>]*?\bdata-cfemail=")([0-9a-fA-F]{4,})("[^>]*>)(.*?)(</(?:span|a)>)', re.S)
+_CF_ANCHOR_RE = re.compile(
+    r'(<a\b[^>]*?)(/cdn-cgi/l/email-protection#([0-9a-fA-F]{4,}))([^>]*>)(.*?)(</a>)', re.S | re.I)
+
+
+def _decode_cf_hex(hexstr: str) -> str:
+    """Cloudflare email obfuscation: first byte is the XOR key, the rest is the address (may carry ?subject=)."""
+    try:
+        raw = bytes.fromhex(hexstr or "")
+        if len(raw) < 2:
+            return ""
+        key = raw[0]
+        return bytes(b ^ key for b in raw[1:]).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def decode_cloudflare_emails(html: str) -> str:
+    """Decode Cloudflare 'Email Address Obfuscation' markup (data-cfemail / /cdn-cgi/l/email-protection#hex).
+
+    Careers pages behind Cloudflare ship apply emails only as hex; strip_html() would otherwise yield the
+    useless text '[email protected]' and the posting's apply address would be lost.
+    """
+    h = html or ""
+    if "data-cfemail" not in h and "email-protection#" not in h:
+        return h
+    h = _CF_ATTR_RE.sub(
+        lambda m: m.group(1) + m.group(2) + m.group(3) + _html.escape(_decode_cf_hex(m.group(2))) + m.group(5), h)
+
+    def _anchor(m):
+        dec = _decode_cf_hex(m.group(3))
+        return f"{m.group(1)}mailto:{dec}{m.group(4)}{m.group(5)} {dec.split('?')[0]}{m.group(6)}"
+
+    h = _CF_ANCHOR_RE.sub(_anchor, h)
+    h = _CF_HEX_HREF_RE.sub(lambda m: "mailto:" + _decode_cf_hex(m.group(1)), h)
+    return h
+
+
 def strip_html(html: str) -> str:
+    html = decode_cloudflare_emails(html)
     html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", html or "")
     html = re.sub(r"(?s)<!--.*?-->", " ", html)
     html = re.sub(r"(?s)<[^>]+>", " ", html)

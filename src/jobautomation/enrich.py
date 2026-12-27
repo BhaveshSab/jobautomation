@@ -37,8 +37,8 @@ from .models import (
     VERIFY_CATCH_ALL, VERIFY_INVALID, VERIFY_MX_OK, VERIFY_UNKNOWN, VERIFY_VALID,
 )
 from .textutil import (
-    canonical_company_domain, clean_email_address, email_domain, extract_emails, guess_patterns,
-    is_blocked_domain, is_freemail, normalize_domain, strip_html,
+    canonical_company_domain, clean_email_address, decode_cloudflare_emails, email_domain, extract_emails,
+    guess_patterns, is_blocked_domain, is_freemail, normalize_domain, strip_html,
 )
 from .verify import (
     has_mx, is_role_account, normalize_verify_status, parse_bool,
@@ -121,6 +121,7 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
 
     def _add_html(raw_html: str):
         nonlocal homepage_ok, pages_fetched
+        raw_html = decode_cloudflare_emails(raw_html or "")
         for m in re.findall(r'mailto:([^"\'<>\s?]+)', raw_html or "", re.I):
             e = clean_email_address(m)
             if e and e not in emails:
@@ -213,6 +214,57 @@ def fetch_site_text_detailed(domain_or_url: str, settings, max_pages: int | None
 def fetch_site_text(domain_or_url: str, settings, max_pages: int = 4) -> str:
     text, _ = fetch_site_text_detailed(domain_or_url, settings, max_pages=max_pages)
     return text
+
+
+_CAREERS_PATHS = ("/careers", "/careers/", "/jobs", "/join-us", "/join", "/work-with-us", "/hiring",
+                  "/open-roles", "/company/careers")
+_CAREERS_HINT_RE = re.compile(
+    r"how\s+to\s+apply|apply\s+for\s+this\s+role|subject\s+line|email\s+us|send\s+your\s+(?:cv|resume)|"
+    r"apply\s+now|we'?re\s+hiring|open\s+roles?", re.I)
+
+
+def fetch_careers_page_text(domain: str, settings, *, role_hint: str = "", max_chars: int = 8000) -> str:
+    """Fetch a company's careers/jobs page text (Cloudflare-obfuscated emails decoded).
+
+    A pasted job post often omits the page's "How to apply" block (the apply button is a mailto/link), so the
+    apply email, required subject line, requested attachments and screening questions never reach the pipeline.
+    Returns the first careers-like page that carries application instructions, or "".
+    """
+    d = normalize_domain(domain or "")
+    if not d or "." not in d:
+        return ""
+    base = f"https://{d}"
+    role_toks = [w for w in re.findall(r"[a-z]{4,}", (role_hint or "").lower())
+                 if w not in {"intern", "internship", "remote", "full", "time", "with", "software", "junior"}]
+    jina_key = getattr(settings, "jina_api_key", "")
+    for path in _CAREERS_PATHS:
+        target = f"{base}{path}"
+        text = ""
+        try:
+            r = http.get(target, timeout=12, headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"})
+            if r.status_code == 200 and len(r.text or "") > 200:
+                text = strip_html(r.text)
+        except Exception as e:  # noqa: BLE001
+            log.info("careers fetch %s failed: %s", target, type(e).__name__)
+        if len(text) < 200:
+            try:
+                headers = {"X-Return-Format": "text"}
+                if jina_key:
+                    headers["Authorization"] = f"Bearer {jina_key}"
+                jr = http.get(f"https://r.jina.ai/{target}", headers=headers, timeout=12)
+                if jr.status_code == 200 and len(jr.text or "") > 200:
+                    text = jr.text
+            except Exception as e:  # noqa: BLE001
+                log.info("careers jina fetch %s failed: %s", target, type(e).__name__)
+        if len(text) < 200:
+            continue
+        low = text.lower()
+        relevant = bool(_CAREERS_HINT_RE.search(text))
+        if not relevant and role_toks:
+            relevant = sum(1 for t in role_toks if t in low) >= 2 and "apply" in low
+        if relevant:
+            return text[:max_chars]
+    return ""
 
 
 # ------------------------- Hunter -------------------------
@@ -2605,10 +2657,26 @@ class Enricher:
         want_second = self._max_contacts_for(lead, self.settings) > 1
         primary_from_inline = False
         pre_email = (getattr(lead, "contact_email", "") or "").strip().lower()
+        published_apply = ""
+        try:
+            from .jobpost import application_instructions
+            _ai = application_instructions(getattr(lead, "raw_text", "") or "") or {}
+            if _ai.get("is_email_apply") or _ai.get("apply_email"):
+                published_apply = str(_ai.get("apply_email") or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            published_apply = ""
         if pre_email and clean_email_address(pre_email):
             st, det, verifier = self._verify_with_meta(pre_email)
             prov = lead.email_provider if lead.email_provider in _KNOWN_PROVIDERS else "post_inline"
             role = lead.contact_role or ("generic" if is_role_account(pre_email) else "unknown")
+            # A role mailbox explicitly published in the posting ("email your application to info@x.com") is the
+            # intended recipient; role-account rejection only guards against guessed generic addresses.
+            role_only_reject = st == VERIFY_INVALID and (
+                "role_account" in (det or "").lower() or "role_based" in (det or "").lower())
+            if (pre_email == published_apply and (role_only_reject or st == VERIFY_UNKNOWN)
+                    and not self.db.email_bounced(pre_email) and has_mx(pre_email)):
+                det = f"{det or 'unverified'}; published apply address in the posting (accepted)"
+                st = VERIFY_VALID
             if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
                 _remember_catchall(pre_email, lead.contact_first, lead.contact_last, lead.contact_name, role, prov, verifier, det)
             elif _acceptable(st):

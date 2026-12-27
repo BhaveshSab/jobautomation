@@ -264,6 +264,8 @@ def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str =
     first_line = (text_lines[0] if text_lines else text.split("\n", 1)[0])[:140]
     # Company-name fallback domain: the domain the post/email actually belongs to (never a link shortener / job board host)
     name_dom = canonical_company_domain(domain or "") if domain else ""
+    if not name_dom and dom:
+        name_dom = dom
     if not name_dom and emails:
         ed0 = emails[0].split("@")[-1].lower()
         name_dom = "" if is_freemail(ed0) else (canonical_company_domain(ed0) or ed0)
