@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timezone
 
@@ -11,7 +12,7 @@ from .config import redact_secrets
 from .db import Database, utcnow
 from .gemini import GeminiClient
 from .profile import load_profile
-from .models import DRAFT_PENDING_STATUSES, Lead
+from .models import DRAFT_PENDING_STATUSES, Lead, STATUS_REJECTED_HARD
 from .pipeline import _draft_for_lead, DraftValidationError
 
 log = logging.getLogger("jobauto.review")
@@ -220,47 +221,231 @@ def approve_lead(lead_id: int, settings, db: Database, *, manual_override: bool 
     return True, f"✅ {verb} → {row['contact_email']}{extra}"
 
 
-def save_draft_without_recipient(lead_id: int, settings, db: Database) -> tuple[bool, str]:
-    """Create a Gmail DRAFT with NO To: address (portal-only job alerts without a public email).
+_ALERT_SENDER_LOCALPARTS = {
+    "alerts", "alert", "jobalerts", "jobalert", "job-alerts", "job_alerts", "notifications",
+    "notification", "notify", "updates", "digest", "newsletter", "mailer", "mailer-daemon",
+    "bounce", "bounces", "noreply", "no-reply", "donotreply", "do-not-reply",
+}
+_ALERT_SENDER_DOMAIN_RX = re.compile(
+    r"(^|[.-])(alert|alerts|jobalert|jobalerts|notification|notifications)([.-]|$)", re.I)
+_EMAIL_HEADER_LINE_RX = re.compile(
+    r"(?im)^\s*(from|to|cc|bcc|reply-to|sender|return-path|resent-from|resent-to)\s*:.*$")
 
-    User fills To: in Gmail (or just clicks the application link) before sending. Never sends.
+
+def _is_alert_sender(email: str) -> bool:
+    """True for job-alert / notification senders (Monster alerts@, Indeed jobalert@, ...): never a recipient."""
+    from .textutil import canonical_company_domain, is_blocked_domain
+    local, _, domain = (email or "").lower().partition("@")
+    if not local or not domain:
+        return True
+    if local in _ALERT_SENDER_LOCALPARTS:
+        return True
+    if is_blocked_domain(domain) or is_blocked_domain(canonical_company_domain(domain) or domain):
+        return True
+    return bool(_ALERT_SENDER_DOMAIN_RX.search(domain))
+
+
+def _usable_recipient(email, db: Database) -> str:
+    """Clean, non-bounced, non-alert-sender recipient address ("" when unusable)."""
+    from .textutil import clean_email_address
+    ce = clean_email_address(str(email or ""))
+    if not ce or db.email_bounced(ce) or _is_alert_sender(ce):
+        return ""
+    return ce
+
+
+def _resolve_lead_domain(lead, settings, db: Database, gemini=None) -> str:
+    from .textutil import canonical_company_domain, normalize_domain, is_blocked_domain
+    domain = canonical_company_domain(getattr(lead, "company_domain", "") or "") or normalize_domain(
+        getattr(lead, "domain", "") or "")
+    if domain and is_blocked_domain(domain):
+        domain = ""
+    if not domain:
+        company = str(getattr(lead, "company", "") or "").strip()
+        placeholder = company.lower() in ("", "unknown", "unknown company", "hn startup", "n/a")
+        if not placeholder and getattr(settings, "resolve_company_domain", True):
+            from .company_search import resolve_company_domain
+            ctx = " ".join([str(getattr(lead, "funding_summary", "") or ""),
+                            (getattr(lead, "raw_text", "") or "")[:240]])
+            try:
+                resolved = resolve_company_domain(
+                    company, context=ctx, article_url=getattr(lead, "source_url", "") or "", gemini=gemini)
+            except Exception:  # noqa: BLE001
+                resolved = ""
+            if resolved:
+                domain = canonical_company_domain(resolved) or resolved
+    return domain or ""
+
+
+def _inline_recipient(lead, settings, db: Database) -> tuple[str, str]:
+    """Free sources first: posting text (apply address / any address), company site, careers page."""
+    from .jobpost import application_instructions
+    from .textutil import extract_emails
+    from .enrich import fetch_site_text_detailed, fetch_careers_page_text
+
+    def _apply_addr(text: str) -> str:
+        try:
+            info = application_instructions(text or "") or {}
+        except Exception:  # noqa: BLE001
+            return ""
+        if not (info.get("is_email_apply") or info.get("asks_resume")):
+            return ""
+        return _usable_recipient(info.get("apply_email") or "", db)
+
+    raw = lead.raw_text or ""
+    # alert-email headers ("From: Monster <alerts@...>") are never the employer's address
+    raw_body = _EMAIL_HEADER_LINE_RX.sub("", raw)
+    ce = _apply_addr(raw)
+    if ce:
+        return ce, "post_inline"
+    for e in extract_emails(raw_body):
+        ce = _usable_recipient(e, db)
+        if ce:
+            return ce, "post_inline"
+
+    if not lead.domain:
+        return "", ""
+    site = getattr(lead, "site_text", "") or ""
+    if not site:
+        try:
+            site, _meta = fetch_site_text_detailed(lead.domain, settings)
+            lead.site_text = site
+            lead.site_fetched = True
+        except Exception:  # noqa: BLE001
+            site = ""
+    for e in extract_emails(site):
+        ce = _usable_recipient(e, db)
+        if ce:
+            return ce, "site_inline"
+    if "--- careers page ---" not in raw:
+        try:
+            ctext = fetch_careers_page_text(lead.domain, settings, role_hint=getattr(lead, "role", "") or "")
+        except Exception:  # noqa: BLE001
+            ctext = ""
+        if ctext:
+            lead.raw_text = ((lead.raw_text or "").rstrip() + "\n\n--- careers page ---\n" + ctext)[:16000]
+            ce = _apply_addr(lead.raw_text)
+            if ce:
+                return ce, "careers_page"
+            for e in extract_emails(ctext):
+                ce = _usable_recipient(e, db)
+                if ce:
+                    return ce, "careers_page"
+    return "", ""
+
+
+def find_recipient_email(lead_id: int, settings, db: Database, *, gemini=None,
+                         enricher=None, force_finders: bool = False) -> tuple[str, str]:
+    """Check EVERY configured platform/API for a recipient address before a Gmail draft is created.
+
+    Order: existing email -> posting text -> company site -> careers page -> domain resolution ->
+    Hunter / Datagma / Snov / Tomba / SalesQL (+ verification, shared Enricher waterfall) -> remaining
+    extracted candidates. The found address is persisted on the lead row without touching its status.
+    Returns (email, provider); ("", "") when no real address exists anywhere.
     """
     row = db.get_lead(lead_id)
     if row is None:
-        return False, f"lead {lead_id} not found"
-    if row["status"] not in DRAFT_PENDING_STATUSES:
-        return False, f"lead {lead_id} is not awaiting approval (status={row['status']})"
-    if _get(row, "review_blocked", 0):
-        return False, (f"⛔ lead {lead_id} is REVIEW-BLOCKED (hard linter errors survived the rewrite) — "
-                       f"regenerate or fix the draft before saving it as a Gmail draft")
-    if not (row["subject"] or "").strip() or not (row["body"] or "").strip():
-        return False, "lead has no subject/body"
-    attach_pdf = _get(row, "attach_resume", 1)
-    attachment = resume_path_for_track(settings, row["resume_track"]) if attach_pdf else None
-    prev_status = row["status"]
-    if not _claim_lead_for_approval(lead_id, db):
-        return False, f"lead {lead_id} is already being processed"
+        return "", ""
+    cur = _usable_recipient(row["contact_email"], db)
+    if cur and str(row["verify_status"] or "") not in ("invalid", "bounced"):
+        return cur, str(row["email_provider"] or "existing")
+
+    lead = Lead.from_row(row)
+    lead.id = lead_id
+    lead.contact_email = ""
+    verify_status, verifier, detail = "unknown", "none", "found in posting/site/careers text (not SMTP-verified)"
+    email, provider = _inline_recipient(lead, settings, db)
+
+    if not email:
+        lead.domain = _resolve_lead_domain(lead, settings, db, gemini=gemini) or lead.domain
+        if lead.domain:
+            lead.company_domain = lead.domain
+        try:
+            prior_finders = json.loads(row["finder_attempts"] or "[]")
+        except Exception:  # noqa: BLE001
+            prior_finders = []
+        if force_finders or not prior_finders:
+            from .enrich import Enricher
+            enr = enricher or Enricher(settings, db, gemini=gemini)
+            try:
+                enr.enrich(lead)
+            except Exception as e:  # noqa: BLE001
+                log.info("recipient lookup: enricher failed for lead %s (%s)", lead_id, type(e).__name__)
+        cand = _usable_recipient(lead.contact_email, db)
+        if cand and str(lead.verify_status or "") not in ("invalid", "bounced"):
+            email, provider = cand, str(lead.email_provider or "finder")
+            verify_status = str(lead.verify_status or "unknown")
+            verifier = str(lead.email_verifier or "none")
+            detail = str(lead.verify_detail or "")[:300]
+        if not email:
+            for e in list(lead.candidate_emails or []):
+                ce = _usable_recipient(e, db)
+                if ce:
+                    email, provider = ce, "inline_candidate"
+                    break
+        if not email and lead.domain:
+            # site / careers page may only be reachable after the domain was resolved
+            email, provider = _inline_recipient(lead, settings, db)
+
+    audit_updates = {
+        "candidate_emails": json.dumps(lead.candidate_emails or [], ensure_ascii=False),
+        "finder_attempts": json.dumps(lead.finder_attempts or [], ensure_ascii=False),
+        "verifier_attempts": json.dumps(lead.verifier_attempts or [], ensure_ascii=False),
+        "domain": lead.domain or row["domain"] or "",
+        "company_domain": lead.company_domain or row["company_domain"] or "",
+    }
+    if not email:
+        try:
+            db.update_lead(lead_id, **audit_updates)
+        except Exception:  # noqa: BLE001
+            pass
+        return "", ""
+
+    updates = dict(audit_updates)
+    updates.update({
+        "contact_email": email,
+        "email_provider": provider,
+        "email_verifier": verifier,
+        "verify_status": verify_status,
+        "verify_detail": detail,
+    })
+    for k in ("contact_name", "contact_first", "contact_last", "contact_role"):
+        v = getattr(lead, k, "") or ""
+        if v:
+            updates[k] = v
     try:
-        result = gmail.send_or_draft(settings, to_addr="", subject=row["subject"],
-                                     body=row["body"], attachment_path=attachment)
+        db.update_lead(lead_id, **updates)
     except Exception as e:  # noqa: BLE001
-        msg = redact_secrets(str(e))[:300]
-        db.update_lead(lead_id, status=prev_status, last_error=msg)
-        return False, f"Gmail error: {msg}"
-    if result.get("mode") != "draft":
-        # Paranoia guard: we only ever auto-save drafts
-        return False, "unexpected non-draft Gmail response — check Gmail Sent immediately"
-    db.update_lead(lead_id, status="gmail_draft", sent_at="",
-                   gmail_draft_id=result.get("id") or "",
-                   gmail_message_id=result.get("message_id") or "",
-                   gmail_thread_id=result.get("threadId") or "", last_error="")
-    extra = ("  (resume PDF offered on reply, not attached)" if not attachment else
-             ("" if _resume_exists(attachment) else "  ⚠ resume PDF not found on disk"))
-    return True, f"✅ saved as Gmail DRAFT with no To: address (fill To: in Gmail Drafts){extra}"
+        log.info("recipient lookup: could not persist email for lead %s (%s)", lead_id, type(e).__name__)
+    return email, provider
 
 
-def ensure_gmail_draft(lead_id: int, settings, db: Database) -> tuple[bool, str]:
-    """Save a drafted lead into Gmail Drafts (never sends). Uses recipient if present, else leaves To: blank."""
+def discard_draft_without_recipient(lead_id: int, settings, db: Database, *, tried: str = "") -> tuple[bool, str]:
+    """Never keep a Gmail draft without a recipient: delete it from Gmail and drop the draft content."""
+    row = db.get_lead(lead_id)
+    if row is None:
+        return False, f"lead {lead_id} not found"
+    draft_id = str(row["gmail_draft_id"] or "")
+    deleted = False
+    if draft_id:
+        try:
+            deleted = gmail.delete_draft(settings, draft_id)
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            log.info("could not delete recipientless Gmail draft %s: %s", draft_id, type(e).__name__)
+    reason = ("no recipient email found after checking the posting, company site, careers page, "
+              "Hunter, Datagma, Snov, Tomba, SalesQL and verification — draft discarded (not saved to Gmail)")
+    if tried:
+        reason = f"{reason} [tried: {tried[:220]}]"
+    db.update_lead(lead_id, status=STATUS_REJECTED_HARD, last_error=reason[:500],
+                   subject="", body="", attach_resume=0, drafted_at="",
+                   gmail_draft_id="", gmail_message_id="", gmail_thread_id="")
+    return False, f"🗑 {reason}" + (" (blank-To Gmail draft deleted)" if deleted else "")
+
+
+def ensure_gmail_draft(lead_id: int, settings, db: Database, *, gemini=None, enricher=None) -> tuple[bool, str]:
+    """Save a drafted lead into Gmail Drafts (never sends). A recipient is mandatory: when the lead has
+    no email, every configured source/API is checked first; if none yields an address the draft is
+    discarded instead of saving a blank-To draft."""
     row = db.get_lead(lead_id)
     if row is None:
         return False, f"lead {lead_id} not found"
@@ -269,9 +454,53 @@ def ensure_gmail_draft(lead_id: int, settings, db: Database) -> tuple[bool, str]
                        f"not saved to Gmail; regenerate or fix the draft first")
     if row["status"] == "gmail_draft" and row["gmail_draft_id"]:
         return True, f"already saved as Gmail DRAFT ({row['gmail_draft_id']})"
-    if row["contact_email"]:
-        return approve_lead(lead_id, settings, db)
-    return save_draft_without_recipient(lead_id, settings, db)
+    if not _usable_recipient(row["contact_email"], db) or str(row["verify_status"] or "") in ("invalid", "bounced"):
+        email, provider = find_recipient_email(lead_id, settings, db, gemini=gemini, enricher=enricher)
+        row = db.get_lead(lead_id)
+        if not email:
+            tried = format_attempts(row["finder_attempts"], limit=6) if row is not None else ""
+            return discard_draft_without_recipient(lead_id, settings, db, tried=tried)
+        if not _usable_recipient((row["contact_email"] if row is not None else ""), db):
+            db.update_lead(lead_id, contact_email=email, email_provider=provider)
+        log.info("ensure_gmail_draft: lead %s recipient found via %s: %s", lead_id, provider, email)
+    return approve_lead(lead_id, settings, db)
+
+
+def recover_recipientless_drafts(settings, db: Database, *, limit: int = 50, gemini=None,
+                                 enricher=None) -> dict:
+    """Fix or remove Gmail drafts that were saved with a blank To: (older runs).
+
+    For every gmail_draft lead without a recipient: check all sources/APIs. Found -> delete the blank
+    draft and recreate it with the recipient. Not found -> delete the blank draft and discard the draft.
+    """
+    out = {"checked": 0, "recreated": 0, "discarded": 0, "details": []}
+    rows = [r for r in db.list_leads(status="gmail_draft", limit=500)
+            if not _usable_recipient(r["contact_email"], db)]
+    for row in rows[:limit]:
+        lid = row["id"]
+        out["checked"] += 1
+        old_draft = str(row["gmail_draft_id"] or "")
+        email, provider = find_recipient_email(lid, settings, db, gemini=gemini, enricher=enricher)
+        if email:
+            if old_draft:
+                try:
+                    gmail.delete_draft(settings, old_draft)
+                except (Exception, SystemExit) as e:  # noqa: BLE001
+                    log.info("could not delete blank Gmail draft %s: %s", old_draft, type(e).__name__)
+            db.update_lead(lid, status="drafted", gmail_draft_id="", gmail_message_id="",
+                           gmail_thread_id="", sent_at="")
+            ok, msg = ensure_gmail_draft(lid, settings, db, gemini=gemini, enricher=enricher)
+            if ok:
+                out["recreated"] += 1
+                out["details"].append(f"#{lid} {row['company']}: recreated -> {email} ({provider})")
+            else:
+                out["discarded"] += 1
+                out["details"].append(f"#{lid} {row['company']}: could not recreate ({msg[:120]})")
+        else:
+            _ok, msg = discard_draft_without_recipient(lid, settings, db)
+            out["discarded"] += 1
+            out["details"].append(f"#{lid} {row['company']}: discarded — no email found")
+    return out
 
 
 def skip_lead(lead_id: int, db: Database) -> str:

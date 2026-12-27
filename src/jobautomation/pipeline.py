@@ -1431,7 +1431,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     lid = _persist(db, lead, existing_id)
     if lid and draft_auto and lead.status == STATUS_DRAFTED:
         from .review import ensure_gmail_draft
-        ensure_gmail_draft(lid, settings, db)
+        ensure_gmail_draft(lid, settings, db, gemini=gemini, enricher=enricher)
         row = db.get_lead(lid)
         if row is not None:
             lead.status = row["status"]
@@ -1724,12 +1724,13 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
         except Exception as e:  # noqa: BLE001
             log.info("backlog drafting skipped: %s", type(e).__name__)
 
-    # Auto-save ready drafts into Gmail Drafts (with role-matched PDF attached, NEVER sent) for night review
+    # Auto-save ready drafts into Gmail Drafts (with role-matched PDF attached, NEVER sent) for night review.
+    # A recipient email is mandatory: drafts without one are discarded (all sources/APIs are checked first).
     summary["gmail_drafts_created"] = 0
     if settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True):
         from .review import ensure_gmail_draft
         for row in db.list_leads(status=STATUS_DRAFTED, limit=max(20, settings.daily_draft_cap * 3)):
-            ok, _msg = ensure_gmail_draft(row["id"], settings, db)
+            ok, _msg = ensure_gmail_draft(row["id"], settings, db, gemini=gemini, enricher=enricher)
             if ok:
                 summary["gmail_drafts_created"] += 1
 

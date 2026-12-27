@@ -93,7 +93,9 @@ def test_ensure_gmail_draft_blank_recipient_creates_draft_only(settings, db, mon
     pdf = tmp_path / "ai-resume.pdf"
     pdf.write_bytes(b"%PDF-fake")
     settings.ai_resume_path = str(pdf)
+    # No contact_email on the row, but the posting text names a real address -> found before drafting
     lid = db.insert_lead(Lead(company="AlertCo", source="gmail-alert", role="Remote Backend Intern",
+                              raw_text="Remote Backend Intern. Apply: hr@alertco.in",
                               subject="AlertCo — Backend Intern", body="Hi,\nTest\nBhavesh Sabnani",
                               status="drafted", resume_track="ai", drafted_at=utcnow()))
     calls = []
@@ -103,19 +105,67 @@ def test_ensure_gmail_draft_blank_recipient_creates_draft_only(settings, db, mon
     monkeypatch.setattr(review.gmail, "send_or_draft", fake_sd)
     ok, msg = review.ensure_gmail_draft(lid, settings, db)
     assert ok and "DRAFT" in msg
-    assert calls == [("", str(pdf))]
+    assert calls == [("hr@alertco.in", str(pdf))]
     row = db.get_lead(lid)
     assert row["status"] == "gmail_draft" and row["gmail_draft_id"] == "draftXYZ"
+    assert row["contact_email"] == "hr@alertco.in"
 
 
-def test_save_draft_without_recipient_refuses_unexpected_send(settings, db, monkeypatch):
+def test_ensure_gmail_draft_without_any_recipient_discards_draft(settings, db, monkeypatch):
+    """No recipient anywhere (posting, site, careers, Hunter/Datagma/Snov/Tomba/SalesQL) -> draft discarded, never a blank-To draft."""
     settings.send_mode = "draft"
-    lid = db.insert_lead(Lead(company="X", subject="Title Case Subject", body="Hi\nBhavesh",
-                              status="drafted", resume_track="ai"))
+    lid = db.insert_lead(Lead(company="GhostCo", source="gmail-alert", role="Backend Intern",
+                              subject="GhostCo — Backend Intern", body="Hi,\nTest\nBhavesh Sabnani",
+                              status="drafted", resume_track="ai", drafted_at=utcnow()))
+    monkeypatch.setattr(review, "find_recipient_email", lambda *a, **k: ("", ""))
+    sent = []
+    monkeypatch.setattr(review.gmail, "send_or_draft", lambda *a, **k: sent.append(1) or {"mode": "draft", "id": "x"})
+    ok, msg = review.ensure_gmail_draft(lid, settings, db)
+    assert ok is False and "discarded" in msg.lower()
+    assert sent == []                      # no Gmail draft was created
+    row = db.get_lead(lid)
+    assert row["status"] == "rejected_hard"
+    assert row["subject"] == "" and row["body"] == "" and row["gmail_draft_id"] == ""
+    assert "no recipient email found" in row["last_error"]
+
+
+def test_discard_draft_without_recipient_deletes_existing_gmail_draft(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="BlankCo", subject="Title Case Subject", body="Hi\nBhavesh",
+                              status="gmail_draft", gmail_draft_id="blankDraft1", resume_track="ai"))
+    deleted = []
+    monkeypatch.setattr(review.gmail, "delete_draft", lambda s, did: deleted.append(did) or True)
+    ok, msg = review.discard_draft_without_recipient(lid, settings, db)
+    assert ok is False and "deleted" in msg
+    assert deleted == ["blankDraft1"]
+    row = db.get_lead(lid)
+    assert row["status"] == "rejected_hard" and row["gmail_draft_id"] == "" and row["subject"] == ""
+
+
+def test_recover_recipientless_drafts_recreates_or_discards(settings, db, monkeypatch):
+    settings.send_mode = "draft"
+    settings.ai_resume_path = ""
+    a = db.insert_lead(Lead(company="FoundCo", domain="foundco.in", subject="FoundCo — Intern", body="Hi\nBhavesh",
+                            status="gmail_draft", gmail_draft_id="blankA", resume_track="ai", attach_resume=0))
+    b = db.insert_lead(Lead(company="LostCo", domain="lostco.in", subject="LostCo — Intern", body="Hi\nBhavesh",
+                            status="gmail_draft", gmail_draft_id="blankB", resume_track="ai", attach_resume=0))
+    emails = {a: ("ada@foundco.in", "hunter"), b: ("", "")}
+    monkeypatch.setattr(review, "find_recipient_email", lambda lid, *args, **k: emails[lid])
+    deleted = []
+    monkeypatch.setattr(review.gmail, "delete_draft", lambda s, did: deleted.append(did) or True)
+    sent = []
     monkeypatch.setattr(review.gmail, "send_or_draft",
-                        lambda *a, **k: {"mode": "sent", "id": "m1"})
-    ok, msg = review.save_draft_without_recipient(lid, settings, db)
-    assert ok is False and "non-draft" in msg
+                        lambda s, **kw: sent.append(kw["to_addr"]) or {"mode": "draft", "id": "newA"})
+    out = review.recover_recipientless_drafts(settings, db)
+    assert out["checked"] == 2 and out["recreated"] == 1 and out["discarded"] == 1
+    assert sorted(deleted) == ["blankA", "blankB"]
+    assert sent == ["ada@foundco.in"]
+    ra, rb = db.get_lead(a), db.get_lead(b)
+    assert ra["status"] == "gmail_draft" and ra["contact_email"] == "ada@foundco.in" and ra["gmail_draft_id"] == "newA"
+    assert rb["status"] == "rejected_hard" and rb["gmail_draft_id"] == "" and rb["subject"] == ""
+
+
+def test_save_draft_without_recipient_is_gone():
+    assert not hasattr(review, "save_draft_without_recipient")
 
 
 # --------------------- 3) LinkedIn paste helpers ---------------------
@@ -201,13 +251,39 @@ def test_process_gmail_alert_lead_creates_gmail_draft_zero_finder(settings, db, 
             return {"work_mode": "remote", "pay_status": "paid", "remote_india_eligible": True,
                     "is_genuine": True, "confidence": 90, "role": "Backend Intern"}
     lead = Lead(company="OpenCo", source="gmail-alert", source_url="https://job.example/1",
-                role="Backend Intern", raw_text="Remote paid Backend Intern", lane="cold",
+                role="Backend Intern", raw_text="Remote paid Backend Intern. Apply: jobs@opencol.co", lane="cold",
                 application_link="https://job.example/1", pub_date=utcnow())
     st = autodraft.process_gmail_alert_lead(lead, settings, db, FakeGemini(), {}, manual_row={"dedupe_key": "dkx"})
     assert st == "gmail_draft"
-    assert len(sent_args) == 1 and sent_args[0]["to_addr"] == ""
+    assert len(sent_args) == 1 and sent_args[0]["to_addr"] == "jobs@opencol.co"
     assert sent_args[0]["attachment_path"] == settings.backend_resume_path
     assert db.kv_get("galert_processed:dkx", "") == "1"
+
+
+def test_process_gmail_alert_lead_discards_when_no_email_found(settings, db, monkeypatch):
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    import jobautomation.pipeline as pl
+    def fake_draft(lead, s, d, g, p):
+        lead.subject = "NoMailCo — Backend Intern"
+        lead.body = "Hi there,\nBody\nBhavesh Sabnani"
+        lead.status = "drafted"
+        lead.drafted_at = utcnow()
+        return lead
+    monkeypatch.setattr(pl, "_draft_for_lead", fake_draft)
+    monkeypatch.setattr(review, "find_recipient_email", lambda *a, **k: ("", ""))
+    sent = []
+    monkeypatch.setattr(review.gmail, "send_or_draft", lambda s, **kw: sent.append(kw) or {"mode": "draft", "id": "x"})
+    class FakeGemini:
+        def classify_lead(self, *a, **kw):
+            return {"work_mode": "remote", "pay_status": "paid", "remote_india_eligible": True,
+                    "is_genuine": True, "confidence": 90, "role": "Backend Intern"}
+    lead = Lead(company="NoMailCo", source="gmail-alert", source_url="https://job.example/2",
+                role="Backend Intern", raw_text="Remote paid Backend Intern", lane="cold",
+                application_link="https://job.example/2", pub_date=utcnow())
+    st = autodraft.process_gmail_alert_lead(lead, settings, db, FakeGemini(), {}, manual_row={"dedupe_key": "dkn"})
+    assert st.startswith("discarded_no_email")
+    assert sent == []   # nothing saved to Gmail without a recipient
 
 
 # --------------------- 5) Telegram link bot ---------------------
@@ -287,3 +363,180 @@ def test_maybe_run_scheduled_daily_runs_once_per_day(settings, db, monkeypatch):
     assert bot_mod.maybe_run_scheduled_daily(settings, db, now=datetime(2026, 12, 26, 20, 31)) is True
     assert bot_mod.maybe_run_scheduled_daily(settings, db, now=datetime(2026, 12, 26, 21, 15)) is False
     assert len(calls) == 1
+
+
+# --------------------- 6) Recipient lookup across all sources/APIs ---------------------
+def test_find_recipient_email_uses_provider_waterfall_and_persists(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="WaterfallCo", domain="waterfallco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern (no address in text)", status="drafted"))
+    import jobautomation.enrich as enr_mod
+    calls = []
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            calls.append("enrich")
+            lead.contact_email = "ada@waterfallco.in"
+            lead.email_provider = "hunter"
+            lead.email_verifier = "zerobounce"
+            lead.verify_status = "valid"
+            lead.verify_detail = "deliverable"
+            lead.finder_attempts = [{"provider": "hunter", "outcome": "accepted", "error_code_or_reason": ""}]
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "waterfallco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert calls == ["enrich"]
+    assert (email, provider) == ("ada@waterfallco.in", "hunter")
+    row = db.get_lead(lid)
+    assert row["contact_email"] == "ada@waterfallco.in" and row["verify_status"] == "valid"
+    assert row["email_provider"] == "hunter" and row["email_verifier"] == "zerobounce"
+    assert row["status"] == "drafted"      # lifecycle status untouched
+    assert "hunter" in (row["finder_attempts"] or "")
+
+
+def test_find_recipient_email_falls_back_to_extracted_candidates(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="CandCo", domain="candco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern", candidate_emails=["careers@candco.in"],
+                              status="drafted"))
+    import jobautomation.enrich as enr_mod
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "candco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert email == "careers@candco.in" and provider == "inline_candidate"
+    assert db.get_lead(lid)["contact_email"] == "careers@candco.in"
+
+
+def test_find_recipient_email_returns_empty_when_nothing_found(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="NothingCo", domain="nothingco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern", status="drafted"))
+    import jobautomation.enrich as enr_mod
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            lead.finder_attempts = [
+                {"provider": "hunter", "outcome": "miss", "error_code_or_reason": "no_email"},
+                {"provider": "snov", "outcome": "miss", "error_code_or_reason": "no_email"},
+            ]
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "nothingco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert email == "" and provider == ""
+    row = db.get_lead(lid)
+    assert row["contact_email"] == "" and "hunter" in (row["finder_attempts"] or "")
+
+
+# --------------------- 6) Recipient lookup across all sources/APIs ---------------------
+def test_find_recipient_email_uses_provider_waterfall_and_persists(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="WaterfallCo", domain="waterfallco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern (no address in text)", status="drafted"))
+    import jobautomation.enrich as enr_mod
+    calls = []
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            calls.append("enrich")
+            lead.contact_email = "ada@waterfallco.in"
+            lead.email_provider = "hunter"
+            lead.email_verifier = "zerobounce"
+            lead.verify_status = "valid"
+            lead.verify_detail = "deliverable"
+            lead.finder_attempts = [{"provider": "hunter", "outcome": "accepted", "error_code_or_reason": ""}]
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "waterfallco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert calls == ["enrich"]
+    assert (email, provider) == ("ada@waterfallco.in", "hunter")
+    row = db.get_lead(lid)
+    assert row["contact_email"] == "ada@waterfallco.in" and row["verify_status"] == "valid"
+    assert row["email_provider"] == "hunter" and row["email_verifier"] == "zerobounce"
+    assert row["status"] == "drafted"      # lifecycle status untouched
+    assert "hunter" in (row["finder_attempts"] or "")
+
+
+def test_find_recipient_email_falls_back_to_extracted_candidates(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="CandCo", domain="candco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern", candidate_emails=["careers@candco.in"],
+                              status="drafted"))
+    import jobautomation.enrich as enr_mod
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "candco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert email == "careers@candco.in" and provider == "inline_candidate"
+    assert db.get_lead(lid)["contact_email"] == "careers@candco.in"
+
+
+def test_find_recipient_email_returns_empty_when_nothing_found(settings, db, monkeypatch):
+    lid = db.insert_lead(Lead(company="NothingCo", domain="nothingco.in", source="gmail-alert",
+                              raw_text="Hiring Backend Intern", status="drafted"))
+    import jobautomation.enrich as enr_mod
+
+    class FakeEnricher:
+        def __init__(self, *a, **k):
+            pass
+
+        def enrich(self, lead):
+            lead.finder_attempts = [
+                {"provider": "hunter", "outcome": "miss", "error_code_or_reason": "no_email"},
+                {"provider": "snov", "outcome": "miss", "error_code_or_reason": "no_email"},
+            ]
+            return lead
+
+    monkeypatch.setattr(review, "_inline_recipient", lambda *a, **k: ("", ""))
+    monkeypatch.setattr(review, "_resolve_lead_domain", lambda *a, **k: "nothingco.in")
+    monkeypatch.setattr(enr_mod, "Enricher", FakeEnricher)
+    email, provider = review.find_recipient_email(lid, settings, db)
+    assert email == "" and provider == ""
+    row = db.get_lead(lid)
+    assert row["contact_email"] == "" and "hunter" in (row["finder_attempts"] or "")
+
+
+def test_alert_sender_addresses_are_never_used_as_recipient(settings, db):
+    lid = db.insert_lead(Lead(company="ZOVU", source="gmail-alert",
+                              raw_text="Your job alert for: Full Stack Developer Intern\n"
+                                       "From: Monster <alerts@mg.alerts-monster.com>\nApply here",
+                              subject="s", body="b", status="drafted"))
+    assert review._usable_recipient("alerts@mg.alerts-monster.com", db) == ""
+    assert review._usable_recipient("noreply@indeed.com", db) == ""
+    assert review._usable_recipient("jobalerts@naukri.com", db) == ""
+    email, provider = review._inline_recipient(Lead.from_row(db.get_lead(lid)), settings, db)
+    assert email == "" and provider == ""
+
+
+def test_gmail_send_or_draft_refuses_blank_recipient(settings):
+    with pytest.raises(ValueError):
+        gm.send_or_draft(settings, to_addr="", subject="s", body="b", attachment_path=None)

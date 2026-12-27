@@ -216,6 +216,9 @@ def _raw(msg: MIMEMultipart) -> str:
 def send_or_draft(settings, *, to_addr: str, subject: str, body: str, attachment_path: str | None,
                   thread_id: str = "", in_reply_to: str = "", references: str = "",
                   force_send: bool = False) -> dict:
+    if not (to_addr or "").strip():
+        # A draft/message without a To: address can never be sent — never create one.
+        raise ValueError("refusing to create/send a Gmail message without a recipient (To:) address")
     token = _access_token(settings)
     sender_email = _own_email(token) if getattr(settings, "sender_display_name", "") else ""
     msg = _build_mime(to_addr, subject, body, attachment_path, in_reply_to=in_reply_to,

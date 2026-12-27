@@ -291,6 +291,19 @@ def cmd_bot(args):
     run_bot(settings, db, max_cycles=1 if args.once else None)
 
 
+def cmd_clean_drafts(args):
+    """Recover/delete Gmail drafts that have no recipient: check all sources/APIs, recreate or discard."""
+    settings = load_settings()
+    db = _db(settings)
+    from .review import recover_recipientless_drafts
+    res = recover_recipientless_drafts(settings, db, limit=getattr(args, "limit", 50))
+    print(f"checked {res['checked']} draft(s) without a recipient: "
+          f"recreated {res['recreated']}, discarded {res['discarded']}")
+    for line in res.get("details") or []:
+        print(" ", line)
+    return 0
+
+
 def cmd_auto_drafts(args):
     """Run the auto-draft batch now (saves to Gmail Drafts, never sends)."""
     settings = load_settings()
@@ -301,6 +314,10 @@ def cmd_auto_drafts(args):
     print("\n=== auto-drafts summary ===")
     print(f"new Gmail drafts created: {res.get('gmail_drafts_created', 0)}")
     print(f"gmail_alert: {res.get('gmail_alert', {})}")
+    if res.get("recipientless_cleanup"):
+        rc = res["recipientless_cleanup"]
+        print(f"recipientless drafts cleaned: checked {rc.get('checked', 0)}, recreated {rc.get('recreated', 0)}, "
+              f"discarded {rc.get('discarded', 0)}")
     if res.get("error"):
         print(res["error"])
         return 1
@@ -1183,6 +1200,11 @@ def main(argv=None):
     p = sub.add_parser("draft-pending", help="draft any verified leads parked without a draft (e.g. missing key earlier)")
     p.add_argument("--limit", type=int, default=None)
     p.set_defaults(func=cmd_draft_pending)
+
+    p = sub.add_parser("clean-drafts",
+                       help="fix Gmail drafts saved without a recipient: find the email via all sources/APIs, recreate or discard")
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=cmd_clean_drafts)
 
     p = sub.add_parser("rescore", help="re-score un-drafted/pending leads with the balanced two-lane model (never touches drafted/sent/rejected)")
     p.add_argument("--dry-run", action="store_true", help="show before/after lane counts without writing")

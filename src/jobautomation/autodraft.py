@@ -286,12 +286,16 @@ def process_gmail_alert_lead(lead, settings, db: Database, gemini: GeminiClient,
     lead.status = STATUS_DRAFTED
     lid = _persist(db, lead)
     if lid:
-        ok, _msg = ensure_gmail_draft(lid, settings, db)
+        ok, _msg = ensure_gmail_draft(lid, settings, db, gemini=gemini)
         row = db.get_lead(lid)
         if row is not None:
             lead.status = row["status"]
         lead.id = lid
-        return lead.status if ok else f"draft_not_saved:{lead.status}"
+        if ok:
+            return lead.status
+        # No recipient email found anywhere -> the draft was discarded (never a blank-To Gmail draft)
+        return f"discarded_no_email:{lead.status}" if "no recipient email found" in str(
+            (row["last_error"] if row is not None else "") or "") else f"draft_not_saved:{lead.status}"
     return lead.status
 
 
@@ -440,6 +444,15 @@ def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
 
     before_ids = {r["id"] for r in db.list_leads(status="gmail_draft", limit=500)}
     out: dict = {"cold_summary": {}, "gmail_alert": {}}
+
+    # Older runs could save Gmail drafts with a blank To:. Check every source/API for the recipient and
+    # recreate the draft with it; if no address exists anywhere, delete the blank draft (never leave unsendable drafts).
+    try:
+        from .review import recover_recipientless_drafts
+        out["recipientless_cleanup"] = recover_recipientless_drafts(settings, db, limit=25)
+    except Exception as e:  # noqa: BLE001
+        log.info("recipientless draft cleanup skipped: %s", type(e).__name__)
+        out["recipientless_cleanup"] = {}
 
     if run_cold:
         from .pipeline import run_daily

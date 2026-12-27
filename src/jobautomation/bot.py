@@ -98,19 +98,19 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
                       + (f"\n\n{audit}" if audit else ""))
         return "review_blocked"
     if row is not None and row["status"] == "gmail_draft":
-        if not str(row["contact_email"] or "").strip():
-            who = str(row["contact_name"] or "").strip()
-            author = f"the post author ({who})" if who else "the post author"
-            send_msg(bot, f"📝 Draft saved in Gmail Drafts for {row['company']}, but I could not find an email address for "
-                          f"{author} or anyone at the company: the post has no email and no company website could be "
-                          f"confirmed. The draft has a blank To: — add the recipient in Gmail before sending.")
-            return "gmail_draft"
         # Compact one-line receipt only — never the full email text in Telegram
         send_msg(bot, compact_sent_line(row))
         audit = str(row["audit_summary"] or "").strip()
         if audit:
             send_msg(bot, audit)
         return "gmail_draft"
+    if row is not None and "no recipient email found" in str(row["last_error"] or ""):
+        who = str(row["contact_name"] or "").strip()
+        author = f" ({who})" if who else ""
+        send_msg(bot, f"🗑 Draft discarded for {row['company']} — no recipient email{author} was found after checking "
+                      f"the posting, company site, careers page and every finder API (Hunter, Datagma, Snov, Tomba, "
+                      f"SalesQL). A draft without a To: address can't be sent, so it was NOT saved to Gmail.")
+        return "discarded_no_email"
     if status == "duplicate" or (row is not None and row["status"] == "duplicate"):
         send_msg(bot, "ℹ️ Looks like we already contacted or drafted this company recently (company cooldown). Not creating a duplicate.")
         return "duplicate"

@@ -453,11 +453,15 @@ def test_report_draft_result_explains_missing_recipient(settings, db, monkeypatc
 
     monkeypatch.setattr(bot_mod, "send_msg", lambda b, t: b.sent.append(t))
     lid = db.insert_lead(Lead(company="Unknown company", source="linkedin", lane="paste",
-                              contact_name="Shubhashree M", contact_email="", subject="AI Intern",
-                              body="Hi team,\nBody\nBhavesh", status="gmail_draft", gmail_draft_id="d1",
+                              contact_name="Shubhashree M", contact_email="",
+                              status="rejected_hard",
+                              last_error="no recipient email found after checking the posting, company site, "
+                                         "careers page, Hunter, Datagma, Snov, Tomba, SalesQL and verification — "
+                                         "draft discarded (not saved to Gmail)",
                               resume_track="ai"))
     b = FakeBot()
-    bot_mod._report_draft_result(lid, "gmail_draft", "", settings, db, b)
+    st = bot_mod._report_draft_result(lid, "rejected_hard", "", settings, db, b)
     msg = "\n".join(b.sent)
-    assert "could not find an email address" in msg
-    assert "Shubhashree M" in msg and "blank To:" in msg
+    assert st == "discarded_no_email"
+    assert "Draft discarded" in msg and "no recipient email" in msg
+    assert "NOT saved to Gmail" in msg

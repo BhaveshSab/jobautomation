@@ -80,6 +80,7 @@ BLOCKED_DOMAINS = {
     "cutshort.io", "myinternships.in", "instahyre.com", "prepnplaced.com", "tryremote.com",
     "algora.io", "indeed.com", "indeed.co.in", "glassdoor.com", "ziprecruiter.com", "monster.com", "naukri.com",
     "internshala.com", "simplyhired.com", "dice.com", "jobs2careers.com",
+    "alerts-monster.com", "joveo.com", "foundit.in", "shine.com", "timesjobs.com", "hirect.in",
     # Social share / analytics / data-provider links in news articles (never the startup's site)
     "whatsapp.com", "wa.me", "t.me", "telegram.me", "telegram.org", "threads.net",
     "pinterest.com", "reddit.com", "quora.com", "thekredible.com", "tracxn.com",
