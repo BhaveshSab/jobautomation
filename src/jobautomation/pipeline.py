@@ -170,7 +170,10 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
             wm = "remote"
         rie = lead.remote_india_eligible
         if rie is None and not ai_classified:
-            geo_local = india_geo_local(text)
+            # A pasted post is judged on the post itself: the fetched careers page may list OTHER roles
+            # (e.g. a "USA only" co-founder role next to the India internship the user pasted).
+            geo_text = (_post_body(snippet) + " " + (lead.role or "")) if is_paste_like(lead.source) else text
+            geo_local = india_geo_local(geo_text)
             if geo_local is False:
                 rie = False
 
@@ -1052,6 +1055,36 @@ def _same_post_lead_id(db: Database, lead: Lead) -> int | None:
     return fuzzy_id
 
 
+_REUSABLE_POST_STATUSES = ("new", "rejected_hard", "rejected_score", "failed_fetch", "enriched")
+
+
+def _apply_careers_instructions(lead: Lead, settings) -> bool:
+    """A pasted job post often stops at the role block ("Apply for this role" is a button/mailto), so the
+    "How to apply" section (apply email, subject line, CV request, screening questions) is missing.
+    Fetch the company's careers page and read the application instructions from it before any policy check.
+    """
+    if (lead.source or "").strip().lower() != "paste" or not lead.domain:
+        return False
+    from .jobpost import application_instructions as _app_instr, needs_apply_lookup
+    if not needs_apply_lookup(_post_body(lead.raw_text)):
+        return False
+    careers_text = fetch_careers_page_text(lead.domain, settings, role_hint=lead.role)
+    if not careers_text:
+        return False
+    lead.raw_text = ((lead.raw_text or "").rstrip() + "\n\n--- careers page ---\n" + careers_text)[:16000]
+    from .textutil import extract_emails as _extract_emails
+    for e in _extract_emails(careers_text):
+        if e not in lead.candidate_emails:
+            lead.candidate_emails.append(e)
+    post_info = _app_instr(lead.raw_text)
+    apply_mail = str(post_info.get("apply_email") or "").strip()
+    if apply_mail and (post_info.get("is_email_apply") or post_info.get("asks_resume")) \
+            and apply_mail != (lead.contact_email or "").strip().lower():
+        lead.contact_email = apply_mail
+        lead.candidate_emails = [apply_mail] + [e for e in lead.candidate_emails if e != apply_mail]
+    return True
+
+
 def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enricher: Enricher,
                  profile: dict, *, skip_cap: bool = False, force: bool = False,
                  notify_fn=None) -> str:
@@ -1071,12 +1104,29 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
                 existing_id = _same_post_lead_id(db, lead)
             if existing_id is None:
                 return "duplicate"
+        elif is_paste_like(lead.source):
+            # Same post again after a rejected / failed / parked attempt (never contacted): reuse that row
+            # instead of piling up duplicate rows for the same posting.
+            cand = _same_post_lead_id(db, lead)
+            if cand is not None:
+                crow = db.get_lead(cand)
+                if crow is not None and (crow["status"] or "") in _REUSABLE_POST_STATUSES:
+                    existing_id = cand
+        if existing_id is not None:
             lead.id = existing_id
             old_row = db.get_lead(existing_id)
             stale_draft_id = str((old_row["gmail_draft_id"] if old_row is not None else "") or "")
             db.update_lead(existing_id, status=STATUS_NEW, gmail_draft_id="", gmail_message_id="",
                            gmail_thread_id="", subject="", body="", attach_resume=0, drafted_at="",
                            last_error="")
+
+    # Read the posting's own application instructions (careers page) before the policy gate: a pasted post
+    # that only says "Apply for this role" still names its apply email on the careers page.
+    if not force:
+        try:
+            _apply_careers_instructions(lead, settings)
+        except Exception as e:  # noqa: BLE001
+            log.info("careers-page instruction lookup skipped: %s", type(e).__name__)
 
     reasons = policy_violations(lead, settings) if not force else []
     av = age_violation(lead, settings) if not force else ""
@@ -1103,29 +1153,6 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             lead.last_error = "transient site fetch failure — retryable next run"
             _persist(db, lead, existing_id)
             return lead.status
-
-    # A pasted job post often stops at the role block ("Apply for this role" is a button/mailto), so the
-    # "How to apply" section (apply email, subject line, CV request, screening questions) is missing.
-    # Fetch the company's careers page and read the application instructions from it.
-    if (lead.source or "").strip().lower() == "paste" and lead.domain:
-        from .jobpost import application_instructions as _app_instr, needs_apply_lookup
-        if needs_apply_lookup(_post_body(lead.raw_text)):
-            careers_text = fetch_careers_page_text(lead.domain, settings, role_hint=lead.role)
-            if careers_text:
-                lead.raw_text = ((lead.raw_text or "").rstrip() + "\n\n--- careers page ---\n" + careers_text)[:16000]
-                from .textutil import extract_emails as _extract_emails
-                for e in _extract_emails(careers_text):
-                    if e not in lead.candidate_emails:
-                        lead.candidate_emails.append(e)
-                post_info = _app_instr(lead.raw_text)
-                apply_mail = str(post_info.get("apply_email") or "").strip()
-                if apply_mail and (post_info.get("is_email_apply") or post_info.get("asks_resume")) \
-                        and apply_mail != (lead.contact_email or "").strip().lower():
-                    lead.contact_email = apply_mail
-                    if apply_mail in lead.candidate_emails:
-                        lead.candidate_emails = [apply_mail] + [e for e in lead.candidate_emails if e != apply_mail]
-                    else:
-                        lead.candidate_emails = [apply_mail] + list(lead.candidate_emails)
 
     combined = f"{lead.raw_text[:5000]}\n\n{lead.site_text[:4500]}".strip()
     cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)

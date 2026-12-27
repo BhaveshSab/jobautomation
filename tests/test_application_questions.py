@@ -424,7 +424,7 @@ def test_process_lead_supero_paste_uses_careers_apply_email_subject_cv_and_answe
     from jobautomation.profile import load_profile
     from jobautomation.sources import collect_paste_text
 
-    settings.paste_require_email = False
+    settings.paste_require_email = True  # the pasted block has no email: the careers page must supply it before the gate
     settings.send_mode = "draft"
     settings.auto_gmail_drafts = True
     settings.reject_unpaid = True
@@ -463,3 +463,33 @@ def test_process_lead_supero_paste_uses_careers_apply_email_subject_cv_and_answe
     for q in EXPECTED_QUESTIONS:
         assert q in prompt
     assert "--- careers page ---" in row["raw_text"]
+
+
+def test_process_lead_reuses_rejected_same_post_row_instead_of_inserting_a_duplicate(settings, db, monkeypatch):
+    from jobautomation import pipeline as pl, review
+    from jobautomation.enrich import Enricher
+    from jobautomation.profile import load_profile
+    from jobautomation.sources import collect_paste_text
+
+    settings.paste_require_email = True
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    old_id = db.insert_lead(Lead(company="Supero", domain="supero.dev", company_domain="supero.dev", source="paste",
+                                 role="Software Engineering Intern, Full-stack & AI", raw_text=SUPERO_PASTE,
+                                 status="rejected_hard", last_error="post contains no email address"))
+    gem = _SuperoGemini()
+    monkeypatch.setattr(pl, "fetch_site_text_detailed",
+                        lambda target, s, **kw: ("Supero is the production backend platform for AI-built applications.",
+                                                 {"ok": True, "transient": False, "emails": []}))
+    monkeypatch.setattr(pl, "fetch_careers_page_text", lambda domain, s, **kw: SUPERO_CAREERS_TEXT)
+    monkeypatch.setattr(Enricher, "_verify_with_meta", lambda self, email: ("valid", "test:valid", "zerobounce"))
+    monkeypatch.setattr(review.gmail, "send_or_draft",
+                        lambda s, **kw: {"mode": "draft", "id": "gd2", "message_id": "m2", "threadId": "t2"})
+    lead, _ = collect_paste_text(SUPERO_PASTE)
+    enr = Enricher(settings, db, gemini=gem)
+    st = pl.process_lead(lead, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None)
+    assert st == "gmail_draft"
+    rows = db.find_leads_by_domain("supero.dev")
+    assert len(rows) == 1 and rows[0]["id"] == old_id
+    row = db.get_lead(old_id)
+    assert row["contact_email"] == "info@supero.dev" and row["status"] == "gmail_draft"
