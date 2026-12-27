@@ -398,11 +398,41 @@ def test_repasting_same_post_regenerates_instead_of_duplicate(settings, db, monk
     assert row["gmail_draft_id"] == "gd1"
     assert captured[0]["to_addr"] == "careers@magdox.io"
 
-    # A DIFFERENT post at the same company is still a duplicate (cooldown respected)
-    other_post = MAGDOX_POST.replace("Build features and fix bugs in our Go and PostgreSQL backend",
-                                     "Own the Go backend services and PostgreSQL schema")
+    # A DIFFERENT role at the same company is still a duplicate (cooldown respected)
+    other_post = ("Marketing Intern (Remote)\n"
+                  "Help grow our content and social channels for FDIE. Remote in India, 3 months. "
+                  "Apply by emailing careers@magdox.io with your portfolio.")
     lead2, _ = collect_paste_text(other_post)
     assert pl.process_lead(lead2, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None) == "duplicate"
+
+
+def test_repasting_post_with_extra_footer_regenerates_old_placeholder_lead(settings, db, monkeypatch):
+    """Re-copying the post from the site adds footer/privacy text; it must still count as the same post
+    (the pre-fix row stored role='Remote internship (post)' and company as the job title)."""
+    from jobautomation import pipeline as pl
+    from jobautomation.models import Lead as L
+    from jobautomation.profile import load_profile
+    from jobautomation.sources import collect_paste_text
+
+    old_id = db.insert_lead(L(company="Software Engineer Intern (Full Stack)", domain="magdox.io",
+                              company_domain="magdox.io", source="paste", role="Remote internship (post)",
+                              raw_text=MAGDOX_POST, contact_email="careers@magdox.io", subject="Old subject",
+                              body="old body", status="gmail_draft", gmail_draft_id="oldDraft",
+                              attach_resume=0, resume_track="backend"))
+    recopied = (MAGDOX_POST + "\n\nWe keep your application and keep it for 12 months after our last contact. "
+                "See the Privacy Policy.\nhttps://magdox.io/privacy-policy")
+    lead, _ = collect_paste_text(recopied)
+    assert lead.company == "MAGDOX" and lead.role == "Software Engineer Intern (Full Stack)"
+    db_ref[0] = db
+    gem, enr, captured = _wire_magdox(settings, monkeypatch)
+    st = pl.process_lead(lead, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None)
+    assert st == "gmail_draft"
+    rows = db.find_leads_by_domain("magdox.io")
+    assert len(rows) == 1 and rows[0]["id"] == old_id
+    row = db.get_lead(old_id)
+    assert row["company"] == "MAGDOX" and row["attach_resume"] == 1
+    assert "My CV is attached" in row["body"]
+    assert captured[0]["to_addr"] == "careers@magdox.io"
 
 
 def test_report_draft_result_explains_missing_recipient(settings, db, monkeypatch):

@@ -911,6 +911,10 @@ def _apply_classification(lead: Lead, cls: dict) -> None:
 
 
 # ----------------------- single-lead pipeline (manual paste / add-url / process_lead) -----------------------
+_ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role", "unknown company"}
+_WORD_RE = re.compile(r"[a-z0-9+#]{2,}")
+
+
 def _post_signature(text: str) -> str:
     t = (text or "").split("--- site ---")[0]
     t = re.sub(r"\s+", " ", t).strip().lower()
@@ -919,8 +923,22 @@ def _post_signature(text: str) -> str:
     return hashlib.sha1(t[:6000].encode("utf-8", "ignore")).hexdigest()
 
 
+def _post_tokens(text: str) -> set[str]:
+    t = (text or "").split("--- site ---")[0].lower()
+    return set(_WORD_RE.findall(t))
+
+
+def _norm_role(role: str) -> str:
+    r = re.sub(r"\s+", " ", (role or "")).strip().lower()
+    return "" if r in _ROLE_PLACEHOLDERS else r
+
+
 def _same_post_lead_id(db: Database, lead: Lead) -> int | None:
-    """Existing lead row created from the same user-supplied post (same URL or same post text)."""
+    """Existing lead row created from the same user-supplied post.
+
+    Matches the same URL, the exact same post text, or (when the user re-copies the post from the page with
+    extra footer/privacy text or slight edits) the same company + a high word overlap with the earlier post.
+    """
     url = (lead.source_url or "").strip()
     if url:
         row = db.find_by_source_url(url)
@@ -928,16 +946,31 @@ def _same_post_lead_id(db: Database, lead: Lead) -> int | None:
             return int(row["id"])
     dom = lead.company_domain or lead.domain
     sig = _post_signature(lead.raw_text)
-    if not dom or not sig:
+    new_tokens = _post_tokens(lead.raw_text)
+    new_role = _norm_role(lead.role)
+    if not dom or not new_tokens:
         return None
     try:
         rows = db.find_leads_by_domain(dom, limit=20)
     except Exception:  # noqa: BLE001
         return None
+    fuzzy_id = None
     for row in rows:
-        if (row["source"] or "") in ("paste", "linkedin") and _post_signature(row["raw_text"] or "") == sig:
+        if (row["source"] or "") not in ("paste", "linkedin"):
+            continue
+        rraw = row["raw_text"] or ""
+        if sig and _post_signature(rraw) == sig:
             return int(row["id"])
-    return None
+        r_role = _norm_role(row["role"] or "")
+        if new_role and r_role and new_role != r_role:
+            continue  # clearly a different role at the same company
+        r_tokens = _post_tokens(rraw)
+        if not r_tokens:
+            continue
+        overlap = len(new_tokens & r_tokens) / max(1, min(len(new_tokens), len(r_tokens)))
+        if overlap >= 0.5 and fuzzy_id is None:
+            fuzzy_id = int(row["id"])
+    return fuzzy_id
 
 
 def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enricher: Enricher,
