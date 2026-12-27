@@ -145,14 +145,14 @@ SUPERO_GOOD_BODY = (
     "isolation, permissions, audit trails and rollback for every app. Those are the parts that break under real "
     "users, and each gap becomes the team's to find and fix. A shared platform gets them right once.\n\n"
     "4a. I'd bring a habit of testing the unhappy path. I'm a 3rd-year Electrical Engineering student at Punjab "
-    "Engineering College, not a final-year CS or IT student, so I don't meet that requirement as written, and I'd "
-    "rather say so up front. I can confirm my 6-month remote availability once we chat.\n\n"
-    "4b. In AssetFlow, I built a NestJS and PostgreSQL ERP for asset allocation and deployed it with Terraform on "
-    "AWS EC2, with 451 automated checks and a row-verified S3 restore in 14 seconds. Other projects are on my "
+    "Engineering College, not a final-year CS or IT student, so I don't meet that requirement as written. I'm "
+    "available full-time for 6 months, remote, in India time.\n\n"
+    "4b. In VendorBridge, I built a Node.js and Express 5 ERP on PostgreSQL and Prisma with a row-locked append-only "
+    "double-entry ledger, signed Stripe webhook settlement and 692 automated checks. Other projects are on my "
     "GitHub profile: https://github.com/BhaveshSab.\n\n"
-    "4c. AssetFlow taught me that a restore isn't proven until the rows are compared, not just the backup file.\n\n"
-    "AssetFlow repo and demo: https://github.com/BhaveshSab/assetflow "
-    "(Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)\n\n"
+    "4c. VendorBridge taught me to snapshot what was reviewed. Approval stores a versioned quotation snapshot, and "
+    "the PO and invoice steps re-validate live rows against it, so pricing changed after review fails with a 409.\n\n"
+    "VendorBridge repo and demo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here)\n\n"
     "My CV is attached.\n\n"
     "Thanks,\nBhavesh Sabnani"
 )
@@ -173,10 +173,11 @@ SUPERO_GOOD_ANSWERS = [
                "break under real users, and each gap becomes the team's to find and fix. A shared platform gets "
                "them right once."},
     {"question": EXPECTED_QUESTIONS[3],
-     "answer": "I'd bring a habit of testing the unhappy path. In AssetFlow, I built a NestJS and PostgreSQL ERP "
-               "for asset allocation and deployed it with Terraform on AWS EC2, with 451 automated checks and a "
-               "row-verified S3 restore in 14 seconds. AssetFlow taught me that a restore isn't proven until the "
-               "rows are compared, not just the backup file."},
+     "answer": "I'd bring a habit of testing the unhappy path. In VendorBridge, I built a Node.js and Express 5 ERP "
+               "on PostgreSQL and Prisma with a row-locked append-only double-entry ledger, signed Stripe webhook "
+               "settlement and 692 automated checks. VendorBridge taught me that a ledger invariant belongs in the "
+               "database: two managers could approve the same request at once, so the decision is a row lock plus a "
+               "status-guarded update."},
 ]
 
 

@@ -927,3 +927,26 @@ def test_weekly_availability_uses_profile_value():
     assert a.action == "fill" and a.value == "40 hours/week"
     a2 = _pass1_structured(make_field("f-wk2", "Weekly Availability"), PROFILE["autofill"], "")
     assert a2.action == "skip" and a2.needs_human
+
+
+def test_playwright_driver_env_strips_ide_node_hooks_and_restores_them(monkeypatch):
+    """A parent IDE/agent shell can inject NODE_OPTIONS / CODEBUDDY_* shims that make the
+    Playwright node driver exit at startup ("Connection closed while reading from the driver")."""
+    import os
+    from pathlib import Path
+    from jobautomation.autofill import browser as afbrowser
+
+    monkeypatch.setenv("NODE_OPTIONS", "--require=C:/some/shim.cjs")
+    monkeypatch.setenv("CODEBUDDY_SESSION_ID", "sess-1")
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "sess-2")
+    monkeypatch.setenv("UNRELATED_VAR", "keep-me")
+    with afbrowser._clean_driver_env():
+        assert "NODE_OPTIONS" not in os.environ
+        assert "CODEBUDDY_SESSION_ID" not in os.environ
+        assert "CLAUDE_SESSION_ID" not in os.environ
+        assert os.environ.get("UNRELATED_VAR") == "keep-me"
+    assert os.environ.get("NODE_OPTIONS") == "--require=C:/some/shim.cjs"
+    assert os.environ.get("CODEBUDDY_SESSION_ID") == "sess-1"
+    # the launcher also clears the hooks before starting the daemon
+    cmd = Path("JobAutoTelegramBot.cmd").read_text(encoding="utf-8")
+    assert 'set "NODE_OPTIONS="' in cmd and 'set "CODEBUDDY_SESSION_ID="' in cmd

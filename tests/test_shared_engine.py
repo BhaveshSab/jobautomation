@@ -44,7 +44,7 @@ BAD_EMAIL = (
     "4b. I built one thing I can share: a small expense-splitting app for my hostel with React and JSON files. "
     "You can also review my code here: https://github.com/BhaveshSab\n\n"
     "In CueBolt I worked on a computer-use project with concurrent loops, and the code is at "
-    "https://github.com/BhaveshSab/auditlens. My other project shipped 692 automated checks across 8 suites.\n\n"
+    "https://github.com/BhaveshSab/auditlens. My other project shipped 900 automated checks across 8 suites.\n\n"
     "Best,\nBhavesh S."
 )
 
@@ -117,11 +117,11 @@ def test_supero_bad_email_fixture_is_caught_by_shared_linter():
     assert "HOMEPAGE_PARAPHRASE" in soft
     assert "MISSED_JD_ADVANTAGE" in soft
     assert "DOCS_NOT_READ_NOTICE" in aud.review_codes
-    # missing sub-parts are exactly 1b and 4c; the unverified metric is 692
+    # missing sub-parts are exactly 1b and 4c; the unverified metric is the invented 900
     assert aud.coverage["missing"] == ["1b", "4c"]
     assert aud.coverage["complete"] is False
     msgs = "\n".join(e.message for e in aud.errors)
-    assert "'692'" in msgs and "needs_confirmation" in msgs
+    assert "'900'" in msgs and "unverified number" in msgs
     assert "APPLY_CHANNEL_WARNING" in [w["code"] for w in posting["warnings"]]
     assert aud.needs_human and aud.review_blocked
 
@@ -148,16 +148,26 @@ def test_supero_good_rewrite_has_zero_hard_errors_and_complete_coverage():
 # ---------------------------------------------------------------------------
 
 def test_unverified_lessons_never_invented_and_lesson_box_needs_human():
-    _profile, facts, raw, _posting, _rm = _supero_context()
+    import copy
+    profile = copy.deepcopy(load_profile())
+    for b in (profile.get("autofill") or {}).get("project_proof_bank", {}).values():
+        for lesson in b.get("lessons_learned") or []:
+            lesson["verified"] = False
+    facts = qa_writer.load_facts(profile)
     for name in facts.project_names():
         for lesson in facts.project(name).get("lessons_learned") or []:
-            assert lesson.get("verified") is False  # none confirmed yet -> nothing writable
+            assert lesson.get("verified") is False  # unconfirmed lessons -> nothing writable
+    raw = SUPERO_PASTE + "\n\n--- careers page ---\n" + SUPERO_CAREERS_TEXT
     llm = _FakeLLM("I learned that tests matter.")
     res = qa_writer.write_answer(llm, "What did you learn from building AssetFlow?", facts=facts,
                                  jd_excerpt=raw, job_title=ROLE)
     assert res["needs_human"] is True and res["text"] == ""
     assert any("lessons_learned" in w for w in res["warnings"])
     assert llm.prompts == []                                  # the LLM is never even asked to invent a lesson
+    # the real profile now carries candidate-confirmed lessons, so the same box can be answered
+    real = qa_writer.load_facts(load_profile())
+    lessons = [l for n in real.project_names() for l in (real.project(n).get("lessons_learned") or [])]
+    assert lessons and all(l.get("verified") is True for l in lessons)
 
 
 def test_docs_fetch_failure_is_flagged_and_prompt_injection_is_stripped():
@@ -270,10 +280,21 @@ def test_telegram_receipt_warns_when_draft_is_review_blocked(settings, db):
 
 
 def test_doctor_reports_profile_evidence_gaps():
-    gaps = role_matcher.profile_evidence_gaps(load_profile())
-    text = "\n".join(gaps)
-    assert "VendorBridge: github_url missing" in text
-    assert "692" in text and "needs confirmation" in text
+    # candidate confirmed VendorBridge repo URL, 692 checks, all lessons and 6-month remote availability
+    assert role_matcher.profile_evidence_gaps(load_profile()) == []
+    # an unconfirmed profile still reports every gap the doctor must surface
+    text = "\n".join(role_matcher.profile_evidence_gaps({
+        "candidate_context": {"degree_status": "x", "university": "y", "is_final_year": False, "is_cs_it_major": False,
+                              "work_mode": "remote", "timezone": "z", "full_time_availability_note": None,
+                              "workflow_tools": ["Claude Code"]},
+        "autofill": {"project_proof_bank": {"P": {
+            "github_url": None, "github_url_status": "needs_confirmation",
+            "canonical_metrics": [{"value": "692", "unit": "checks", "source": "resume (needs confirmation)",
+                                   "verification": "needs_confirmation"}],
+            "lessons_learned": [{"text": "x", "verified": False}]}}},
+    }))
+    assert "P: github_url missing" in text
+    assert "692 checks needs confirmation" in text
     assert "lessons_learned not verified" in text
     assert "full_time_availability_note is null" in text
     # a fully confirmed profile reports no gaps
@@ -316,7 +337,9 @@ def test_frontend_domains_pairing_and_evidence_are_present():
     for name, b in bank.items():
         for line in b.get("evidence_lines") or []:
             assert f"- {line}" in profile["resume_facts"], (name, line)
-    assert "kagnus" not in profile["resume_facts"].lower()
+    # the exact VendorBridge repo URL is the only place the old employer slug may appear in resume_facts
+    masked = profile["resume_facts"].replace("https://github.com/BhaveshSab/VendorBridge-kagnus", "")
+    assert "kagnus" not in masked.lower()
 
 
 def test_frontend_jd_matches_vendor_bridge_and_assetflow_with_advantage():
@@ -325,9 +348,10 @@ def test_frontend_jd_matches_vendor_bridge_and_assetflow_with_advantage():
     assert any("React/TypeScript UI" in a for a in rm["advantages"])
     assert rm["scores"]["VendorBridge"] >= rm["scores"]["AuditLens"]
     assert rm["scores"]["AssetFlow"] >= rm["scores"]["AuditLens"]
-    # featured project must be linkable (VendorBridge has no confirmed github_url yet -> AssetFlow leads)
-    assert rm["featured_project"] == "AssetFlow"
-    assert rm["github_urls"]["VendorBridge"] == "" and rm["github_urls"]["AssetFlow"].endswith("/assetflow")
+    # featured project must be linkable: VendorBridge's confirmed repo URL now makes it the frontend lead
+    assert rm["featured_project"] == "VendorBridge"
+    assert rm["github_urls"]["VendorBridge"].endswith("/VendorBridge-kagnus")
+    assert rm["github_urls"]["AssetFlow"].endswith("/assetflow")
 
 
 def test_relevance_selection_picks_matching_lines_per_posting():
@@ -343,15 +367,17 @@ def test_relevance_selection_picks_matching_lines_per_posting():
     for name, lines in front.items():
         assert len(lines) <= 4
         assert all(l in bank[name]["evidence_lines"] for l in lines)
-    # 692 (needs_confirmation) is never offered to the writer as an evidence line
-    assert "692" not in "\n".join(bank["VendorBridge"]["evidence_lines"])
+    # 692 is confirmed against the latest resume PDFs and is now offered as a verified evidence line
+    assert "692 automated checks" in "\n".join(bank["VendorBridge"]["evidence_lines"])
+    m692 = [m for m in bank["VendorBridge"]["canonical_metrics"] if m["value"] == "692"][0]
+    assert not m692.get("verification") and "confirmed" in m692["source"].lower()
 
 
 def test_resume_facts_for_posting_keeps_headers_and_narrows_bullets():
     profile = load_profile()
     selected = role_matcher.resume_facts_for_posting(profile, FRONTEND_JD, per_project=4)
     assert "- AssetFlow — https://github.com/BhaveshSab/assetflow" in selected
-    assert "- VendorBridge — https://github.com/BhaveshSab" in selected
+    assert "- VendorBridge — https://github.com/BhaveshSab/VendorBridge-kagnus" in selected
     assert "https://bhaveshsab.github.io/auditlens/demo/" in selected       # URLs never touched
     assert "Smart Energy Monitor" in selected                                # non-proof-bank projects untouched
     assert "17 React.lazy views" in selected
@@ -378,4 +404,5 @@ def test_draft_prompt_uses_relevance_selected_lines_and_project_block_has_them(s
     assert any("17 React.lazy views" in l for l in block["verified_lines_selected"])
     assert all(not m.get("unconfirmed") for m in block["canonical_metrics"])
     vb_block = json.loads(qa_writer._project_block(facts, "VendorBridge", jd_text=FRONTEND_JD))
-    assert "692" not in [m["value"] for m in vb_block["canonical_metrics"]]   # unconfirmed metric never offered
+    assert "692" in [m["value"] for m in vb_block["canonical_metrics"]]   # confirmed metric is offered
+    assert all(not m.get("unconfirmed") for m in vb_block["canonical_metrics"])

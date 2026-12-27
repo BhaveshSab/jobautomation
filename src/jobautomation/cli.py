@@ -928,11 +928,31 @@ def cmd_doctor(args):
         except Exception:
             check("Playwright installed (pip install -e '.[autofill]')", False,
                   "pip install -e '.[autofill]' && python -m playwright install chromium", required=False)
-        chrome_ok = bool(shutil.which("google-chrome") or shutil.which("chrome")
-                         or shutil.which("chromium") or shutil.which("chromium-browser"))
+        _ch = (afcfg.chrome_channel or "").strip().lower()
+        _bin_ok = False
+        if not _ch:
+            _bin_ok = True   # bundled Playwright Chromium
+        elif _ch in ("msedge", "edge"):
+            _cands = [Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                      / "Microsoft/Edge/Application/msedge.exe",
+                      Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                      / "Microsoft/Edge/Application/msedge.exe",
+                      Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Edge/Application/msedge.exe"]
+            _bin_ok = any(p.exists() for p in _cands) or bool(shutil.which("msedge"))
+        elif _ch == "chrome":
+            _cands = [Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+                      / "Google/Chrome/Application/chrome.exe",
+                      Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                      / "Google/Chrome/Application/chrome.exe",
+                      Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe"]
+            _bin_ok = any(p.exists() for p in _cands) or bool(shutil.which("google-chrome") or shutil.which("chrome"))
+        else:
+            _bin_ok = bool(shutil.which("google-chrome") or shutil.which("chrome")
+                           or shutil.which("chromium") or shutil.which("chromium-browser"))
         check(f"Chrome/Chromium binary found (AUTOFILL_CHROME_CHANNEL={afcfg.chrome_channel or 'bundled'})",
-              chrome_ok or not afcfg.chrome_channel,
-              "install Google Chrome or set AUTOFILL_CHROME_CHANNEL='' for Playwright's bundled Chromium", required=False)
+              _bin_ok,
+              "install Google Chrome / Edge or set AUTOFILL_CHROME_CHANNEL='' for Playwright's bundled Chromium",
+              required=False)
         pd = Path(afcfg.profile_dir)
         check(f"AUTOFILL_PROFILE_DIR usable ({afcfg.profile_dir})", pd.exists() or pd.parent.exists(),
               "point AUTOFILL_PROFILE_DIR at a writable directory", required=False)

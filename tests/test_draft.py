@@ -39,6 +39,19 @@ def test_placeholder_detection():
     assert not has_placeholder("Hey Ada, VendorBridge has 692 checks")
 
 
+def test_vendor_bridge_repo_url_is_allowed_but_kagnus_elsewhere_is_banned():
+    body = GOOD["body"].replace("AssetFlow: https://github.com/BhaveshSab/assetflow",
+                                "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus")
+    assert "https://github.com/BhaveshSab/VendorBridge-kagnus" in body
+    assert contains_banned_phrase(body) is None
+    out = validate_draft(dict(GOOD, body=body))
+    assert out["body"].endswith("Bhavesh")
+    # the company word anywhere outside the exact repo URL is still rejected
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=body + "\nI interned at Kagnus."))
+    assert contains_banned_phrase("Previously interned at Kagnus") == "kagnus"
+
+
 def test_validate_draft_accepts_good():
     out = validate_draft(dict(GOOD))
     assert out["fit"] == "backend" and out["resume_track"] == "backend"
@@ -148,14 +161,18 @@ def test_validate_draft_accepts_clean_filled_body():
 
 
 def test_profile_and_prompt_never_mention_kagnus():
+    import re
     import yaml
     from pathlib import Path
     prof_text = Path("config/profile.yaml").read_text(encoding="utf-8")
     prof = yaml.safe_load(prof_text)
-    # Entire cold-outreach profile config is 100% free of Kagnus and the old URL
-    assert "kagnus" not in prof_text.lower()
-    assert "internship capstone" not in prof_text.lower()
-    assert "vendor-bridge-kagnus" not in prof_text.lower()
+    # The exact VendorBridge repo URL is the ONLY allowed place the old employer slug may appear.
+    repo = "https://github.com/BhaveshSab/VendorBridge-kagnus"
+    assert repo in prof_text
+    masked = re.sub(r"https?://(?:www\.)?github\.com/BhaveshSab/VendorBridge-kagnus/?", " ", prof_text, flags=re.I)
+    assert "kagnus" not in masked.lower()
+    assert "internship capstone" not in masked.lower()
+    assert "vendor-bridge-kagnus.vercel.app" not in masked.lower()
     assert "prior_internship" not in prof
 
 

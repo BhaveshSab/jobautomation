@@ -82,7 +82,8 @@ def parse_json_loose(text: str) -> dict | None:
 
 
 def contains_banned_phrase(body: str) -> str | None:
-    t = (body or "").lower()
+    # VendorBridge's exact repo URL contains the old employer slug; it is the one allowed place for it.
+    t = re.sub(r"https?://(?:www\.)?github\.com/bhaveshsab/vendorbridge-kagnus/?", " ", (body or "").lower())
     for p in BANNED_PHRASES:
         if p in t:
             return p

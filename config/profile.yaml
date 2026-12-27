@@ -9,6 +9,7 @@ candidate:
   college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (UTC+05:30)"
   links:
     - "https://github.com/BhaveshSab"
+    - "https://github.com/BhaveshSab/VendorBridge-kagnus"
     - "https://github.com/BhaveshSab/assetflow"
     - "https://github.com/BhaveshSab/auditlens"
     - "https://github.com/BhaveshSab/cuebolt"
@@ -31,7 +32,7 @@ candidate_context:
   is_cs_it_major: false
   work_mode: "remote"
   timezone: "Asia/Kolkata (UTC+05:30)"
-  full_time_availability_note: null   # e.g. "available full-time for 6 months from Jan 2027" — null = confirm in chat
+  full_time_availability_note: "available full-time for 6 months, remote (India time)"   # confirmed by candidate 2026-12-27
   workflow_tools:
     - "Claude Code"
     - "Playwright"
@@ -50,7 +51,7 @@ resume_facts: |
   VERIFIED PROJECTS & EXACT URLS (GitHub links only in outreach mail — never live/deployed links):
   Each project lists atomic verified lines (mechanism, metric, stack, failure mode). For every startup / careers
   page / LinkedIn post, pick the 1-2 lines per project that match the post; never write anything not listed here.
-  - VendorBridge — https://github.com/BhaveshSab (GitHub profile; demo video available here)
+  - VendorBridge — https://github.com/BhaveshSab/VendorBridge-kagnus (demo video available here)
     (Best for: Node/Express, React/TypeScript UI, Postgres, Redis, transactional integrity, fintech/B2B SaaS, full-stack.)
     - Node.js 22 + Express 5 + PostgreSQL/Prisma + React 19 accounts-payable ERP on a 25-model schema with 66 REST endpoints.
     - Append-only double-entry ledger: postings are row-locked with SELECT ... FOR UPDATE so concurrent payments can't corrupt balances.
@@ -58,7 +59,7 @@ resume_facts: |
     - Money is stored in fixed-point DECIMAL money columns guarded by 17 triggers and 37 CHECK constraints.
     - httpOnly JWT auth, vendor-scoped RBAC and Redis rate limiting.
     - React 19 single-page app with 23 routes and route-level code splitting.
-    - Automated checks across 8 suites, including 76-check and 106-check Chromium end-to-end suites.
+    - 692 automated checks across 8 suites cover the Zod-validated Node.js/Express API, including 76-check and 106-check Chromium end-to-end suites.
     - Deployed on Vercel + Neon PostgreSQL + Upstash Redis with 15 Prisma migrations.
     - Multi-tenant B2B workflows with Zod request validation.
   - AssetFlow — https://github.com/BhaveshSab/assetflow (demo video available here: https://bhaveshsab.github.io/assetflow/demo/)
@@ -115,7 +116,7 @@ templates: |
   - Open with ONE concrete product/docs/GitHub/founder detail from <target_data>; mention the round casually in 2-4 words ("after the seed round", "post-seed").
   - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to engineering problem + 2 matched projects (lead 25-35 words + second 12-20 words), DROP the Week-1 task line completely. Body 80-115 words (ceiling 125).
   - Default (product/docs detail available): 2 matched projects + grounded humble Week-1 line ("Happy to take something scoped like <task tied to their docs> off your plate as a remote intern."). Body 95-140 words (ceiling 150).
-  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). GitHub links ONLY (never live links like bhaveshsabnani.tech or *.vercel.app): 2-3 distinct verified URLs = matched project GitHub link + GitHub profile https://github.com/BhaveshSab (+ optional GitHub Pages demo link), and always include the exact phrase "Demo video available here" next to the project link (if the lead project is VendorBridge, use https://github.com/BhaveshSab as its project link and the second project's GitHub repo as the second URL).
+  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). GitHub links ONLY (never live links like bhaveshsabnani.tech or *.vercel.app): 2-3 distinct verified URLs = matched project GitHub link + GitHub profile https://github.com/BhaveshSab (+ optional GitHub Pages demo link), and always include the exact phrase "Demo video available here" next to the project link (VendorBridge's project link is its exact repo https://github.com/BhaveshSab/VendorBridge-kagnus; never the bare profile URL as a project link).
 
   --- TEMPLATE 2: Product Hunt / Show HN Launch (launch lane) ---
   Cold lane mode: product_launch. Open with a specific feature/stack detail from their launch/docs inside <target_data>.
@@ -146,7 +147,8 @@ routing_rules: |
      - "frontend": frontend / React / TypeScript UI roles
   2. NEVER mention any prior internship employer or capstone labels. Present VendorBridge purely as a shipped engineering project.
   3. Use ONLY GitHub URLs below in outreach mail (never live/deployed links such as bhaveshsabnani.tech or *.vercel.app), and always write "Demo video available here" next to the project/GitHub link:
-     - https://github.com/BhaveshSab (GitHub profile; VendorBridge + all demo videos)
+     - https://github.com/BhaveshSab/VendorBridge-kagnus (VendorBridge)
+     - https://github.com/BhaveshSab (GitHub profile; all demo videos)
      - https://github.com/BhaveshSab/assetflow (AssetFlow)
      - https://github.com/BhaveshSab/auditlens (AuditLens)
      - https://github.com/BhaveshSab/cuebolt (Cuebolt)
@@ -197,6 +199,7 @@ autofill:
       - "https://bhaveshsabnani.tech"        # portfolio / VendorBridge
       - "https://bhaveshsabnani.tech/assetflow"  # AssetFlow
       - "https://github.com/BhaveshSab"      # GitHub profile
+      - "https://github.com/BhaveshSab/VendorBridge-kagnus"  # VendorBridge
       - "https://github.com/BhaveshSab/assetflow"
       - "https://github.com/BhaveshSab/auditlens"  # AuditLens
       - "https://github.com/BhaveshSab/cuebolt"    # CueBolt
@@ -266,7 +269,7 @@ autofill:
         - "Append-only double-entry AP ledger on a 25-model Prisma/PostgreSQL schema"
         - "692 automated checks across 8 suites; 17 triggers and 37 CHECK constraints"
         - "Signed Stripe webhook settlement with row-locked approval-to-invoice flow"
-      links: ["https://github.com/BhaveshSab"]
+      links: ["https://github.com/BhaveshSab/VendorBridge-kagnus"]
     - name: "Smart Energy Monitor"
       role: "EE minor project"
       timeline: ""
@@ -335,8 +338,9 @@ autofill:
         - "A failed deploy can leave the host half-updated, so the pipeline rolls back automatically in 48 s."
         - "Two bookings can grab the same asset at once, so row locks, a GiST exclusion constraint and a transactional outbox stop conflicting allocations from committing."
       lessons_learned:
-        - {text: "A restore isn't proven until the rows are compared, not just the backup file.", verified: false}
-        - {text: "Conflict-free allocation is a database constraint problem before it's an application-logic problem.", verified: false}
+        - {text: "A backup only counts once a restore is verified. AssetFlow restores from S3 in 14 s and then compares every table row by row, because a dump that exists is not the same as data that came back.", verified: true}
+        - {text: "I learned to let the database enforce the rule. Two overlapping bookings or two active allocations for one asset are blocked by a GiST exclusion constraint and a partial unique index, not just by application checks, so the invariant holds even for writes outside the service.", verified: true}
+        - {text: "Background work gets lost if you enqueue it outside the transaction. Writing the job row in the same transaction as the business change, claiming it with FOR UPDATE SKIP LOCKED and making the processor idempotent closed that gap.", verified: true}
       domains: ["backend", "fullstack", "frontend", "reliability", "devops"]
       stack: ["NestJS", "TypeScript", "PostgreSQL", "Terraform", "AWS EC2", "S3"]
       stack_exact: ["NestJS", "TypeScript", "React", "PostgreSQL", "Prisma", "Redis", "BullMQ", "Docker", "Docker Compose", "Nginx", "Terraform", "AWS EC2", "S3", "IAM", "Prometheus", "Grafana", "GitHub Actions", "k6", "JWT", "REST API", "Git", "Jest", "Vitest", "Supertest", "PGlite", "Testing Library"]
@@ -372,18 +376,15 @@ autofill:
         - "14 s row-verified S3 restore"
     VendorBridge:
       name: "VendorBridge"
-      url: "https://github.com/BhaveshSab"
-      # Exact public repo URL NOT confirmed for outreach: the GitHub profile is not a project repo link,
-      # so it stays null until you confirm the exact repo URL (do not invent it here).
-      github_url: null
-      github_url_status: "needs_confirmation"
+      url: "https://github.com/BhaveshSab/VendorBridge-kagnus"
+      github_url: "https://github.com/BhaveshSab/VendorBridge-kagnus"
+      github_url_status: "confirmed"
       live_url: "https://bhaveshsabnani.tech"
       live_url_requires_login: false
       public_overview_url: "https://bhaveshsabnani.tech"
       has_readme_demo_video: true
       capabilities: ["multi-tenant B2B ERP", "append-only double-entry ledger", "row locks (SELECT FOR UPDATE)", "signed Stripe webhook settlement", "payments and billing", "vendor-scoped RBAC", "Redis rate limiting", "React 19 single-page app", "fixed-point money columns with triggers and CHECK constraints"]
       # Atomic verified lines (same text as resume_facts -> VERIFIED PROJECTS). Relevance-selected per posting.
-      # NOTE: the 692 total is NOT listed here on purpose (verification: needs_confirmation) -> never written in emails.
       evidence_lines:
         - "Node.js 22 + Express 5 + PostgreSQL/Prisma + React 19 accounts-payable ERP on a 25-model schema with 66 REST endpoints."
         - "Append-only double-entry ledger: postings are row-locked with SELECT ... FOR UPDATE so concurrent payments can't corrupt balances."
@@ -391,7 +392,7 @@ autofill:
         - "Money is stored in fixed-point DECIMAL money columns guarded by 17 triggers and 37 CHECK constraints."
         - "httpOnly JWT auth, vendor-scoped RBAC and Redis rate limiting."
         - "React 19 single-page app with 23 routes and route-level code splitting."
-        - "Automated checks across 8 suites, including 76-check and 106-check Chromium end-to-end suites."
+        - "692 automated checks across 8 suites cover the Zod-validated Node.js/Express API, including 76-check and 106-check Chromium end-to-end suites."
         - "Deployed on Vercel + Neon PostgreSQL + Upstash Redis with 15 Prisma migrations."
         - "Multi-tenant B2B workflows with Zod request validation."
       real_failure_modes:
@@ -399,8 +400,9 @@ autofill:
         - "Unsigned or replayed Stripe webhooks could double-credit invoices, so settlement verifies the signature and stays idempotent."
         - "Money rounding drifts in floating point, so amounts use fixed-point DECIMAL(14,2) columns guarded by 17 triggers and 37 CHECK constraints."
       lessons_learned:
-        - {text: "Ledger invariants belong in the database (row locks, triggers, CHECK constraints), not only in application code.", verified: false}
-        - {text: "Webhook settlement has to be signature-checked and idempotent before it touches money.", verified: false}
+        - {text: "I stopped trusting application checks alone. Two managers could approve the same request at once, so the decision is now a row lock plus a status-guarded update, and a second click gets a 409 instead of overwriting the first.", verified: true}
+        - {text: "I learned to snapshot what was reviewed. Approval stores a versioned snapshot of the quotation, and the PO and invoice steps re-validate the live rows against it, so pricing changed after review fails with a 409 instead of silently flowing into the document.", verified: true}
+        - {text: "An audit log is only append-only if the database enforces it. Triggers reject every UPDATE and DELETE on audit_logs, and each row copies the actor's name and role so history stays readable after an account is deleted.", verified: true}
       domains: ["backend", "fullstack", "frontend", "fintech", "integrity"]
       stack: ["Node.js", "Express 5", "React 19", "PostgreSQL", "Prisma", "Stripe"]
       stack_exact: ["Node.js", "Express 5", "React 19", "PostgreSQL", "Prisma", "Redis", "Stripe", "Zod", "Vercel", "Neon", "Upstash", "JWT", "REST API", "Git", "GitHub Actions"]
@@ -410,11 +412,11 @@ autofill:
       key_mechanism: "Row-locked append-only double-entry ledger with signed Stripe webhook settlement"
       tradeoff_or_challenge: "Optimistic shortcuts corrupt balances; ledger uses row locking + double-entry appends instead"
       canonical_metrics:
-        # Check-count drift 430+ vs 692: the public README lists per-suite counts (227+76+106+80+49+87+41+54+21 = 741)
-        # and states neither 430+ nor 692. 692 is the value in the resume/experience block; it is the only locked value
-        # until you confirm which count is authoritative. Do not cite 430+ or 741.
-        - {value: "692", unit: "automated checks", context: "across 8 suites", source: "resume + experience highlights (needs confirmation; README suite table sums to 741)", verification: "needs_confirmation"}
-        - {value: "8", unit: "suites", context: "automated checks", source: "resume + experience highlights"}
+        # 692 confirmed by the candidate 2026-12-27 against the latest resume PDFs (AI/Backend/DevOps/Frontend all
+        # state "692 automated checks across 8 suites"). The public README lists per-suite counts separately, so
+        # 692 is the resume figure; do not derive or cite a different total (430+ or 741).
+        - {value: "692", unit: "automated checks", context: "across 8 suites", source: "latest resume PDFs (AI/Backend/DevOps/Frontend, 2026-12-25), confirmed by candidate 2026-12-27"}
+        - {value: "8", unit: "suites", context: "automated checks", source: "latest resume PDFs, confirmed by candidate 2026-12-27"}
         - {value: "25", unit: "models", context: "Prisma/PostgreSQL schema", source: "VendorBridge README"}
         - {value: "66", unit: "REST endpoints", context: "Express 5 API", source: "resume + experience highlights"}
         - {value: "17", unit: "triggers", context: "database guards", source: "resume + experience highlights"}
@@ -456,8 +458,9 @@ autofill:
         - "Evidence documents can carry injected instructions, so 17 prompt-injection cases were tested with 0 wrong non-refusal verdicts."
         - "Single-shot retrieval misses policy clauses, so hybrid full-text plus pgvector retrieval fuses both rankings before answering."
       lessons_learned:
-        - {text: "In audit work, refusing with a citation beats a confident wrong answer.", verified: false}
-        - {text: "Grounded systems need an evaluation harness and injection tests, not just a demo.", verified: false}
+        - {text: "I expected more agents to be more accurate, and the evaluation showed the opposite. In the 62-case harness the single agent scored 88.2% and the multi-agent pipeline 86.0%, so single-agent is the default and I only claim what the numbers support.", verified: true}
+        - {text: "I learned to treat refusal as a feature. When the evidence is missing or conflicting, the system returns a structured refusal instead of inventing a finding, and prompt-injection cases are part of the evaluation rather than something I trust the model to ignore.", verified: true}
+        - {text: "Provenance is not the same as correctness. A verbatim citation proves where a claim came from, not that the interpretation is right, so a human still approves or rejects every finding.", verified: true}
       domains: ["genai", "rag", "mcp", "agents", "python"]
       stack: ["FastAPI", "Python", "PostgreSQL", "pgvector", "MCP"]
       stack_exact: ["Python", "FastAPI", "React", "PostgreSQL", "pgvector", "MCP", "Redis", "Docker", "GitHub Actions", "RAG", "JSON", "REST API", "Git"]
@@ -509,8 +512,9 @@ autofill:
         - "A stale click after the user changes intent mid-stream is a real-world bug, so intent/UI fencing fenced 3 queued clicks mid-stream with 0 stray clicks."
         - "Concurrent loops can act on an outdated screen, so latest-frame backpressure and hash-validated UI snapshots gate every action (30/30 acknowledged clicks, 0 wrong clicks)."
       lessons_learned:
-        - {text: "An agent is only as safe as its ability to cancel stale actions when intent changes.", verified: false}
-        - {text: "Allowlisted, hash-validated actions beat trusting the model's click output.", verified: false}
+        - {text: "I learned that frames are replaceable but commands are not. Screen capture keeps only the latest frame, while complete commands wait in a bounded queue, and when the user changes intent mid-stream the queued clicks are fenced instead of executed.", verified: true}
+        - {text: "Physical input is not transactional. A final fence narrows the window for a stale click but cannot eliminate a simultaneous change by the user or another app, so the agent reports acknowledged clicks instead of claiming the task succeeded.", verified: true}
+        - {text: "I learned to keep the evidence honest. Failed, missing or no-action trials stay in the denominator, invalid timings stay unknown instead of becoming zero, and an acknowledgement is reported as an acknowledgement, not as task success.", verified: true}
       domains: ["genai", "rag", "mcp", "agents"]
       stack: ["TypeScript", "LLM tool use", "concurrent agent loops"]
       stack_exact: ["TypeScript", "Node.js", "React 19", "WebRTC", "DeepSeek", "Deepgram", ".NET 8", "LLM tool use", "WebSockets", "Git"]

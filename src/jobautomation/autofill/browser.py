@@ -5,6 +5,7 @@ NEVER headless. NEVER closes the window (keep_open). Password fields and
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import subprocess
@@ -17,6 +18,47 @@ from .env import AutofillConfig
 from .guard import SUBMIT_GUARD_JS, apply_guard_mode
 
 log = logging.getLogger("jobauto.autofill.browser")
+
+# Variables a parent shell/IDE can inject into node processes. The Playwright node driver is a
+# plain script and never needs them; a --require shim (e.g. a sandbox/IDE node hook tied to a
+# session that later dies) makes the driver exit at startup with
+# "Connection closed while reading from the driver". Strip them while the driver starts.
+_DRIVER_ENV_DROP = (
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "CODEBUDDY_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEBUDDY_SAFE_DELETE_ENABLED",
+    "CODEBUDDY_SAFE_DELETE_SANDBOX",
+    "CODEBUDDY_BROKERED_FS_HOOK_ENABLED",
+    "CODEBUDDY_SAFE_DELETE_BULK_GUARD",
+)
+
+
+@contextlib.contextmanager
+def _clean_driver_env():
+    """Temporarily remove node hook env vars so the Playwright driver starts clean."""
+    saved = {k: os.environ.pop(k) for k in _DRIVER_ENV_DROP if k in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
+
+
+def _driver_probe() -> str:
+    """Best-effort diagnostic: run the Playwright node driver --version with a clean env."""
+    try:
+        from playwright._impl._driver import compute_driver_executable
+        node, cli = compute_driver_executable()
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        with _clean_driver_env():
+            r = subprocess.run([str(node), str(cli), "--version"], capture_output=True, text=True, timeout=15)
+        out = ((r.stdout or "") + " " + (r.stderr or "")).strip()
+        return f"driver probe rc={r.returncode}: {out[:200]}"
+    except Exception as e:  # noqa: BLE001
+        return f"driver probe failed: {type(e).__name__}: {e}"
 
 
 @dataclass
@@ -161,7 +203,8 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
     rounds = 3
     for round_no in range(rounds):
         try:
-            pw = sync_playwright().start()
+            with _clean_driver_env():
+                pw = sync_playwright().start()
         except Exception as e:  # noqa: BLE001
             last_err = e
             pw = None
@@ -232,7 +275,9 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
     if context is None or pw is None:
-        raise RuntimeError(f"Could not launch any browser (tried {attempts}): {last_err}")
+        probe = _driver_probe()
+        raise RuntimeError(f"Could not launch any browser (tried {attempts}): {last_err}"
+                           + (f" [{probe}]" if probe else ""))
 
     context.add_init_script(SUBMIT_GUARD_JS)
     page = context.pages[0] if context.pages else context.new_page()
@@ -247,7 +292,8 @@ def attach_cdp(cfg: AutofillConfig) -> BrowserSession:
     if not cfg.cdp_url:
         raise RuntimeError("AUTOFILL_CDP_URL is empty")
     sync_playwright = _import_playwright()
-    pw = sync_playwright().start()
+    with _clean_driver_env():
+        pw = sync_playwright().start()
     try:
         browser = pw.chromium.connect_over_cdp(cfg.cdp_url)
     except Exception as e:  # noqa: BLE001

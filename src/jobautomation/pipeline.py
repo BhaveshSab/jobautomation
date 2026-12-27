@@ -256,6 +256,7 @@ VALID_RESUME_TRACKS = ("ai", "backend", "devops", "frontend")
 # Cold-email links are GitHub-only (never live/deployed links such as bhaveshsabnani.tech or *.vercel.app).
 _VERIFIED_URLS = {
     "https://github.com/bhaveshsab",
+    "https://github.com/bhaveshsab/vendorbridge-kagnus",
     "https://github.com/bhaveshsab/assetflow",
     "https://github.com/bhaveshsab/auditlens",
     "https://github.com/bhaveshsab/cuebolt",
@@ -305,7 +306,9 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
     banned = contains_banned_phrase(body)
     if banned:
         raise DraftValidationError(f"banned filler phrase: {banned!r}")
-    if re.search(r"kagnus|internship capstone|vendor-bridge-kagnus", body, re.I):
+    # The exact VendorBridge repo URL contains the old employer slug and is allowed; anywhere else the word is banned.
+    body_no_repo = re.sub(r"https?://(?:www\.)?github\.com/BhaveshSab/VendorBridge-kagnus/?", " ", body, flags=re.I)
+    if re.search(r"kagnus|internship capstone|vendor-bridge-kagnus", body_no_repo, re.I):
         raise DraftValidationError("mentions Kagnus / capstone / banned URL — present VendorBridge purely as a shipped project")
     if has_placeholder(body) or "{{" in body or "}}" in body or re.search(r"\bTBD\b", body) or re.search(r"<[A-Za-z_][A-Za-z_ /]{0,30}>", body):
         raise DraftValidationError("unfilled placeholder or HTML/angle-bracket tag in body")
