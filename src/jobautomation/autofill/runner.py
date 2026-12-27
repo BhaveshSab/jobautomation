@@ -292,6 +292,10 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         _db_update(db, run_id, status="failed", error=str(e)[:300])
         if notify:
             notify(f"⚠️ Autofill could not open {url}: {e}")
+        try:
+            sess.set_guard("released")      # window stays open for the human
+        except Exception:
+            pass
         return _finish(RunResult(run_id, url, domain, "", "failed",
                          error=str(e), note="navigation failed (browser left open)", warnings=[str(e)]))
 
@@ -305,6 +309,13 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         _db_update(db, run_id, status="paused_human", job_id=job_id,
                    landing_rounds=landing_res.rounds, error=landing_res.note[:300])
         sess.bring_to_front()
+        try:
+            # The human must be able to sign in / register / click Apply in this window (the guard
+            # would otherwise block "Apply"-labelled links and every form POST). Released state
+            # persists across the tab's navigations until we re-arm it for the re-scan below.
+            sess.set_guard("released")
+        except Exception:
+            pass
         if wait_human:
             # Interactive CLI only: the human completes the step in the open browser, then presses
             # Enter here. In bot/daemon mode (wait_human=False) the single "Paused for you" notice
@@ -312,7 +323,11 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             if notify:
                 notify(f"⏸️ Bhavesh, I paused on {domain}: {landing_res.note} — complete it in the browser window, then press Enter in the terminal. I never type credentials.")
             _wait_human("\n>>> Complete the sign-in / challenge in the browser window, then press Enter to continue…")
-            # re-scan after resume
+            # re-scan after resume (guard re-armed while the automation drives again)
+            try:
+                sess.set_guard("landing")
+            except Exception:
+                pass
             landing_res2 = landing.run_landing(page, cfg, jd_excerpt_out=jd_holder)
             jd_excerpt = jd_holder[0] if jd_holder else jd_excerpt
             landing_res = landing_res2
@@ -324,6 +339,10 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         _db_update(db, run_id, status=status, job_id=job_id, landing_rounds=landing_res.rounds,
                    error=landing_res.note[:300])
         sess.bring_to_front()
+        try:
+            sess.set_guard("released")      # window stays open for the human to take over
+        except Exception:
+            pass
         msg = (f"⏸️ Paused for you on {domain}: {landing_res.note} (browser is open — take it from here)"
                if status == "paused_human" else f"⚠️ Autofill stopped on {domain}: {landing_res.note}")
         if notify:
@@ -448,6 +467,10 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         dry_run_report = phase.get("actions") or []
         _db_update(db, run_id, status="dry_run", filled_count=0, needs_review_count=0,
                    qa_lint_warnings=json.dumps(qa_warnings[:30]))
+        try:
+            sess.set_guard("released")      # browser is left open; nothing was typed/submitted
+        except Exception:
+            pass
         return _finish(RunResult(run_id, url, domain, job_id, "dry_run", jd_excerpt=jd_excerpt,
                                  landing_rounds=landing_res.rounds,
                                  note="dry run — map computed, nothing typed",

@@ -339,6 +339,97 @@ def test_landing_reports_already_applied_instead_of_failed(server, page):
     assert "already applied" in res.note.lower()
 
 
+def test_landing_pause_releases_guard_for_human_signin_and_apply(server, tmp_path):
+    """After a landing pause the window belongs to the human: the guard must be released so a
+    manual 'Apply for this role' click and the portal's login/registration form POST work."""
+    from jobautomation.autofill.runner import run_fill
+    cfg = AutofillConfig(enabled=True, chrome_channel="", headless=True,
+                         profile_dir=str(tmp_path / "bp"), max_landing_rounds=2, max_steps=4)
+    db = Database(":memory:")
+    POST_LOG.clear()
+    try:
+        result = run_fill(f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+                          cfg=cfg, profile=PROFILE, client=FakeGemini(), db=db, notify=None,
+                          wait_human=False, close_browser=False)
+    except RuntimeError as e:
+        pytest.skip(f"browser binary not launchable here: {e}")
+    if result.status == "failed" and "browser launch" in ((result.error or "") + (result.note or "")).lower():
+        pytest.skip("no browser binary available here")
+    assert result.status == "paused_human", result.note
+    from jobautomation.autofill import browser as br
+    page = result.browser_session.page
+    try:
+        assert "/auth/register.html" in page.url
+        assert page.evaluate("() => window.__jaGuardMode") == "released"
+        # the human can now register / log in: the form submit is no longer swallowed by the guard
+        page.fill("#pwd", "Testpass123")
+        page.fill("#pwd2", "Testpass123")
+        page.click("button[type=submit]")
+        page.wait_for_timeout(800)
+        assert any(p == "/auth/register" for p, _ in POST_LOG), POST_LOG
+    finally:
+        br.close_session(result.browser_session)
+        POST_LOG.clear()          # the human's POST is not a leak into other tests' assertions
+        POST_LOG.clear()          # the human's POST is not a leak into other tests' assertions
+
+
+def test_guard_release_persists_across_tab_navigation(server, page):
+    """Released handoff must survive the human clicking a link (new document in the same tab):
+    the init script must not re-arm itself in 'landing' mode on the next page."""
+    pg, ctx = page
+    pg.goto(f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+            wait_until="domcontentloaded")
+    apply_guard_mode(pg, "landing")
+    link = pg.locator("a", has_text="Apply for this role").first
+    # armed landing guard blocks the Apply-labelled link (the bug the user hit)
+    pg.evaluate("""() => {
+      const a = [...document.querySelectorAll('a')].find(e => (e.innerText || '').trim() === 'Apply for this role');
+      a.click();
+    }""")
+    pg.wait_for_timeout(300)
+    assert "aicte_like_landing.html" in pg.url
+    assert pg.evaluate("() => (window.__jaBlocked || []).length") >= 1
+
+    # hand off to the human -> click navigates -> new document stays released
+    apply_guard_mode(pg, "released")
+    link.click()
+    pg.wait_for_url("**/auth/register.html*")
+    assert pg.evaluate("() => window.__jaGuardMode") == "released"
+
+    # re-arming clears the marker for the next automation pass
+    apply_guard_mode(pg, "landing")
+    pg.goto(f"{server}/aicte_like_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+            wait_until="domcontentloaded")
+    assert pg.evaluate("() => window.__jaGuardMode") == "landing"
+
+
+def test_one_click_pause_releases_guard_so_human_can_apply(server, tmp_path):
+    """One-click apply is never clicked by automation, but after the pause the human's own click
+    on that button must go through."""
+    from jobautomation.autofill.runner import run_fill
+    cfg = AutofillConfig(enabled=True, chrome_channel="", headless=True,
+                         profile_dir=str(tmp_path / "bp"), max_landing_rounds=2, max_steps=4)
+    try:
+        result = run_fill(f"{server}/aicte_oneclick_landing.html?job=1-INTERNSHIP_17969012876b1a89a71a92a",
+                          cfg=cfg, profile=PROFILE, client=FakeGemini(), db=Database(":memory:"),
+                          notify=None, wait_human=False, close_browser=False)
+    except RuntimeError as e:
+        pytest.skip(f"browser binary not launchable here: {e}")
+    if result.status == "failed" and "browser launch" in ((result.error or "") + (result.note or "")).lower():
+        pytest.skip("no browser binary available here")
+    assert result.status == "paused_human", result.note
+    assert "one-click" in result.note.lower()
+    from jobautomation.autofill import browser as br
+    page = result.browser_session.page
+    try:
+        assert page.evaluate("() => window.__applied") is False      # automation did NOT click
+        assert page.evaluate("() => window.__jaGuardMode") == "released"
+        page.click("#applyBtn")                                      # the human's click works
+        assert page.evaluate("() => window.__applied") is True
+    finally:
+        br.close_session(result.browser_session)
+
+
 def test_prompt_injection_label_does_not_navigate(server, page):
     pg, ctx = page
     url = f"{server}/injection.html"

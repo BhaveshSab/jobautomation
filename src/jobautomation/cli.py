@@ -120,7 +120,8 @@ def cmd_bot(args):
     from .config import REPO_ROOT
     _ensure_console_streams()
     if _acquire_bot_lock() is None:
-        print("Another jobauto bot daemon is already running — this instance exits (only one may drive Telegram/browser).")
+        print("Another jobauto bot daemon is already running — this instance exits (only one may drive Telegram/browser).\n"
+              "Close the OLD bot window first (it may still be running older code after an update), then start this launcher again.")
         try:
             (Path(REPO_ROOT) / "bot.log").open("a", encoding="utf-8").write(
                 "WARNING jobauto.bot: duplicate bot daemon start blocked by single-instance lock\n")

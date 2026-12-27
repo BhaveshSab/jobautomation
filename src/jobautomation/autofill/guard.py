@@ -91,7 +91,13 @@ SUBMIT_GUARD_JS = r"""
 (() => {
   if (window.__jaGuardInstalled) { window.__jaGuardMode = window.__jaGuardMode || 'landing'; return; }
   window.__jaGuardInstalled = true;
-  window.__jaGuardMode = 'landing';
+  // A tab handed to the human stays released across navigations (sessionStorage + window.name):
+  // without this the init script re-armed itself in 'landing' mode on every new document and
+  // blocked the human's own Apply click / login form submit on the next page.
+  let __jaReleasedBefore = false;
+  try { __jaReleasedBefore = (sessionStorage.getItem('__jaGuardReleased') === '1') || (window.name === '__ja_released'); }
+  catch (e) { try { __jaReleasedBefore = (window.name === '__ja_released'); } catch (e2) {} }
+  window.__jaGuardMode = __jaReleasedBefore ? 'released' : 'landing';
   window.__jaBlocked = [];
   const FINAL = [
     /\bfinal[\s-]?submit\b/i, /\bsubmit\s+application\b/i, /\bsubmit\b/i,
@@ -194,10 +200,27 @@ def set_guard_mode_script(mode: str) -> str:
 
 
 def apply_guard_mode(page, mode: str) -> None:
-    """Propagate mode to every existing frame of the page (init script covers future docs)."""
+    """Propagate mode to every existing frame of the page.
+
+    'released' is also persisted per tab (sessionStorage + window.name) so the handoff survives
+    the human clicking a link to another page (e.g. the portal's login/registration screen);
+    arming 'landing'/'form' again clears that marker.
+    """
     script = set_guard_mode_script(mode)
+    released = "true" if mode == "released" else "false"
+    persist = (
+        "(() => { const r = %s; "
+        "try { if (r) sessionStorage.setItem('__jaGuardReleased', '1'); else sessionStorage.removeItem('__jaGuardReleased'); } catch (e) {} "
+        "try { if (r) window.name = '__ja_released'; else if (window.name === '__ja_released') window.name = ''; } catch (e) {} })()"
+    ) % released
     for frame in page.frames:
         try:
             frame.evaluate(script)
         except Exception:
             pass
+    try:
+        main = getattr(page, "main_frame", None) or (page.frames[0] if page.frames else None)
+        if main is not None:
+            main.evaluate(persist)
+    except Exception:
+        pass
