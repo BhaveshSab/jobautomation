@@ -283,7 +283,16 @@ autofill:
     availability: "Remote intern, flexible with 2027 placement cycle"
     weekly_availability: "40 hours/week (flexible with college schedule, IST)"   # edit to match your real availability
     timezone: "Asia/Kolkata / UTC+05:30"
-    compensation_expectation: null   # unspecified — leave blank on forms, flagged for you
+    compensation_expectation: "600 USD/month (7200 USD/year)"   # stated expectation; structured below
+    expected_salary:                 # forms asking "Expected salary" -> converted to the asked currency + period
+      amount: 600
+      currency: "USD"
+      period: "month"
+    current_salary:                  # fresher/intern: no current salary
+      amount: 0
+      currency: "USD"
+      period: "year"
+    available_to_join_days: 0        # 0 = immediate; edit if you need notice
     work_authorization: "India (citizen)"
     sponsorship_needed: null         # unspecified for remote-India roles; forms asking this flag for you
     relocation_willingness: "No (remote only)"

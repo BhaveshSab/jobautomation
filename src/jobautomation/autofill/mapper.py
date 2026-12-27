@@ -28,7 +28,7 @@ _EEO_RES = {
     "veteran_status": re.compile(r"\bveteran", re.I),
 }
 _CONSENT_RX = re.compile(
-    r"(terms( and| &)? conditions|privacy policy|\bnda\b|non-disclosure|arbitration|"
+    r"(terms( and| &)? conditions|privacy policy|\bnda\b|non-disclosure|arbitration|consent|"
     r"marketing (consent|emails?|communications?)|e-sign|legally binding|agree(ment)? to (the )?(terms|privacy|nda)|"
     r"i (have read|agree|consent)|sms (consent|updates)|newsletter|receive (emails?|sms|updates))", re.I)
 _ATTEST_RX = re.compile(
@@ -43,8 +43,12 @@ _SOURCE_RX = re.compile(r"(how did you hear|where did you hear|referral source|s
 _GRAD_RX = re.compile(r"(graduation|graduat(e|ing)|grad year|year of (graduation|passing)|expected (year|graduation))", re.I)
 _YEARS_EXP_RX = re.compile(r"(years? of (relevant )?experience|yoe\b)", re.I)
 _WEEKLY_AVAIL_RX = re.compile(
-    r"(weekly availability|hours? (per|a|each) week|hours? (you )?(can|are able to|willing to) (work|commit)|"
-    r"how many hours|availability per week|time commitment|hours? available|hours?/?week|hrs?/?week)", re.I)
+    r"(weekly availability|hours? (per|a|each) week|(?:hours?|hrs?) (?:you )?(?:can|are able to|willing to) (?:work|commit)|"
+    r"number of (?:hours?|hrs?)[^?]{0,40}(?:work|daily|per day)|how many (?:hours?|hrs?)|availability per week|time commitment|"
+    r"(?:hours?|hrs?) available|(?:hours?|hrs?)/?(?:week|day)|(?:hours?|hrs?) (?:per|a|each) (?:week|day))", re.I)
+_JOIN_RX = re.compile(
+    r"(available to join|joining (?:time|date|days)|days? to join|how soon can you (?:join|start)|"
+    r"earliest (?:joining|start|date)|when can you (?:join|start)|date of joining)", re.I)
 _YEAR_STUDY_RX = re.compile(
     r"\b(year of study|current year|which year|year in college|year of college|academic year|current semester|year/semester)\b", re.I)
 _ROLE_APPLIED_RX = re.compile(
@@ -55,6 +59,78 @@ _SKILLS_RX = re.compile(
     r"(technical\s*(and|&)\s*soft\s*)?skills?\s*\*?\s*$", re.I)
 _SKILLS_PH_RX = re.compile(
     r"\b(list|mention|enter|type|share)\b.*\bskills?\b|\bskills?\b.*\b(comma|separated|list)\b", re.I)
+_SKILL_GROUP_RX = re.compile(
+    r"(which of the following|worked (?:hands[- ]?on )?with|hands[- ]on|skills?|tools?|technolog|proficien|familiar|"
+    r"experience (?:with|in)|have you used|do you know)", re.I)
+_SKILL_ALIASES = {
+    "restapis": {"restapi", "restapis", "apis"},
+    "restapi": {"restapi", "restapis", "apis"},
+    "javascript/typescript": {"javascript", "typescript", "js", "ts"},
+    "js/ts": {"javascript", "typescript", "js", "ts"},
+    "node.js": {"nodejs", "node.js"},
+    "next.js": {"nextjs", "next.js"},
+    "react": {"react", "reactjs"},
+    "react 19": {"react", "reactjs"},
+    "git/github actions": {"git", "githubactions"},
+    "github actions": {"githubactions"},
+    "vector dbs": {"vectordb", "vectordbs", "vectordatabase"},
+    "postgresql": {"postgresql", "postgres"},
+    "c++": {"c++", "cpp"},
+    "c#": {"c#", "csharp"},
+}
+
+
+def _skill_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9+#.]+", "", (s or "").lower())
+
+
+def _verified_skill_tokens(af: dict) -> set[str]:
+    """Normalized verified skill/tool tokens from profile.yaml (skills_summary + proof-bank stacks)."""
+    entries: list[str] = []
+    entries += [p.strip() for p in str(af.get("skills_summary") or "").split(",") if p.strip()]
+    entries += [str(x).strip() for x in (af.get("skills") or []) if str(x).strip()]
+    for b in (af.get("project_proof_bank") or {}).values():
+        if isinstance(b, dict):
+            entries += [str(x).strip() for x in (b.get("stack_exact") or []) if str(x).strip()]
+    toks: set[str] = set()
+    for e in entries:
+        k = _skill_key(e)
+        if not k:
+            continue
+        toks.add(k)
+        low = e.strip().lower()
+        for alias, variants in _SKILL_ALIASES.items():
+            if low == alias or k == _skill_key(alias):
+                toks.update(variants)
+        # "React 19" / ".NET 8" -> also index the bare name
+        bare = re.sub(r"\s*\d+(?:\.\d+)?$", "", e).strip()
+        if bare and _skill_key(bare):
+            toks.add(_skill_key(bare))
+    return toks
+
+
+def _skill_checkbox_action(f: Field, af: dict) -> FieldAction | None:
+    """Multi-select skill checkboxes: check only verified skills, leave unverified ones unchecked."""
+    if (f.type or "").lower() != "checkbox":
+        return None
+    label = _norm(f.label or f.placeholder or f.aria_label).strip("* ").strip()
+    if not label or len(label) > 32 or label.count(" ") > 2:
+        return None
+    q = str(f.__dict__.get("question") or "")
+    group = q or label
+    if not _SKILL_GROUP_RX.search(group):
+        return None
+    if _CONSENT_RX.search(label) or _ATTEST_RX.search(label):
+        return None
+    key = _skill_key(label)
+    if not key:
+        return None
+    skills = _verified_skill_tokens(af)
+    if key in skills or (key.rstrip("s") in skills):
+        return FieldAction(f.ja_id, "check", "true", 85, False,
+                           f"verified skill {label!r} (profile.yaml stack)")
+    return FieldAction(f.ja_id, "uncheck", "false", 70, False,
+                       f"{label!r} is not in the verified profile stack — left unchecked")
 
 
 def _skills_action(f: Field, af: dict) -> FieldAction | None:
@@ -109,6 +185,11 @@ def _norm(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").strip().lower())
 
 
+def _option_norm(s: str) -> str:
+    """Alphanumeric-only lowercase form used for option equality (matches actor._option_norm)."""
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
 def _option_action(typ: str) -> str:
     typ = (typ or "").lower()
     if typ == "select":
@@ -146,9 +227,16 @@ def _match_option(options: list[str], want: str) -> str | None:
     for o in options:
         if _norm(o) == w:
             return o
+    # whole-word containment only: "india" must not match "British Indian Ocean Territory",
+    # "no" must not match "not willing", "+91" must not match "+591"
+    wb = re.compile(r"(?<![a-z0-9])" + re.escape(w) + r"(?![a-z0-9])")
     for o in options:
-        if w in _norm(o) or _norm(o) in w:
+        if wb.search(_norm(o)):
             return o
+    if len(w) >= 3 and not re.fullmatch(r"[\d\s+\-()]+", w):
+        for o in options:
+            if w in _norm(o) or _norm(o) in w:
+                return o
     return None
 
 
@@ -189,6 +277,186 @@ def _cert_checkbox_gate(f: Field) -> bool:
     return bool(_CONSENT_RX.search(f.label or "") or _ATTEST_RX.search(f.label or ""))
 
 
+def _salary_action(f: Field, label: str, prefs: dict) -> FieldAction:
+    """Current/expected salary from profile.yaml, converted to the currency + period the field asks for."""
+    is_current = bool(re.search(r"\b(current|present|existing|last drawn)\b", label))
+    spec = (prefs.get("current_salary") if is_current else prefs.get("expected_salary")) or {}
+    kind = "current" if is_current else "expected"
+    if not isinstance(spec, dict) or spec.get("amount") in (None, ""):
+        return _skip(f.ja_id, f"compensation ({kind} salary) not set in profile.yaml work_preferences — left for you")
+    try:
+        amount = float(spec.get("amount"))
+    except Exception:  # noqa: BLE001
+        return _skip(f.ja_id, f"compensation ({kind} salary) in profile.yaml is not numeric — left for you")
+    cur_code = str(spec.get("currency") or "USD").upper()
+    period = str(spec.get("period") or "year").lower()
+    if re.search(r"\busd|dollar|\$", label):
+        want_cur = "USD"
+    elif re.search(r"\binr|rupee|₹|lpa|lakh", label):
+        want_cur = "INR"
+    else:
+        want_cur = cur_code
+    if want_cur != cur_code:
+        return _skip(f.ja_id, f"{kind} salary is set in {cur_code} but this field asks {want_cur} — convert it yourself")
+    if re.search(r"\b(monthly|per month|/month|a month|each month)\b", label):
+        ask_period = "month"
+    elif re.search(r"\b(annual|annually|yearly|per year|/year|a year|per annum|p\.?a\.?|year)\b", label):
+        ask_period = "year"
+    else:
+        ask_period = period
+    if amount == 0:
+        val = 0.0
+    elif ask_period == period:
+        val = amount
+    elif period == "month" and ask_period == "year":
+        val = amount * 12
+    elif period == "year" and ask_period == "month":
+        val = amount / 12
+    else:
+        val = amount
+    sval = str(int(val)) if float(val).is_integer() else f"{val:.2f}"
+    return FieldAction(f.ja_id, "fill", sval, 88, False,
+                       f"{kind} salary from profile.yaml ({spec.get('amount')} {cur_code}/{period} -> {sval} {want_cur}/{ask_period})")
+
+
+def _weekly_action(f: Field, prefs: dict) -> FieldAction:
+    v = str(prefs.get("weekly_availability") or "").strip()
+    if not v:
+        return _skip(f.ja_id, "weekly_availability not set in profile.yaml work_preferences — write it yourself")
+    typ = (f.type or "").lower()
+    opts = _options_labels(f)
+    if opts or typ in ("select", "combobox", "radiogroup", "listbox"):
+        mh = re.search(r"(\d{1,3})\s*(?:hours?|hrs?)", v, re.I)
+        hrs = int(mh.group(1)) if mh else 0
+        pick = None
+        if opts:
+            if hrs >= 30:
+                for cand in ("full-time", "full time", "40 hours", "8 hrs", "8 hours"):
+                    pick = _match_option(opts, cand)
+                    if pick:
+                        break
+            if not pick:
+                pick = _match_option(opts, v)
+        if pick:
+            return FieldAction(f.ja_id, _option_action(typ), pick, 82, False, "weekly availability from profile.yaml")
+        if opts:
+            return _skip(f.ja_id, f"weekly_availability {v!r} has no matching option — pick manually")
+        return FieldAction(f.ja_id, "fill", v, 75, False, "weekly availability from profile.yaml")
+    return FieldAction(f.ja_id, "fill", v, 80, False, "weekly availability from profile.yaml")
+
+
+def _join_days_action(f: Field, label: str, prefs: dict) -> FieldAction:
+    days = prefs.get("available_to_join_days")
+    if days is None or str(days).strip() == "":
+        return _skip(f.ja_id, "available_to_join_days not set in profile.yaml work_preferences — write it yourself")
+    try:
+        d = int(float(days))
+    except Exception:  # noqa: BLE001
+        return _skip(f.ja_id, "available_to_join_days in profile.yaml is not a number — write it yourself")
+    typ = (f.type or "").lower()
+    if typ == "number" or re.search(r"\b(days?|number|numeric)\b", label):
+        return FieldAction(f.ja_id, "fill", str(max(0, d)), 88, False, "available to join (days) from profile.yaml")
+    return FieldAction(f.ja_id, "fill", "Immediate" if d <= 0 else f"{d} days", 82, False,
+                       "available to join from profile.yaml")
+
+
+def _phone_actions(fields: list[Field], af: dict) -> dict[str, FieldAction]:
+    """Split the profile phone into (country-code pick) + (national number) when the form has both."""
+    idn = af.get("identity") or {}
+    raw_phone = str(idn.get("phone") or "").strip()
+    m = re.match(r"^\s*(\+\d{1,4})[\s\-]*(\d[\d\s\-]{5,})\s*$", raw_phone)
+    if not m:
+        return {}
+    dial, national = m.group(1), re.sub(r"\D+", "", m.group(2))
+    out: dict[str, FieldAction] = {}
+    for i, f in enumerate(fields):
+        typ = (f.type or "").lower()
+        if typ not in ("text", "tel", "input", "phone", ""):
+            continue
+        label = _norm(f.label or f.placeholder or f.aria_label)
+        if not re.search(r"\b(phone|mobile|contact number|telephone|whatsapp)\b", label):
+            continue
+        cc = None
+        for j in range(max(0, i - 3), i):
+            g = fields[j]
+            gt = (g.type or "").lower()
+            gl = _norm(g.label or g.placeholder or g.aria_label or g.name)
+            if gt in ("select", "combobox", "listbox") and len(gl) <= 30 and (
+                    not gl or re.search(r"select|country code|dial|phone code|code", gl)):
+                cc = g
+                break
+        if cc is None:
+            continue
+        opts = _options_labels(cc)
+        pick = None
+        if opts:
+            pick = next((o for o in opts if _option_norm(o) == _option_norm(dial)), None)
+            if not pick:
+                pick = _match_option(opts, str(idn.get("country") or "India"))
+        out[cc.ja_id] = FieldAction(cc.ja_id, "select" if (cc.type or "").lower() == "select" else "combobox_pick",
+                                    pick or dial, 88, False, f"phone country code {dial} from profile.yaml")
+        out[f.ja_id] = FieldAction(f.ja_id, "fill", national, 92, False,
+                                   f"national phone number from profile.yaml (country code {dial} picked separately)")
+    return out
+
+
+def _logistics_action(f: Field, af: dict) -> FieldAction | None:
+    """Deterministic, honest answers to open-ended location / relocation / joining questions.
+
+    These are known profile facts (city, relocation_willingness, available_to_join_days): they must
+    never be answered with a project story or left to a flaky LLM.
+    """
+    typ = (f.type or "").lower()
+    if typ not in ("textarea", "text", "input", "contenteditable", ""):
+        return None
+    raw_label = f.label or f.placeholder or f.aria_label or ""
+    label = _norm(raw_label)
+    if len(label) < 6:
+        return None
+    idn = af.get("identity") or {}
+    prefs = af.get("work_preferences") or {}
+    city = str(idn.get("city") or "").strip()
+    country = str(idn.get("country") or "").strip()
+    place = ", ".join([p for p in (city, country) if p])
+    reloc = str(prefs.get("relocation_willingness") or "").strip()
+    if re.search(r"(relocat|willingness or plan to move|plan to move|willing to move|open to moving)", label):
+        if not reloc:
+            return None
+        willing = not re.match(r"^\s*no\b", reloc, re.I)
+        mcity = re.search(r"\b(?:in|to)\s+([A-Z][a-z]{2,})\b", raw_label)
+        target = mcity.group(1) if mcity else ""
+        to_city = f" to {target}" if target and target.lower() != city.lower() else ""
+        if willing:
+            txt = f"I'm currently based in {place} and I'm willing to relocate{to_city}."
+        else:
+            txt = (f"No, I'm currently based in {place} and I'm not planning to relocate{to_city}. "
+                   "I'm looking for remote roles.")
+        if f.maxlength and f.maxlength > 0:
+            txt = txt[:f.maxlength]
+        return FieldAction(f.ja_id, "fill", txt, 90, False,
+                           "location/relocation answered from profile.yaml (identity + relocation_willingness)")
+    if re.search(r"(are you (?:currently )?(?:in|based|located|staying) [a-z]+|where are you (?:currently )?(?:based|located|staying)|what is your current location\?)", label):
+        if not place:
+            return None
+        return FieldAction(f.ja_id, "fill", place, 85, False, "current location from profile.yaml")
+    if re.search(r"(when can you (?:join|start)|how soon can you (?:join|start)|earliest (?:date|time) you can (?:join|start)|joining date|available to join\?)", label):
+        days = prefs.get("available_to_join_days")
+        if days is None or str(days).strip() == "":
+            return None
+        try:
+            d = int(float(days))
+        except Exception:  # noqa: BLE001
+            return None
+        txt = "I can join immediately." if d <= 0 else f"I can join in {d} days."
+        note = str(prefs.get("availability") or "").strip()
+        if note:
+            txt += f" {note}"
+        if f.maxlength and f.maxlength > 0:
+            txt = txt[:f.maxlength]
+        return FieldAction(f.ja_id, "fill", txt, 85, False, "joining availability from profile.yaml")
+    return None
+
+
 def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | None:
     label = _norm(f.label or f.placeholder or f.aria_label)
     typ = (f.type or "").lower()
@@ -202,6 +470,17 @@ def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | Non
     e = _eeo_action(f, af)
     if e:
         return e
+
+    # multi-select skill checkboxes: check verified skills, leave unverified ones unchecked
+    if typ == "checkbox":
+        skc = _skill_checkbox_action(f, af)
+        if skc is not None:
+            return skc
+
+    # known logistics questions (relocation / current city / joining date) -> deterministic facts
+    lg = _logistics_action(f, af)
+    if lg is not None:
+        return lg
 
     education = af.get("education") or {}
     prefs = af.get("work_preferences") or {}
@@ -234,12 +513,11 @@ def _pass1_structured(f: Field, af: dict, resume_path: str) -> FieldAction | Non
         return FieldAction(f.ja_id, _option_action(typ), m, 75, False, note)
 
     if _WEEKLY_AVAIL_RX.search(label):
-        v = str(prefs.get("weekly_availability") or "").strip()
-        if v:
-            return FieldAction(f.ja_id, "fill", v, 80, False, "weekly availability from profile.yaml")
-        return _skip(f.ja_id, "weekly_availability not set in profile.yaml work_preferences — write it yourself")
+        return _weekly_action(f, prefs)
     if _SALARY_RX.search(label):
-        return _skip(f.ja_id, "compensation expectations not set in profile.yaml — left for you")
+        return _salary_action(f, label, prefs)
+    if _JOIN_RX.search(label):
+        return _join_days_action(f, label, prefs)
     if _NOTICE_RX.search(label):
         return _skip(f.ja_id, "notice period / exact start date not set — left for you")
     if _SOURCE_RX.search(label):
@@ -516,14 +794,26 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
         if role_match.get("eligibility_gap_note"):
             warnings.append(f"eligibility gap: {role_match['eligibility_gap_note']}")
 
+    phone_actions = _phone_actions(perception.fields, af)
     for f in perception.fields:
+        # split phone widget (country-code picker + national number) beats the generic phone fill
+        if f.ja_id in phone_actions:
+            out.append(phone_actions[f.ja_id])
+            continue
         # "Relevant Skills"-style boxes -> compact skills list (deterministic, before open-ended)
         sk = _skills_action(f, af)
         if sk is not None:
             out.append(sk)
             continue
-        # open-ended questions -> qa_writer
-        if qa_writer.is_open_ended(f.label, f.rows, f.maxlength):
+        # known logistics questions (relocation / current city / joining date) -> deterministic facts,
+        # even when the wording is long enough to look like an open-ended essay prompt
+        lg = _logistics_action(f, af)
+        if lg is not None:
+            out.append(lg)
+            continue
+        # open-ended questions -> qa_writer (a checkbox is never an essay box: "MCP" matches the
+        # stack archetype but is a skill checkbox handled deterministically in pass 1)
+        if (f.type or "").lower() != "checkbox" and qa_writer.is_open_ended(f.label, f.rows, f.maxlength):
             res = qa_writer.write_answer(client, f.label, facts=facts, jd_excerpt=jd_excerpt,
                                          ctx=ctx, maxlength=f.maxlength, rows=f.rows,
                                          job_title=job_title,

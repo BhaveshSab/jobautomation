@@ -952,3 +952,123 @@ def test_playwright_driver_env_strips_ide_node_hooks_and_restores_them(monkeypat
     # the launcher also clears the hooks before starting the daemon
     cmd = Path("JobAutoTelegramBot.cmd").read_text(encoding="utf-8")
     assert 'set "NODE_OPTIONS="' in cmd and 'set "CODEBUDDY_SESSION_ID="' in cmd
+
+
+# ---------------- Keka-style known questions: salary, availability, skills, phone, logistics ----------------
+
+def _af_with(**prefs):
+    import copy
+    af = copy.deepcopy(PROFILE["autofill"])
+    af["work_preferences"].update(prefs)
+    return af
+
+
+def test_salary_expected_monthly_is_converted_to_annual_usd():
+    af = _af_with(expected_salary={"amount": 600, "currency": "USD", "period": "month"},
+                  current_salary={"amount": 0, "currency": "USD", "period": "year"})
+    a = _pass1_structured(make_field("f-cur", "Current Gross base Salary - Annual (USD) *", "number"), af, "")
+    assert a.action == "fill" and a.value == "0"
+    b = _pass1_structured(make_field("f-exp", "Expected Gross base Salary - Annual (USD) *", "number"), af, "")
+    assert b.action == "fill" and b.value == "7200"
+    c = _pass1_structured(make_field("f-inr", "Expected CTC (INR, annual) *", "number"), af, "")
+    assert c.action == "skip" and c.needs_human and "INR" in c.reason
+    d = _pass1_structured(make_field("f-unset", "Expected salary (USD, annual)", "number"), PROFILE["autofill"], "")
+    assert d.action == "skip" and d.needs_human and "compensation" in d.reason
+
+
+def test_weekly_availability_radio_picks_full_time_option():
+    af = _af_with(weekly_availability="40 hours/week (flexible with college schedule, IST)")
+    f = make_field("f0-0015", "Please let us know the number of hrs you can work daily? (5 day work week) *",
+                   "radiogroup", tag="div", role="radiogroup",
+                   options=[{"label": "Upto 4-5 hrs daily (Part-time)"}, {"label": "Upto 8 hrs daily (Full-time)"}])
+    f.question = f.label
+    a = _pass1_structured(f, af, "")
+    assert a.action == "combobox_pick" and a.value == "Upto 8 hrs daily (Full-time)"
+
+
+def test_join_days_uses_profile_number_and_skips_when_unset():
+    af = _af_with(available_to_join_days=0)
+    a = _pass1_structured(make_field("f0-0013", "Available to Join (Days) *", "number"), af, "")
+    assert a.action == "fill" and a.value == "0"
+    b = _pass1_structured(make_field("f0-0013", "Available to Join (Days) *", "number"), PROFILE["autofill"], "")
+    assert b.action == "skip" and b.needs_human
+    af2 = _af_with(available_to_join_days=15)
+    c = _pass1_structured(make_field("f0-0013", "Available to Join (Days) *", "number"), af2, "")
+    assert c.action == "fill" and c.value == "15"
+
+
+def test_skill_checkboxes_tick_only_verified_stack():
+    import copy
+    af = copy.deepcopy(PROFILE["autofill"])
+    af["skills_summary"] = "Python, FastAPI, PostgreSQL, REST APIs, Git/GitHub Actions, RAG, MCP, JSON"
+    af["project_proof_bank"]["AuditLens"]["stack_exact"] = ["Python", "FastAPI", "PostgreSQL", "pgvector", "MCP", "JSON", "REST API", "Git"]
+    q = "Which of the following have you worked hands-on with?"
+    def cb(jid, lab):
+        f = make_field(jid, lab, "checkbox", tag="input")
+        f.question = q
+        return f
+    exp = {"Python": "check", "SQL": "uncheck", "JSON": "check", "Rest APIs": "check",
+           "LangChain": "uncheck", "LlamaIndex": "uncheck", "CrewAI": "uncheck", "Git": "check", "MCP": "check"}
+    for lab, want in exp.items():
+        a = _pass1_structured(cb("f-s", lab), af, "")
+        assert a is not None and a.action == want, (lab, a)
+    consent = make_field("f0-0029", "candidateConsent", "checkbox", tag="input")
+    consent.question = q
+    ca = _pass1_structured(consent, af, "")
+    assert ca.action == "skip" and ca.needs_human
+
+
+def test_phone_widget_splits_country_code_and_national_number():
+    import copy
+    af = copy.deepcopy(PROFILE["autofill"])
+    af["identity"]["phone"] = "+91 9664320613"
+    cc = make_field("f0-0006", "Select", "combobox", tag="span", role="combobox")
+    cc.options = [{"label": "+591 Bolivia"}, {"label": "+91 India"}]
+    ph = make_field("f0-0008", "Mobile Phone *", "text", name="mobilePhone.number")
+    perception = Perception(fields=[cc, ph], final_candidates=[], add_section_triggers=[], form_present=True,
+                            aria_snapshot="", frames=["https://iion.keka.com/careers/applyjob/70280"],
+                            password_present=False, unlabeled_ja_ids=[])
+    actions, _, _ = map_perception(perception, {"autofill": af}, client=None, jd_excerpt="", resume_path="")
+    by = {a.ja_id: a for a in actions}
+    assert by["f0-0006"].action == "combobox_pick" and by["f0-0006"].value == "+91 India"
+    assert by["f0-0008"].action == "fill" and by["f0-0008"].value == "9664320613"
+
+
+def test_combobox_score_prefers_exact_and_never_maps_91_to_591():
+    from jobautomation.autofill.actor import _combobox_score
+    assert _combobox_score("91", "91") == 100
+    assert _combobox_score("591", "91") == 0
+    assert _combobox_score("91india", "91") == 60
+    assert _combobox_score("919", "91") == 0
+
+
+def test_relocation_open_ended_gets_deterministic_profile_answer():
+    f = make_field("f0-0099", "Are you in Bangalore now? If not, do you have any willingness or plan to move to Bangalore?",
+                   "textarea", tag="textarea", rows=4)
+    perception = Perception(fields=[f], final_candidates=[], add_section_triggers=[], form_present=True,
+                            aria_snapshot="", frames=["https://iion.keka.com/careers/applyjob/70280"],
+                            password_present=False, unlabeled_ja_ids=[])
+    actions, _, _ = map_perception(perception, PROFILE, client=None, jd_excerpt="", resume_path="")
+    assert actions[0].action == "fill"
+    assert "Chandigarh" in actions[0].value and "not planning to relocate" in actions[0].value
+
+
+def test_url_host_typo_is_corrected_before_linting():
+    text = "Built AuditLens end to end. Repo: https://github.scom/BhaveshSab/auditlens"
+    fixed, applied = qa_writer._fix_url_typos(text, FACTS)
+    assert "https://github.com/BhaveshSab/auditlens" in fixed and "scom" not in fixed
+    assert applied and applied[0]["rule"] == "url_host_typo_fixed"
+    assert FACTS.url_info("https://github.com/BhaveshSab/auditlens") is not None
+
+
+def test_subquestion_answers_map_rebuilds_numbered_paragraphs():
+    subqs = [{"id": "1a", "text": "Give details of an Agentic AI App"}, {"id": "1b", "text": "Problem and solution"},
+             {"id": "1c", "text": "What results did it deliver?"}]
+    raw = {"answer": "1a. Built AuditLens.\n\n1b. The problem was grounded audits.",
+           "answers": {"1a": "Built AuditLens.", "1b": "The problem was grounded audits.", "1c": "88.2% single-agent accuracy."}}
+    out = qa_writer._assemble_subq_answer(raw["answer"], raw, subqs)
+    assert "1c. 88.2% single-agent accuracy." in out
+    assert out.index("1a.") < out.index("1b.") < out.index("1c.")
+    # a complete prose answer is left untouched
+    full = "1a. Built AuditLens.\n\n1b. Problem.\n\n1c. Results."
+    assert qa_writer._assemble_subq_answer(full, raw, subqs) == full

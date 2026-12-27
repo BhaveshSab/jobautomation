@@ -193,6 +193,22 @@ _LISTBOX_SEL = '[role=listbox], [role=menu], ul[class*=option i], div[class*=opt
 _OPTION_SEL = '[role=option], li[class*=option i], [role=menuitem]'
 
 
+def _combobox_score(nt: str, norm_want: str) -> int:
+    """Exact option wins; numeric codes (dial codes like 91) must match as a whole token."""
+    if not norm_want or not nt:
+        return 0
+    if nt == norm_want:
+        return 100
+    if norm_want.isdigit():
+        # "91" may match "91india" / "91mobile" but NEVER "591"
+        if nt.startswith(norm_want) and not nt[len(norm_want):len(norm_want) + 1].isdigit():
+            return 60
+        return 0
+    if len(norm_want) >= 3 and (norm_want in nt or nt in norm_want):
+        return 50
+    return 0
+
+
 def _find_combobox_option(page, want: str):
     """Best visible option matching `want` across every frame/portal, or None."""
     norm_want = _option_norm(want)
@@ -212,12 +228,7 @@ def _find_combobox_option(page, want: str):
                 txt = (o.inner_text() or "").strip()
                 if not txt:
                     continue
-                nt = _option_norm(txt)
-                score = 0
-                if nt == norm_want:
-                    score = 100
-                elif norm_want and (norm_want in nt or nt in norm_want):
-                    score = 50
+                score = _combobox_score(_option_norm(txt), norm_want)
                 if score > best_score:
                     best_score = score
                     best = o

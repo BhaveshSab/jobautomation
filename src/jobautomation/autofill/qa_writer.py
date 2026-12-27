@@ -1813,7 +1813,9 @@ def _build_rewrite_prompt(question: str, draft: str, errors: list[LintError], fa
     extra = ""
     if len(subqs) >= 2:
         extra += ("\nSUB-QUESTIONS (number every answer like the page: 1a., 1b., 2., ...):\n"
-                  + "\n".join(f"  {s['id']}. {s['text']}" for s in subqs) + "\n")
+                  + "\n".join(f"  {s['id']}. {s['text']}" for s in subqs) + "\n"
+                  + "The rewritten answer MUST contain one numbered paragraph per id, each starting on its own line with "
+                  + ", ".join(f"{s['id']}." for s in subqs) + " — never drop or merge a sub-part.\n")
     rm = role_match or {}
     if rm.get("advantages"):
         extra += "\nJD ADVANTAGES TO SURFACE: " + " | ".join(str(a) for a in rm["advantages"][:3]) + "\n"
@@ -1983,10 +1985,107 @@ def _record_use(ctx: FormContext, lead: str, text: str, facts: Facts) -> None:
             ctx.used_metrics.append(tok)
 
 
+def _edit_distance_le(a: str, b: str, limit: int = 2) -> bool:
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > limit:
+        return False
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] <= limit
+
+
+def _fix_url_typos(text: str, facts: "Facts") -> tuple[str, list[dict]]:
+    """Correct small host typos in URLs (github.scom -> github.com) against verified profile URLs."""
+    from urllib.parse import urlsplit
+    applied: list[dict] = []
+    vurls = getattr(facts, "verified_urls", None) or {}
+    if not text or not vurls:
+        return text, applied
+    raws = []
+    for norm, info in vurls.items():
+        if isinstance(info, dict):
+            raws.append((str(info.get("raw") or norm), norm))
+        else:
+            raws.append((str(norm), str(norm)))
+
+    def _rep(m):
+        u = m.group(0)
+        if facts.url_info(u) is not None:
+            return u
+        try:
+            pu = urlsplit(u)
+        except Exception:  # noqa: BLE001
+            return u
+        hu = (pu.hostname or "").lower()
+        path_u = (pu.path or "").rstrip("/").lower()
+        for raw, _norm in raws:
+            try:
+                pv = urlsplit(raw)
+            except Exception:  # noqa: BLE001
+                continue
+            hv = (pv.hostname or "").lower()
+            if not hv or hv == hu:
+                continue
+            if (pu.scheme or "https").lower() != (pv.scheme or "https").lower():
+                continue
+            if (pv.path or "").rstrip("/").lower() != path_u:
+                continue
+            hu_bare = hu[4:] if hu.startswith("www.") else hu
+            hv_bare = hv[4:] if hv.startswith("www.") else hv
+            if not _edit_distance_le(hu_bare, hv_bare, 2):
+                continue
+            fixed = u.replace(pu.netloc, pv.netloc, 1)
+            applied.append({"rule": "url_host_typo_fixed", "before": u[:120], "after": fixed[:120]})
+            return fixed
+        return u
+
+    out = _URL_RX.sub(_rep, text)
+    return out, applied
+
+
+def _assemble_subq_answer(text: str, raw, subqs: list[dict]) -> str:
+    """If the model returned a per-sub-question `answers` map, rebuild the numbered paragraphs from it.
+
+    The linter requires one numbered paragraph per sub-question (1a., 1b., 1c.); models sometimes
+    merge or drop a part in the prose `answer` while still returning the complete `answers` map.
+    """
+    if not subqs or not isinstance(raw, dict):
+        return text
+    ans = raw.get("answers")
+    if not isinstance(ans, dict):
+        return text
+    need = {str(s.get("id")).lower() for s in subqs}
+    numbered = {k.lower() for k in question_parser.parse_numbered_sections(text or "")}
+    if need.issubset(numbered):
+        return text
+    parts: list[str] = []
+    for s in subqs:
+        sid = str(s.get("id"))
+        val = ans.get(sid)
+        if val is None:
+            val = ans.get(sid.lower(), ans.get(sid.upper()))
+        if isinstance(val, list):
+            val = " ".join(str(x) for x in val)
+        val = str(val or "").strip()
+        val = re.sub(r"^\s*" + re.escape(sid) + r"[.):]?\s*", "", val, flags=re.I)
+        if not val:
+            return text
+        parts.append(f"{sid}. {val}")
+    return "\n\n".join(parts)
+
+
 def _finalize_text(raw_text: str, *, question: str, tier: tuple[str, int, int],
-                   maxlength: int | None) -> tuple[str, list[dict]]:
+                   maxlength: int | None, facts: "Facts | None" = None) -> tuple[str, list[dict]]:
     text = _banned_opener_fix(raw_text)
     text, norm = normalize_formatting(text, question=question)
+    if facts is not None:
+        text, url_norm = _fix_url_typos(text, facts)
+        norm.extend(url_norm)
     text = _fit_length(text, tier, maxlength)
     return text, norm
 
@@ -2074,7 +2173,7 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
         raw = _offline_answer(arch, facts, jd_excerpt, lead)
         if not raw:
             return _result("", True, [], ["no Gemini key — open-ended answer needs you"])
-        text, norm = _finalize_text(raw, question=question, tier=tier, maxlength=maxlength)
+        text, norm = _finalize_text(raw, question=question, tier=tier, maxlength=maxlength, facts=facts)
         normalizations.extend(norm)
         aud = _audit(text)
         bad = [e for e in aud.errors if e.severity == "hard" or (e.code not in SOFT_CODES and e.severity in ("style", "warn"))]
@@ -2094,10 +2193,12 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
         text = str(raw.get("answer") or "").strip()
         needs_human = bool(raw.get("needs_human"))
         reason = str(raw.get("reason") or "")
+        if subqs and not needs_human:
+            text = _assemble_subq_answer(text, raw, subqs)
     if needs_human or not text:
         return _result("", True, [], [reason or "LLM flagged needs_human (missing verified fact)"])
 
-    text, norm = _finalize_text(text, question=question, tier=tier, maxlength=maxlength)
+    text, norm = _finalize_text(text, question=question, tier=tier, maxlength=maxlength, facts=facts)
     normalizations.extend(norm)
     aud = _audit(text)
     errs = aud.errors
@@ -2117,6 +2218,8 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
     text2 = ""
     if isinstance(raw2, dict) and not raw2.get("needs_human"):
         text2 = str(raw2.get("answer") or "").strip()
+        if subqs:
+            text2 = _assemble_subq_answer(text2, raw2, subqs)
     if not text2:
         # rewrite unavailable — keep only if no hard problem remains
         hard = _hard(errs)
@@ -2127,7 +2230,7 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
         _record_use(ctx, lead, text, facts)
         return _result(text, False, errs, [_fmt(e) for e in errs], aud)
 
-    text2, norm2 = _finalize_text(text2, question=question, tier=tier, maxlength=maxlength)
+    text2, norm2 = _finalize_text(text2, question=question, tier=tier, maxlength=maxlength, facts=facts)
     normalizations.extend(norm2)
     aud2 = _audit(text2)
     errs2 = aud2.errors
@@ -2146,8 +2249,9 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
                                     role_match=rm or None, docs=docs)
         raw3 = _gemini_json(client, rw2, max_output_tokens=900)
         if isinstance(raw3, dict) and not raw3.get("needs_human") and str(raw3.get("answer") or "").strip():
-            cand, norm3 = _finalize_text(str(raw3["answer"]).strip(), question=question, tier=tier,
-                                         maxlength=maxlength)
+            cand, norm3 = _finalize_text(
+                _assemble_subq_answer(str(raw3["answer"]).strip(), raw3, subqs) if subqs else str(raw3["answer"]).strip(),
+                question=question, tier=tier, maxlength=maxlength, facts=facts)
             aud3 = _audit(cand)
             errs3 = aud3.errors
             hard3 = _hard(errs3)

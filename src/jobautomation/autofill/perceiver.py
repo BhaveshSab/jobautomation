@@ -128,7 +128,7 @@ _WALKER_JS = r"""
     const al = el.getAttribute('aria-label');
     if (al && al.trim()) return al.trim();
     // 5) closest question-ish container (Google Forms listitem / fieldset legend / form groups)
-    const cont = el.closest && el.closest('[role=listitem], fieldset, [role=group], .form-group, .form-field, .field, .question, .jobs-easy-apply-form-section__grouping');
+    const cont = el.closest && el.closest('[role=listitem], fieldset, [role=group], .form-group, .form-field, .field, .question, .validation, .jobs-easy-apply-form-section__grouping');
     if (cont) {
       const h = cont.querySelector('legend, [role=heading], h1, h2, h3, h4, h5, h6, .freebirdFormviewerComponentsQuestionBaseTitle, .fb-form-element-label');
       if (h && h.innerText.trim()) return h.innerText.trim();
@@ -138,6 +138,30 @@ _WALKER_JS = r"""
     // 6) placeholder / name as last resorts
     const ph = el.getAttribute('placeholder'); if (ph && ph.trim()) return ph.trim();
     const nm = el.getAttribute('name'); if (nm) return nm.replace(/[_\-\[\]]/g, ' ').trim();
+    return '';
+  }
+  // Question text for a radio/checkbox member: the option's own label is NOT the question.
+  // Walk up the ancestors looking for a sibling/ancestor label, legend or heading that is
+  // not the option label (e.g. Keka: .validation > label = question, .form-check-label = option).
+  function questionOf(el, optionLabel) {
+    const opt = (optionLabel || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    let node = el.parentElement;
+    for (let depth = 0; depth < 6 && node; depth++, node = node.parentElement) {
+      let cands = [];
+      try {
+        cands = Array.from(node.querySelectorAll(':scope > label, :scope > legend, :scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6, :scope > div > label, :scope > div > legend, :scope > div > [role=heading]'));
+      } catch (e) { cands = []; }
+      for (const l of cands) {
+        if (l.contains(el)) continue;
+        if (l.classList && l.classList.contains('form-check-label')) continue;
+        const t = (l.innerText || '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length < 5) continue;
+        const low = t.toLowerCase();
+        if (low === opt) continue;
+        if (/^(select|choose|please select|type your response|option)\b/i.test(low) && low.length < 18) continue;
+        return t;
+      }
+    }
     return '';
   }
   function optionsOf(el) {
@@ -191,6 +215,9 @@ _WALKER_JS = r"""
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
+    // select2 renders a visible span inside the real combobox container; that span is display
+    // text, not a fillable field (typing into it fails and duplicates the combobox).
+    if (el.closest && el.closest('.select2-selection') && !(el.classList && el.classList.contains('select2-selection'))) continue;
 
     // ---- final-submit candidates (never clicked) ----
     const isSubmitBtn = (tag === 'input' && (type === 'submit' || type === 'image')) ||
@@ -226,13 +253,14 @@ _WALKER_JS = r"""
       info.checked = el.checked;
       info.current_value = (el.value || '').slice(0, 100);
       info.option_label = labelText(el).replace(/\s+/g, ' ').trim().slice(0, 150);
-      // the QUESTION text lives in the container (legend/listitem/heading), not the wrapping label
-      const cont = el.closest && el.closest('[role=listitem], fieldset, [role=group], .form-group, .form-field, .field, .question');
+      // the QUESTION text lives in the container/ancestor (legend/listitem/label), not the option's own label
+      const cont = el.closest && el.closest('[role=listitem], fieldset, [role=group], .form-group, .form-field, .field, .question, .validation');
       let q = '';
       if (cont) {
-        const h = cont.querySelector('legend, [role=heading], h1, h2, h3, h4, h5, h6, [class*=title], [class*=label], [class*=question]');
-        q = ((h && h.innerText) || (cont.innerText || '').trim().split('\n')[0] || '').replace(/\s+/g, ' ').trim();
+        const h = cont.querySelector('legend, [role=heading], h1, h2, h3, h4, h5, h6, .freebirdFormviewerComponentsQuestionBaseTitle, .fb-form-element-label');
+        q = ((h && h.innerText) || '').replace(/\s+/g, ' ').trim();
       }
+      if (!q || q.toLowerCase() === info.option_label.toLowerCase()) q = questionOf(el, info.option_label);
       info.question = q.slice(0, 250);
       if (/\*\s*$/.test(info.question) || /\brequired\b/i.test(info.question)) info.required = true;
       out.fields.push(info);
