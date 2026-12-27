@@ -253,18 +253,68 @@ def _registrable(host: str) -> str:
     return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "").lower()
 
 
-def fetch_docs_snapshot(urls: list[str], *, company_domain: str = "", fetcher=None,
-                        timeout: float = 10.0, max_pages: int = 2) -> dict:
-    """Fetch homepage + 1 docs page (same-site allowlist, timeout <= 10 s) as an untrusted snapshot.
+def default_docs_fetcher(url: str, *, timeout: float = 10.0) -> str:
+    """Fetch one required-reading page (e.g. company homepage / docs site) as plain text.
 
-    Failure (or no fetcher configured) -> status "not_fetched" with the review notice
+    Direct HTTP first (shared polite session, timeout capped at 10 s); if that yields too little
+    readable text (JS-only page or blocked), one reader-proxy fallback. Returns "" on failure so
+    `fetch_docs_snapshot` records `not_fetched` + the review notice instead of guessing.
+    """
+    from . import http
+    from .textutil import strip_html
+
+    t = max(1.0, min(float(timeout or 10.0), 10.0))
+
+    def _plain(body: str) -> str:
+        b = body or ""
+        head = b[:800].lower()
+        if "<html" in head or "<!doctype" in head or "<body" in head or "<script" in head:
+            return strip_html(b)
+        return b
+
+    def _resp_text(r) -> str:
+        # HTML without a charset header decodes as latin-1 in requests -> mojibake; prefer UTF-8 bytes.
+        enc = (getattr(r, "encoding", "") or "").lower()
+        content = getattr(r, "content", None)
+        if isinstance(content, (bytes, bytearray)) and enc in ("", "iso-8859-1", "latin-1", "ascii"):
+            try:
+                return bytes(content).decode("utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+        return getattr(r, "text", "") or ""
+
+    try:
+        r = http.get(url, timeout=t, headers={"Accept": "text/html,application/xhtml+xml,text/plain,*/*;q=0.8"})
+        if getattr(r, "status_code", 0) == 200:
+            txt = _plain(_resp_text(r))
+            if len(txt.strip()) >= 80:
+                return txt
+    except Exception as e:  # noqa: BLE001
+        log.info("docs fetch failed for %s: %s", url, type(e).__name__)
+    try:
+        jr = http.get(f"https://r.jina.ai/{url}", timeout=t, headers={"X-Return-Format": "text"})
+        if getattr(jr, "status_code", 0) == 200 and len(_resp_text(jr).strip()) >= 80:
+            return _resp_text(jr)
+    except Exception as e:  # noqa: BLE001
+        log.info("docs reader fallback failed for %s: %s", url, type(e).__name__)
+    return ""
+
+
+def fetch_docs_snapshot(urls: list[str], *, company_domain: str = "", fetcher=None,
+                        timeout: float = 10.0, max_pages: int = 3) -> dict:
+    """Fetch the required-reading pages (same-site allowlist, timeout <= 10 s) as an untrusted snapshot.
+
+    Every required URL (up to max_pages, each page capped so one page cannot crowd out the others)
+    is read; failure (or no fetcher configured) -> status "not_fetched" with the review notice
     "Add 1 concrete detail you noticed in <docs_url> before sending."
     """
     urls = [u for u in (urls or []) if u.startswith("http")]
     if not urls:
         return {"status": "skipped", "urls": [], "text": "", "warning": ""}
     primary = urls[0]
-    allowed = _registrable(company_domain) if company_domain else _registrable(urlparse(primary).hostname or "")
+    raw_domain = (company_domain or "").strip()
+    dom_host = urlparse(raw_domain if "://" in raw_domain else f"https://{raw_domain}").hostname or ""
+    allowed = _registrable(dom_host) if dom_host else ""
     if not allowed:
         allowed = _registrable(urlparse(primary).hostname or "")
     notice = f"Add 1 concrete detail you noticed in {primary} before sending."
@@ -282,7 +332,7 @@ def fetch_docs_snapshot(urls: list[str], *, company_domain: str = "", fetcher=No
             raw = None
         if not raw:
             continue
-        clean = sanitize_untrusted(str(raw))
+        clean = sanitize_untrusted(str(raw), max_chars=900)
         if len(clean) < 40:
             continue
         pages.append({"url": u, "text": clean})
@@ -292,7 +342,7 @@ def fetch_docs_snapshot(urls: list[str], *, company_domain: str = "", fetcher=No
     return {
         "status": "ok",
         "urls": [p["url"] for p in pages],
-        "text": "\n\n".join(f"[{p['url']}]\n{p['text']}" for p in pages)[:2200],
+        "text": "\n\n".join(f"[{p['url']}]\n{p['text']}" for p in pages)[:2400],
         "warning": "",
     }
 

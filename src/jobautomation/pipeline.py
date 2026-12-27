@@ -520,9 +520,6 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     from . import question_parser, role_matcher
     from .autofill import qa_writer as qa_engine
 
-    base_prompt = build_draft_prompt(lead, profile)
-    if note:
-        base_prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
     is_li = is_linkedin_lead(lead)
     post_lane = is_li or is_paste_like(lead.source) or (lead.lane or "") == "paste"
     app_info = application_instructions(lead.raw_text or "") if post_lane else {}
@@ -530,11 +527,17 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
     is_application = bool(post_lane and not is_li and (
         app_info.get("is_email_apply") or questions or posted_subject or app_info.get("asks_resume")))
-    # shared posting parse + role match (only for pasted/URL posts, deterministic, no network)
+    # shared posting parse + role match (pasted/URL posts). Required-reading URLs in the post
+    # (e.g. company homepage + docs site) are fetched ONCE here before drafting, same-site allowlist,
+    # <=10 s per page, so the model actually reads them and the shared linter sees the snapshot.
     posting = question_parser.parse_posting(
         lead.raw_text or "", role=lead.role or "", company=lead.company or "",
         apply_email=(lead.contact_email or ""),
-        company_domain=lead.company_domain or lead.domain or "") if post_lane else {}
+        company_domain=lead.company_domain or lead.domain or "",
+        docs_fetcher=question_parser.default_docs_fetcher) if post_lane else {}
+    base_prompt = build_draft_prompt(lead, profile, posting=posting or None)
+    if note:
+        base_prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
     sub_questions = list(posting.get("sub_questions") or []) if is_application else []
     role_title = str(posting.get("role_title") or lead.role or "").strip() if post_lane else ""
     role_match = role_matcher.match_role(

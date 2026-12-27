@@ -494,7 +494,9 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
     # open-ended box is written with the same prompt/audit as the email drafter (no second ruleset).
     posting: dict = {}
     try:
-        posting = question_parser.parse_posting(jd_excerpt or "", role=job_title or "")
+        posting = question_parser.parse_posting(
+            jd_excerpt or "", role=job_title or "",
+            docs_fetcher=question_parser.default_docs_fetcher)
     except Exception as e:  # noqa: BLE001
         log.info("posting parse failed in /fill: %s", type(e).__name__)
         posting = {}
@@ -526,6 +528,7 @@ def map_perception(perception: Perception, profile: dict, *, client, jd_excerpt:
                                          ctx=ctx, maxlength=f.maxlength, rows=f.rows,
                                          job_title=job_title,
                                          role_match=role_match or None,
+                                         docs=posting.get("docs_snapshot") or None,
                                          duration_hint=str(posting.get("duration") or ""))
             qtag = _qa_tag(f.label)
             res_warnings = list(res.get("warnings") or [])

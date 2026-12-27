@@ -197,6 +197,111 @@ def test_docs_fetch_failure_is_flagged_and_prompt_injection_is_stripped():
     assert snap3["status"] in ("ok", "not_fetched")
 
 
+def test_required_reading_pages_are_fetched_before_drafting(settings, db, monkeypatch):
+    """The posting's 'links to read before answering' must actually be read before drafting."""
+    from jobautomation import pipeline as pl
+    from jobautomation.prompts import build_draft_prompt
+    from test_application_questions import _supero_lead, _FakeQuestionGemini
+
+    home = ("Supero provides the multi-tenant backend, security, APIs and workflows for AI-built apps. "
+            "Auth, roles, field permissions and deployment are managed by the platform.")
+    docs = ("Supero documentation: it sits on your existing database and adds tenant isolation, roles and "
+            "field rules, workflows and integrations. Runtime services run per tenant.")
+    calls = []
+
+    def fake_fetcher(url, timeout=10.0):
+        calls.append(url)
+        return home if "www.supero.dev" in url else docs
+
+    monkeypatch.setattr(question_parser, "default_docs_fetcher", fake_fetcher)
+    gem = _FakeQuestionGemini()
+    out = pl._draft_for_lead(_supero_lead(), settings, db, gem, load_profile())
+    # both required-reading URLs were fetched exactly once, before the prompt was built
+    assert calls == ["https://www.supero.dev/", "https://docs.supero.dev/"]
+    prompt = gem.prompts[0]
+    assert "<docs_snapshot>" in prompt and "Required reading WAS fetched" in prompt
+    assert "multi-tenant backend" in prompt and "tenant isolation" in prompt   # homepage AND docs page
+    assert "Add 1 concrete detail" not in prompt
+    assert "Docs check: read https://www.supero.dev/, https://docs.supero.dev/" in (out.audit_summary or "")
+    assert "DOCS_NOT_READ_NOTICE" not in (out.audit_json or "")
+    # the standalone prompt builder fetches too when no parsed posting is passed in
+    calls.clear()
+    p2 = build_draft_prompt(_supero_lead(), load_profile())
+    assert calls == ["https://www.supero.dev/", "https://docs.supero.dev/"]
+    assert "tenant isolation" in p2 and "<docs_snapshot>" in p2
+    # a failed fetch keeps the honest fallback warning (never pretends the docs were read)
+    def boom(url, timeout=10.0):
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(question_parser, "default_docs_fetcher", boom)
+    posting = question_parser.parse_posting(
+        SUPERO_PASTE, role=ROLE, company="Supero", company_domain="supero.dev",
+        docs_fetcher=question_parser.default_docs_fetcher)
+    assert posting["docs_snapshot"]["status"] == "not_fetched"
+    assert "DOCS_NOT_READ_NOTICE" in [w["code"] for w in posting["warnings"]]
+
+
+def test_default_docs_fetcher_strips_html_fixes_utf8_and_falls_back_to_reader(monkeypatch):
+    from jobautomation import http as http_mod
+
+    class _Resp:
+        def __init__(self, status_code=200, content=b"", encoding="utf-8", text=""):
+            self.status_code = status_code
+            self.content = content
+            self.encoding = encoding
+            self.text = text
+
+    html = ("<html><head><script>evil()</script></head><body><h1>Supero</h1>"
+            "<p>Supero provides the multi-tenant backend · Auth · Workflows for AI-built apps.</p></body></html>")
+    raw = html.encode("utf-8")
+    seen = []
+
+    def fake_get(url, **kw):
+        seen.append(url)
+        if url.startswith("https://www.supero.dev"):
+            # requests decodes HTML without a charset header as latin-1 -> mojibake unless re-decoded as UTF-8
+            return _Resp(content=raw, encoding="ISO-8859-1", text=raw.decode("latin-1"))
+        if url.startswith("https://r.jina.ai/https://docs.supero.dev"):
+            t = "Reader text: Supero docs describe tenant isolation and roles on your own database."
+            return _Resp(content=t.encode("utf-8"), text=t)
+        return _Resp(status_code=503, content=b"", text="")
+
+    monkeypatch.setattr(http_mod, "get", fake_get)
+    home_txt = question_parser.default_docs_fetcher("https://www.supero.dev/", timeout=5.0)
+    assert "multi-tenant backend" in home_txt and "·" in home_txt
+    assert "<" not in home_txt and "evil()" not in home_txt
+    docs_txt = question_parser.default_docs_fetcher("https://docs.supero.dev/", timeout=5.0)
+    assert "tenant isolation" in docs_txt
+    assert "https://r.jina.ai/https://docs.supero.dev/" in seen
+    # total failure -> empty string so the caller records not_fetched + the review notice
+    def dead(url, **kw):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(http_mod, "get", dead)
+    assert question_parser.default_docs_fetcher("https://docs.supero.dev/") == ""
+
+
+def test_docs_snapshot_ok_clears_notice_in_email_audit_and_fill_prompt():
+    _profile, facts, raw, posting, rm = _supero_context()
+    ok_docs = {
+        "status": "ok", "urls": ["https://www.supero.dev/", "https://docs.supero.dev/"], "warning": "",
+        "text": "[https://www.supero.dev/]\nSupero provides the multi-tenant backend for AI-built apps.\n\n"
+                "[https://docs.supero.dev/]\nSupero sits on your existing database and adds tenant isolation and roles.",
+    }
+    posting_ok = dict(posting, docs_snapshot=ok_docs)
+    aud = _audit_email(SUPERO_GOOD_BODY, SUPERO_GOOD_SUBJECT, posting_ok, rm, facts, raw)
+    assert aud.hard_codes == [] and aud.soft_codes == []
+    assert "DOCS_NOT_READ_NOTICE" not in aud.review_codes
+    # /fill writer: fetched docs are in the prompt and the notice is cleared
+    q = "What does the Supero platform do?"
+    llm = _FakeLLM("Supero provides the multi-tenant backend for AI-built apps and adds tenant isolation and roles.")
+    qa_writer.write_answer(llm, q, facts=facts, jd_excerpt=raw, job_title=ROLE, docs=ok_docs)
+    assert "<docs_snapshot>" in llm.prompts[0] and "tenant isolation" in llm.prompts[0]
+    aud_fill = qa_writer.audit_text("Supero provides the multi-tenant backend for AI-built apps.", facts=facts,
+                                    mode="fill", jd_excerpt=raw, question=q, job_title=ROLE, docs=ok_docs)
+    assert "DOCS_NOT_READ_NOTICE" not in aud_fill.review_codes
+
+
 def test_same_linter_governs_email_and_fill_answers():
     _profile, facts, raw, posting, rm = _supero_context()
     # (a) email mode: the bad fixture's codes
