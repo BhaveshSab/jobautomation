@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -910,6 +911,35 @@ def _apply_classification(lead: Lead, cls: dict) -> None:
 
 
 # ----------------------- single-lead pipeline (manual paste / add-url / process_lead) -----------------------
+def _post_signature(text: str) -> str:
+    t = (text or "").split("--- site ---")[0]
+    t = re.sub(r"\s+", " ", t).strip().lower()
+    if not t:
+        return ""
+    return hashlib.sha1(t[:6000].encode("utf-8", "ignore")).hexdigest()
+
+
+def _same_post_lead_id(db: Database, lead: Lead) -> int | None:
+    """Existing lead row created from the same user-supplied post (same URL or same post text)."""
+    url = (lead.source_url or "").strip()
+    if url:
+        row = db.find_by_source_url(url)
+        if row is not None:
+            return int(row["id"])
+    dom = lead.company_domain or lead.domain
+    sig = _post_signature(lead.raw_text)
+    if not dom or not sig:
+        return None
+    try:
+        rows = db.find_leads_by_domain(dom, limit=20)
+    except Exception:  # noqa: BLE001
+        return None
+    for row in rows:
+        if (row["source"] or "") in ("paste", "linkedin") and _post_signature(row["raw_text"] or "") == sig:
+            return int(row["id"])
+    return None
+
+
 def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enricher: Enricher,
                  profile: dict, *, skip_cap: bool = False, force: bool = False,
                  notify_fn=None) -> str:
@@ -921,7 +951,17 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     if not force and lead.company_domain:
         on_cd, why = db.is_company_on_cooldown(lead.company_domain, settings.company_cooldown_days)
         if on_cd:
-            return "duplicate"
+            # Re-sending the SAME post (user pasted it again, e.g. after a rules fix) regenerates that lead
+            # in place instead of being blocked by the company cooldown. A different post at the same company
+            # is still a duplicate.
+            if is_paste_like(lead.source):
+                existing_id = _same_post_lead_id(db, lead)
+            if existing_id is None:
+                return "duplicate"
+            lead.id = existing_id
+            db.update_lead(existing_id, status=STATUS_NEW, gmail_draft_id="", gmail_message_id="",
+                           gmail_thread_id="", subject="", body="", attach_resume=0, drafted_at="",
+                           last_error="")
 
     reasons = policy_violations(lead, settings) if not force else []
     av = age_violation(lead, settings) if not force else ""
@@ -930,7 +970,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     if reasons:
         lead.status = STATUS_REJECTED_HARD
         lead.last_error = "; ".join(reasons)
-        db.insert_lead(lead)
+        _persist(db, lead, existing_id)
         return lead.status
 
     target = lead.domain or ("" if "linkedin.com" in (lead.source_url or "").lower() else lead.source_url)
@@ -946,7 +986,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             lead.retry_count = 1
             lead.last_attempt_at = utcnow()
             lead.last_error = "transient site fetch failure — retryable next run"
-            db.insert_lead(lead)
+            _persist(db, lead, existing_id)
             return lead.status
 
     combined = f"{lead.raw_text[:5000]}\n\n{lead.site_text[:4500]}".strip()
@@ -960,19 +1000,19 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         if is_paste_like(lead.source) and not lead.is_genuine:
             lead.status = STATUS_REJECTED_HARD
             lead.last_error = f"classifier: not genuine ({lead.genuineness_confidence})"
-            db.insert_lead(lead)
+            _persist(db, lead, existing_id)
             return lead.status
         post_reasons = policy_violations(lead, settings)
         if post_reasons:
             lead.status = STATUS_REJECTED_HARD
             lead.last_error = "; ".join(post_reasons)
-            db.insert_lead(lead)
+            _persist(db, lead, existing_id)
             return lead.status
         pre_floor = _pre_score_floor(lead, settings)
         if lead.score < pre_floor:
             lead.status = STATUS_REJECTED_SCORE
             lead.last_error = f"post-site score {lead.score} below pre-enrichment floor {pre_floor}"
-            db.insert_lead(lead)
+            _persist(db, lead, existing_id)
             return lead.status
 
     if not skip_cap and db.drafts_made_today() >= settings.daily_draft_cap:
@@ -1000,12 +1040,12 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
                     lead.email_verification_status = lead.verify_status
                     break
     if lead.status == STATUS_HELD_ACCEPT_ALL:
-        _persist(db, lead)
+        _persist(db, lead, existing_id)
         return lead.status
     if not paste_draft_relaxed and (not lead.contact_email or lead.verify_status not in settings.sendable_verify_statuses):
         lead.status = STATUS_REJECTED_HARD
         lead.last_error = lead.last_error or f"email verification failed/unusable ({lead.verify_status})"
-        _persist(db, lead)
+        _persist(db, lead, existing_id)
         return lead.status
 
     lead.score = score_lead(lead, settings)
@@ -1013,7 +1053,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     if lead.score < final_threshold and not force:
         lead.status = STATUS_REJECTED_SCORE
         lead.last_error = f"post-enrichment score {lead.score} < {final_threshold}"
-        _persist(db, lead)
+        _persist(db, lead, existing_id)
         return lead.status
 
     if gemini.available:
@@ -1023,13 +1063,13 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             # Keep paid enrichment intact for later `jobauto draft-pending`
             lead.status = STATUS_ENRICHED
             lead.last_error = f"draft failed validation after retry: {e}"
-            _persist(db, lead)
+            _persist(db, lead, existing_id)
             return lead.status
     else:
         lead.status = STATUS_ENRICHED
         lead.last_error = "no LLM API key (Gemini/OpenRouter/Groq) — enriched & parked for `jobauto draft-pending`"
 
-    lid = _persist(db, lead)
+    lid = _persist(db, lead, existing_id)
     if lid and draft_auto and lead.status == STATUS_DRAFTED:
         from .review import ensure_gmail_draft
         ensure_gmail_draft(lid, settings, db)

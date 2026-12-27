@@ -293,52 +293,49 @@ def test_linkedin_post_without_email_finds_company_member_after_author_miss(sett
     assert lead.verify_status == "valid"
 
 
-def test_process_lead_magdox_paste_creates_gmail_draft_with_cv_attached(settings, db, monkeypatch):
+class _MagdoxGemini:
+    available = True
+
+    def __init__(self):
+        self.prompts = []
+
+    def classify_lead(self, text, **kw):
+        return {"is_genuine": True, "confidence": 92, "work_mode": "remote", "remote_india_eligible": True,
+                "pay_status": "unknown", "pay_evidence": "", "is_scam_or_paid_program": False,
+                "scam_evidence": "", "funding_stage": "none", "funding_days_ago": None,
+                "decision_makers": [], "role": "Software Engineer Intern (Full Stack)",
+                "company": "MAGDOX", "reason": "genuine remote internship"}
+
+    def extract_people(self, text):
+        return []
+
+    def draft_email(self, prompt):
+        self.prompts.append(prompt)
+        return {
+            "fit": "backend",
+            "subject": "Application: Software Engineer Intern (Full Stack)",
+            "body": GOOD_APPLICATION_BODY,
+            "matched_project": "VendorBridge + AssetFlow",
+            "resume_track": "backend",
+            "one_line_hook": "Go/Postgres + React/Python intern application",
+            "attach_resume": True,
+            "personalization_evidence": "Build features and fix bugs in our Go and PostgreSQL backend",
+            "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "", "linkedin_connect_note": "",
+            "reason": "direct application to a posted role",
+        }
+
+
+def _wire_magdox(settings, monkeypatch):
     import jobautomation.enrich as enrich_mod
     from jobautomation import pipeline as pl, review
     from jobautomation.enrich import Enricher
-    from jobautomation.profile import load_profile
-    from jobautomation.sources import collect_paste_text
 
     settings.paste_require_email = False
     settings.send_mode = "draft"
     settings.auto_gmail_drafts = True
     settings.reject_unpaid = True
     settings.require_remote = True
-    lead, _ = collect_paste_text(MAGDOX_POST)
-
-    class FakeGemini:
-        available = True
-
-        def __init__(self):
-            self.prompts = []
-
-        def classify_lead(self, text, **kw):
-            return {"is_genuine": True, "confidence": 92, "work_mode": "remote", "remote_india_eligible": True,
-                    "pay_status": "unknown", "pay_evidence": "", "is_scam_or_paid_program": False,
-                    "scam_evidence": "", "funding_stage": "none", "funding_days_ago": None,
-                    "decision_makers": [], "role": "Software Engineer Intern (Full Stack)",
-                    "company": "MAGDOX", "reason": "genuine remote internship"}
-
-        def extract_people(self, text):
-            return []
-
-        def draft_email(self, prompt):
-            self.prompts.append(prompt)
-            return {
-                "fit": "backend",
-                "subject": "Application: Software Engineer Intern (Full Stack)",
-                "body": GOOD_APPLICATION_BODY,
-                "matched_project": "VendorBridge + AssetFlow",
-                "resume_track": "backend",
-                "one_line_hook": "Go/Postgres + React/Python intern application",
-                "attach_resume": True,
-                "personalization_evidence": "Build features and fix bugs in our Go and PostgreSQL backend",
-                "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "", "linkedin_connect_note": "",
-                "reason": "direct application to a posted role",
-            }
-
-    gem = FakeGemini()
+    gem = _MagdoxGemini()
     monkeypatch.setattr(pl, "fetch_site_text_detailed",
                         lambda target, s, **kw: ("MAGDOX builds FDIE firmware security for connected devices.",
                                                  {"ok": True, "transient": False, "emails": []}))
@@ -347,7 +344,20 @@ def test_process_lead_magdox_paste_creates_gmail_draft_with_cv_attached(settings
     captured = []
     monkeypatch.setattr(review.gmail, "send_or_draft",
                         lambda s, **kw: captured.append(kw) or {"mode": "draft", "id": "gd1", "message_id": "m1", "threadId": "t1"})
-    enr = Enricher(settings, db, gemini=gem)
+    return gem, Enricher(settings, db_ref[0], gemini=gem), captured
+
+
+db_ref = [None]
+
+
+def test_process_lead_magdox_paste_creates_gmail_draft_with_cv_attached(settings, db, monkeypatch):
+    from jobautomation import pipeline as pl
+    from jobautomation.profile import load_profile
+    from jobautomation.sources import collect_paste_text
+
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    db_ref[0] = db
+    gem, enr, captured = _wire_magdox(settings, monkeypatch)
     st = pl.process_lead(lead, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None)
     assert st == "gmail_draft"
     row = db.get_lead(lead.id)
@@ -362,6 +372,37 @@ def test_process_lead_magdox_paste_creates_gmail_draft_with_cv_attached(settings
     assert "My CV is attached" in captured[0]["body"]
     assert "off your plate" not in captured[0]["body"]
     assert "APPLICATION INSTRUCTIONS IN THE POST" in gem.prompts[0]
+
+
+def test_repasting_same_post_regenerates_instead_of_duplicate(settings, db, monkeypatch):
+    from jobautomation import pipeline as pl
+    from jobautomation.models import Lead as L
+    from jobautomation.profile import load_profile
+    from jobautomation.sources import collect_paste_text
+
+    old_id = db.insert_lead(L(company="MAGDOX", domain="magdox.io", company_domain="magdox.io", source="paste",
+                              raw_text=MAGDOX_POST, contact_email="careers@magdox.io", subject="Old subject",
+                              body="old body without cv", status="gmail_draft", gmail_draft_id="oldDraft",
+                              attach_resume=0, resume_track="backend"))
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    db_ref[0] = db
+    gem, enr, captured = _wire_magdox(settings, monkeypatch)
+    st = pl.process_lead(lead, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None)
+    assert st == "gmail_draft"
+    rows = db.find_leads_by_domain("magdox.io")
+    assert len(rows) == 1 and rows[0]["id"] == old_id  # updated in place, no duplicate row
+    row = db.get_lead(old_id)
+    assert row["company"] == "MAGDOX" and row["attach_resume"] == 1
+    assert row["subject"] == "Application: Software Engineer Intern (Full Stack)"
+    assert "My CV is attached" in row["body"]
+    assert row["gmail_draft_id"] == "gd1"
+    assert captured[0]["to_addr"] == "careers@magdox.io"
+
+    # A DIFFERENT post at the same company is still a duplicate (cooldown respected)
+    other_post = MAGDOX_POST.replace("Build features and fix bugs in our Go and PostgreSQL backend",
+                                     "Own the Go backend services and PostgreSQL schema")
+    lead2, _ = collect_paste_text(other_post)
+    assert pl.process_lead(lead2, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None) == "duplicate"
 
 
 def test_report_draft_result_explains_missing_recipient(settings, db, monkeypatch):
