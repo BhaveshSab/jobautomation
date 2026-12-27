@@ -27,6 +27,7 @@ from .company_search import resolve_company_domain
 from .db import Database, IST, utcnow
 from .enrich import Enricher, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
+from .jobpost import application_instructions, looks_like_role_title
 from .models import (
     DRAFT_PENDING_STATUSES, Lead, STATUS_DRAFTED, STATUS_ENRICHED, STATUS_FAILED_FETCH,
     STATUS_HELD_ACCEPT_ALL, STATUS_NEW, STATUS_REJECTED_HARD, STATUS_REJECTED_SCORE,
@@ -361,6 +362,8 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     if parsed is None:
         raise DraftValidationError("gemini returned unparseable JSON")
     is_li = is_linkedin_lead(lead)
+    post_lane = is_li or is_paste_like(lead.source) or (lead.lane or "") == "paste"
+    app_info = application_instructions(lead.raw_text or "") if post_lane else {}
     body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
     body_clean = _clean_emdashes(body_clean)
     first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
@@ -380,16 +383,31 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     lead.matched_project = str(parsed.get("matched_project", ""))[:200]
     lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
     lead.resume_track = parsed.get("resume_track", "ai")
+    post_asks_resume = False
     if is_li:
         raw_l = (lead.raw_text or "").lower()
-        post_asks_resume = bool(re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
+        post_asks_resume = bool(app_info.get("asks_resume")) or bool(
+            re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
         lead.attach_resume = True if post_asks_resume else bool(parsed.get("attach_resume", True))
         lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
         lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
         lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
     else:
-        lead.attach_resume = False
+        # Pasted job posts that say "send your CV/resume to <email>" get the CV attached and a body that
+        # says it is attached. Generic cold outreach still sends no attachment.
+        post_asks_resume = bool(post_lane and app_info.get("asks_resume") and app_info.get("is_email_apply"))
+        lead.attach_resume = bool(post_asks_resume)
         lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
+    if lead.attach_resume and post_asks_resume and not is_li:
+        # Pasted job-post application emails: the post asked for a CV/resume, so the body must say it is attached.
+        attached_mention = re.search(
+            r"(?:attach(?:ed|ing)?|enclos(?:ed|ing)?)[^.\n]{0,40}\b(?:cv|resume|r[eé]sum[eé])\b"
+            r"|\b(?:cv|resume|r[eé]sum[eé])\b[^.\n]{0,25}\b(?:is|are)?\s*(?:attached|enclosed)\b",
+            parsed["body"], re.I)
+        if not attached_mention:
+            raise DraftValidationError(
+                "the post asks candidates to send a CV/resume: the body must state that the CV/resume is attached "
+                "(for example 'My CV is attached'), not offer to send it on reply")
     lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
     deadline = str(parsed.get("apply_deadline") or "").strip()
     if not deadline:
@@ -422,7 +440,7 @@ def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Databas
     Day-4/Day-10 follow-up thread. The LinkedIn-post lane is never expanded (always 1 contact).
     Returns the ids of the newly drafted extra-contact rows.
     """
-    if lead.lane == "paste" or lead.source == "linkedin":
+    if lead.lane == "paste" or lead.source in ("linkedin", "paste"):
         return []
     max_contacts = max(1, int(getattr(settings, "max_contacts_per_company", 2) or 2))
     max_extra = max_contacts - 1
@@ -862,10 +880,21 @@ def _apply_classification(lead: Lead, cls: dict) -> None:
             if str(d.get("name", "")).lower() not in seen:
                 lead.decision_makers.append(d)
                 seen.add(str(d.get("name", "")).lower())
-    if cls.get("company") and (not lead.company or lead.company in ("HN startup", "Unknown company")):
-        lead.company = cls["company"]
-    if cls.get("role") and (not lead.role or lead.role.startswith("Cold startup") or lead.role.startswith("Founding engineer (")):
-        lead.role = cls["role"]
+    cls_company = str(cls.get("company") or "").strip()
+    cls_role = str(cls.get("role") or "").strip()
+    if cls_company and (
+        not lead.company
+        or lead.company in ("HN startup", "Unknown company")
+        or (is_paste_like(lead.source) and looks_like_role_title(lead.company))
+    ):
+        lead.company = cls_company
+    if cls_role and (
+        not lead.role
+        or lead.role.startswith("Cold startup")
+        or lead.role.startswith("Founding engineer (")
+        or lead.role in ("Remote internship (post)", "Unknown role", "Unknown")
+    ):
+        lead.role = cls_role
     lead.is_genuine = bool(cls.get("is_genuine", True))
     lead.genuineness_confidence = int(cls.get("confidence") or 0)
     lead.classification_json = json.dumps({k: v for k, v in cls.items() if not k.startswith("_")}, ensure_ascii=False)

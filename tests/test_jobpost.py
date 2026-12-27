@@ -1,0 +1,387 @@
+"""Pasted job-post application instructions + LinkedIn posts without an inline email.
+
+Regression: a pasted MAGDOX job post ("Email us - Send your CV or LinkedIn profile to careers@magdox.io,
+with a few lines on why this role suits you") was saved with company = the job title, no CV attached and a
+generic cold pitch ("Happy to take something scoped ... off your plate"). A LinkedIn post with no email
+produced a blank-To draft without trying the post author or anyone at the company.
+"""
+import pytest
+
+from jobautomation.jobpost import (
+    application_instructions, company_from_domain, extract_company, extract_role_title, looks_like_role_title,
+)
+from jobautomation.models import Lead
+
+MAGDOX_POST = """Software Engineer Intern (Full Stack)
+Build features, fix bugs and write tests across our Go backend, React web app and Python analysis engines. A full-time remote internship in India.
+Engineering
+Employment
+Internship, 3 months, full-time
+Location
+Remote, based in India
+Experience
+Freshers welcome
+Equipment
+Your own laptop (BYOD)
+After the internship
+Full-time role for interns who do well
+Posted
+7 December 2026
+About the role
+About MAGDOX
+MAGDOX Private Limited is an early-stage cybersecurity startup based in India. We build FDIE (Firmware Delta Intelligence Engine), a platform that checks the firmware inside connected devices such as cameras, routers and IoT products for security problems, so device makers can find and fix issues before a test lab, tender or customer does.
+The role
+We're looking for a Full-Stack Software Engineer Intern to help build and improve FDIE, working on new features, bug fixes, tests and automation across our backend, web app and analysis engines. This is a full-time, remote internship based in India. Interns who do well will be offered a full-time role.
+What you'll do
+Build features and fix bugs in our Go and PostgreSQL backend
+Improve our web app built with TypeScript, React and Next.js
+Make our Python analysis engines more robust
+Write tests and take part in code reviews
+Learn how firmware security works in your first month
+What we're looking for
+A degree in Computer Science, IT, Electronics and Communication, or a related field
+Programming skills in Python and Go
+SQL with PostgreSQL, including joins
+Web basics: HTML, CSS, TypeScript or JavaScript, and React
+Git, the Linux command line, and writing tests
+Clear written English
+Good to have
+Next.js, Docker, CI or JSON APIs
+Projects on GitHub or open-source contributions
+How you'll learn
+A structured two-week onboarding
+A supervisor who supports you daily
+A review of every change you make
+Work setup
+This is a Bring Your Own Device role
+Your own laptop with updates, full-disk encryption, screen lock and antivirus turned on
+A smartphone for two-step sign-in, and a reliable internet connection
+All work happens inside our secure environment, and you'll sign a confidentiality agreement before starting
+Why join us
+Work on a real security product from day one
+A small team where your work is visible
+A path to a full-time role
+1
+Email us
+
+Send your CV or LinkedIn profile to careers@magdox.io, with a few lines on why this role suits you.
+
+2
+We reply
+
+A person on our team reads every application and replies by email.
+
+3
+A short task
+
+Shortlisted candidates get a short practical task, about two hours: a small program in Go or Python with a SQL query and tests, and a few lines explaining your choices.
+
+4
+A conversation
+
+We talk about you and the role, and answer your questions about the team and the product.
+
+5
+An offer in writing
+
+If it fits both sides, we put the role and its terms in writing.
+"""
+
+# Valid cold-lane body (2-3 verified GitHub URLs, "Demo video available here", 65-160 words, ends with Bhavesh).
+GOOD_APPLICATION_BODY = (
+    "Hi team,\n\n"
+    "I'm applying for the Software Engineer Intern (Full Stack) role at MAGDOX. My CV is attached. "
+    "I build across Go, PostgreSQL, TypeScript, React and Python, and I test what I ship: in VendorBridge I built an "
+    "Express 5 and PostgreSQL double-entry ledger with row locks, signed Stripe webhook settlement and 692 automated "
+    "checks (https://github.com/BhaveshSab, Demo video available here). In AssetFlow I built a NestJS and PostgreSQL "
+    "ERP with Terraform on AWS EC2, 451 tests and a 14 s row-verified S3 restore: "
+    "https://github.com/BhaveshSab/assetflow\n\n"
+    "Working on FDIE's firmware analysis features, tests and automation fits how I build, and I would welcome the short "
+    "Go or Python task as the next step.\n\n"
+    "Bhavesh"
+)
+
+
+def test_jobpost_parses_magdox_application_instructions():
+    info = application_instructions(MAGDOX_POST)
+    assert info["apply_email"] == "careers@magdox.io"
+    assert info["asks_resume"] is True
+    assert info["asks_linkedin_profile"] is True
+    assert info["is_email_apply"] is True
+    assert "why this role suits you" in info["screening_ask"]
+    assert extract_company(MAGDOX_POST, "magdox.io") == "MAGDOX"
+    assert extract_role_title(MAGDOX_POST) == "Software Engineer Intern (Full Stack)"
+    assert looks_like_role_title("Software Engineer Intern (Full Stack)") is True
+    assert looks_like_role_title("MAGDOX Private Limited") is False
+    assert company_from_domain("magdox.io") == "Magdox"
+    assert company_from_domain("lnkd.in") == ""
+
+
+def test_paste_lead_uses_post_company_role_and_apply_email():
+    from jobautomation.sources import collect_paste_text
+
+    lead, _note = collect_paste_text(MAGDOX_POST)
+    assert lead.source == "paste"
+    assert lead.company == "MAGDOX"          # not "Software Engineer Intern (Full Stack)"
+    assert lead.role == "Software Engineer Intern (Full Stack)"
+    assert lead.contact_email == "careers@magdox.io"
+    assert lead.candidate_emails[0] == "careers@magdox.io"
+    assert lead.domain == "magdox.io"
+
+
+def test_linkedin_post_company_parsed_from_headline_not_title():
+    from jobautomation.sources import paste as paste_mod
+
+    post = ("Hiring Full Stack AI Engineer Intern (remote, paid Rs 15k/mo) at VoiceDots Infotech building React and "
+            "FastAPI AI products. Apply at hr@voicedots.test")
+    lead = paste_mod.build_lead_from_payload(url="https://www.linkedin.com/posts/x_y-123", text=post)
+    assert lead.company == "VoiceDots Infotech"
+    assert lead.contact_email == "hr@voicedots.test"
+
+
+def test_apply_classification_fixes_title_as_company_and_placeholder_role():
+    from jobautomation import pipeline as pl
+
+    lead = Lead(company="Software Engineer Intern (Full Stack)", domain="magdox.io", source="paste",
+                role="Remote internship (post)", raw_text=MAGDOX_POST)
+    pl._apply_classification(lead, {"company": "MAGDOX", "role": "Software Engineer Intern (Full Stack)",
+                                    "work_mode": "remote", "pay_status": "unknown", "is_genuine": True,
+                                    "confidence": 90, "remote_india_eligible": True})
+    assert lead.company == "MAGDOX"
+    assert lead.role == "Software Engineer Intern (Full Stack)"
+
+
+def test_draft_prompt_carries_application_instructions_and_attach_rule():
+    from jobautomation.profile import load_profile
+    from jobautomation.prompts import build_draft_prompt
+    from jobautomation.sources import collect_paste_text
+
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    prompt = build_draft_prompt(lead, load_profile())
+    assert "=== APPLICATION INSTRUCTIONS IN THE POST (MANDATORY) ===" in prompt
+    assert "careers@magdox.io" in prompt
+    assert "attach_resume MUST be true" in prompt
+    assert "My CV is attached" in prompt
+    assert "why this role suits you" in prompt
+    assert "NOT an unsolicited cold pitch" in prompt
+    # Hard rule line for this draft overrides the generic cold rule
+    hard = [ln for ln in prompt.splitlines() if ln.startswith("- lane = ")]
+    assert hard and "Set attach_resume=true" in hard[0]
+    assert "Set attach_resume=false" not in hard[0]
+
+
+class _FakeDraftGemini:
+    def __init__(self, body):
+        self.body = body
+        self.prompts = []
+
+    def draft_email(self, prompt):
+        self.prompts.append(prompt)
+        return {
+            "fit": "backend",
+            "subject": "Application: Software Engineer Intern (Full Stack)",
+            "body": self.body,
+            "matched_project": "VendorBridge + AssetFlow",
+            "resume_track": "backend",
+            "one_line_hook": "Go/Postgres + React/Python intern application",
+            "attach_resume": False,  # model output is overridden by the post's explicit CV request
+            "personalization_evidence": "Build features and fix bugs in our Go and PostgreSQL backend",
+            "apply_deadline": "",
+            "linkedin_comment": "", "linkedin_dm": "", "linkedin_connect_note": "",
+            "reason": "direct application to a posted role",
+        }
+
+
+def test_draft_for_lead_attaches_resume_for_email_application_post(settings, db):
+    from jobautomation import pipeline as pl
+    from jobautomation.sources import collect_paste_text
+
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    gem = _FakeDraftGemini(GOOD_APPLICATION_BODY)
+    out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert out.attach_resume is True
+    assert "My CV is attached" in out.body
+    assert "APPLICATION INSTRUCTIONS IN THE POST" in gem.prompts[0]
+
+
+def test_draft_for_lead_rejects_body_that_offers_resume_on_reply(settings, db):
+    from jobautomation import pipeline as pl
+    from jobautomation.sources import collect_paste_text
+
+    lead, _ = collect_paste_text(MAGDOX_POST)
+    bad_body = GOOD_APPLICATION_BODY.replace("My CV is attached. ", "Happy to share my resume on reply. ")
+    with pytest.raises(pl.DraftValidationError) as ei:
+        pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(bad_body),
+                           {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert "attached" in str(ei.value)
+
+
+def test_cold_outreach_lead_never_attaches_resume(settings, db):
+    from jobautomation import pipeline as pl
+
+    lead = Lead(company="Kiteflow", domain="kite.ai", source="rss:Inc42", funded=True, role="Cold startup",
+                contact_email="founder@kite.ai", raw_text="Kiteflow raised a seed round to build billing infra.")
+    gem = _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached. ", ""))
+    out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert out.attach_resume is False
+
+
+# ---------------- LinkedIn post with no email -> author, then any company member ----------------
+
+class _UnavailableClient:
+    available = False
+    disabled = False
+    last_error = ""
+
+    def skip_reason(self):
+        return "no_key"
+
+    def finder_cap_reached(self):
+        return False
+
+    def cap_reached(self):
+        return False
+
+
+class _FakeSnov:
+    available = True
+    disabled = False
+    last_error = ""
+
+    def __init__(self):
+        self.calls = []
+
+    def skip_reason(self):
+        return ""
+
+    def find_by_name(self, first, last, domain):
+        self.calls.append(("name", first, domain))
+        return []
+
+    def domain_search(self, domain, limit=5):
+        self.calls.append(("domain", domain))
+        return [{"email": "priya@acme.ai", "name": "Priya Nair", "first": "Priya", "last": "Nair",
+                 "position": "Talent Acquisition", "role": "talent acquisition",
+                 "verification_status": "valid", "linkedin_url": ""}]
+
+
+def test_linkedin_post_without_email_finds_company_member_after_author_miss(settings, db, monkeypatch):
+    from jobautomation import enrich as em
+    from jobautomation.enrich import Enricher
+
+    enr = Enricher(settings, db)
+    fake_snov = _FakeSnov()
+    enr.hunter = _UnavailableClient()
+    enr.datagma = _UnavailableClient()
+    enr.tomba = _UnavailableClient()
+    enr.salesql = _UnavailableClient()
+    enr.snov = fake_snov
+    enr.zerobounce = _UnavailableClient()
+    enr.reoon = _UnavailableClient()
+    monkeypatch.setattr(em, "verify_email_detailed", lambda *a, **k: ("valid", "ok", "fake"))
+
+    lead = Lead(company="Acme", domain="acme.ai", company_domain="acme.ai", source="linkedin", lane="paste",
+                source_url="https://www.linkedin.com/posts/recruiter_hiring-123",
+                contact_name="Shubhashree M", contact_first="Shubhashree", contact_last="M",
+                raw_text="We're hiring AI Interns (paid, remote). Comment below or DM me.", site_fetched=True,
+                site_text="Acme builds healthcare SaaS products.")
+    enr.enrich(lead)
+    # 1) poster/author looked up first by name, 2) missed -> company-domain search for ANY member
+    assert fake_snov.calls == [("name", "Shubhashree", "acme.ai"), ("domain", "acme.ai")]
+    assert lead.contact_email == "priya@acme.ai"
+    assert lead.contact_name == "Priya Nair"
+    assert lead.verify_status == "valid"
+
+
+def test_process_lead_magdox_paste_creates_gmail_draft_with_cv_attached(settings, db, monkeypatch):
+    import jobautomation.enrich as enrich_mod
+    from jobautomation import pipeline as pl, review
+    from jobautomation.enrich import Enricher
+    from jobautomation.profile import load_profile
+    from jobautomation.sources import collect_paste_text
+
+    settings.paste_require_email = False
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    settings.reject_unpaid = True
+    settings.require_remote = True
+    lead, _ = collect_paste_text(MAGDOX_POST)
+
+    class FakeGemini:
+        available = True
+
+        def __init__(self):
+            self.prompts = []
+
+        def classify_lead(self, text, **kw):
+            return {"is_genuine": True, "confidence": 92, "work_mode": "remote", "remote_india_eligible": True,
+                    "pay_status": "unknown", "pay_evidence": "", "is_scam_or_paid_program": False,
+                    "scam_evidence": "", "funding_stage": "none", "funding_days_ago": None,
+                    "decision_makers": [], "role": "Software Engineer Intern (Full Stack)",
+                    "company": "MAGDOX", "reason": "genuine remote internship"}
+
+        def extract_people(self, text):
+            return []
+
+        def draft_email(self, prompt):
+            self.prompts.append(prompt)
+            return {
+                "fit": "backend",
+                "subject": "Application: Software Engineer Intern (Full Stack)",
+                "body": GOOD_APPLICATION_BODY,
+                "matched_project": "VendorBridge + AssetFlow",
+                "resume_track": "backend",
+                "one_line_hook": "Go/Postgres + React/Python intern application",
+                "attach_resume": True,
+                "personalization_evidence": "Build features and fix bugs in our Go and PostgreSQL backend",
+                "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "", "linkedin_connect_note": "",
+                "reason": "direct application to a posted role",
+            }
+
+    gem = FakeGemini()
+    monkeypatch.setattr(pl, "fetch_site_text_detailed",
+                        lambda target, s, **kw: ("MAGDOX builds FDIE firmware security for connected devices.",
+                                                 {"ok": True, "transient": False, "emails": []}))
+    monkeypatch.setattr(enrich_mod.Enricher, "_verify_with_meta",
+                        lambda self, email: ("valid", "test:valid", "zerobounce"))
+    captured = []
+    monkeypatch.setattr(review.gmail, "send_or_draft",
+                        lambda s, **kw: captured.append(kw) or {"mode": "draft", "id": "gd1", "message_id": "m1", "threadId": "t1"})
+    enr = Enricher(settings, db, gemini=gem)
+    st = pl.process_lead(lead, settings, db, gem, enr, load_profile(), skip_cap=True, force=False, notify_fn=None)
+    assert st == "gmail_draft"
+    row = db.get_lead(lead.id)
+    assert row["company"] == "MAGDOX"
+    assert row["role"] == "Software Engineer Intern (Full Stack)"
+    assert row["contact_email"] == "careers@magdox.io"
+    assert row["attach_resume"] == 1
+    assert row["status"] == "gmail_draft"
+    assert len(captured) == 1
+    assert captured[0]["to_addr"] == "careers@magdox.io"
+    assert captured[0]["attachment_path"] == settings.backend_resume_path
+    assert "My CV is attached" in captured[0]["body"]
+    assert "off your plate" not in captured[0]["body"]
+    assert "APPLICATION INSTRUCTIONS IN THE POST" in gem.prompts[0]
+
+
+def test_report_draft_result_explains_missing_recipient(settings, db, monkeypatch):
+    from jobautomation import bot as bot_mod
+
+    class FakeBot:
+        chat_id = "999"
+        sent = []
+
+        def api(self, method, **params):
+            self.sent.append(params.get("text", ""))
+            return {}
+
+    monkeypatch.setattr(bot_mod, "send_msg", lambda b, t: b.sent.append(t))
+    lid = db.insert_lead(Lead(company="Unknown company", source="linkedin", lane="paste",
+                              contact_name="Shubhashree M", contact_email="", subject="AI Intern",
+                              body="Hi team,\nBody\nBhavesh", status="gmail_draft", gmail_draft_id="d1",
+                              resume_track="ai"))
+    b = FakeBot()
+    bot_mod._report_draft_result(lid, "gmail_draft", "", settings, db, b)
+    msg = "\n".join(b.sent)
+    assert "could not find an email address" in msg
+    assert "Shubhashree M" in msg and "blank To:" in msg

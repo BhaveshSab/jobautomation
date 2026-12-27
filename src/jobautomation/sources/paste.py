@@ -232,11 +232,19 @@ def fetch_post_public(url: str) -> tuple[str, str]:
 def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str = "",
                             company: str = "", role: str = "", domain: str = "",
                             candidate_emails: list[str] | None = None, remote_hint: bool = False) -> fresh_lead:
+    from ..jobpost import application_instructions, extract_company, extract_role_title, looks_like_post_prose, looks_like_role_title
+
     is_li = bool(url and (is_linkedin_url(url) or _LNKD_RE.search(url)))
     source = "linkedin" if is_li else ("wellfound" if (url and is_wellfound_url(url)) else "paste")
     text = (text or "").strip()
+    # Pasted job posts / LinkedIn posts: read the post itself (application email, company, role title).
+    post_mode = (not url) or is_li
+    apply_info = application_instructions(text) if (post_mode and text) else {}
+    apply_email = str(apply_info.get("apply_email") or "") if apply_info else ""
     # De-obfuscation happens inside extract_emails ([at], (at), [dot], 'name at domain dot com')
-    emails = list(dict.fromkeys(list(candidate_emails or []) + extract_emails(text)))
+    # The application email named in the post's "how to apply" instruction is the primary recipient.
+    emails = list(dict.fromkeys(
+        ([apply_email] if apply_email else []) + list(candidate_emails or []) + extract_emails(text)))
     dom = canonical_company_domain(domain or "") if domain else ""
     if not dom and url:
         d = normalize_domain(url)
@@ -254,8 +262,26 @@ def build_lead_from_payload(*, url: str = "", text: str = "", posted_date: str =
 
     text_lines = [ln for ln in text.split("\n") if ln.strip() and not ln.lower().startswith("emails:")]
     first_line = (text_lines[0] if text_lines else text.split("\n", 1)[0])[:140]
-    comp_name = (company or first_line.split("|")[0].split(" - ")[0].strip()[:80] or dom or "Unknown company")
-    role_title = role or "Remote internship (post)"
+    # Company-name fallback domain: the domain the post/email actually belongs to (never a link shortener / job board host)
+    name_dom = canonical_company_domain(domain or "") if domain else ""
+    if not name_dom and emails:
+        ed0 = emails[0].split("@")[-1].lower()
+        name_dom = "" if is_freemail(ed0) else (canonical_company_domain(ed0) or ed0)
+    parsed_company = extract_company(text, name_dom) if post_mode else ""
+    parsed_role = extract_role_title(text) if post_mode else ""
+    comp_name = ""
+    if company:
+        comp_name = company
+    elif parsed_company:
+        comp_name = parsed_company
+    else:
+        cand = first_line.split("|")[0].split(" - ")[0].strip()
+        if (cand and len(cand) <= 60 and not looks_like_role_title(cand)
+                and not looks_like_post_prose(cand)):
+            comp_name = cand[:80]
+    if not comp_name:
+        comp_name = name_dom or "Unknown company"
+    role_title = role or parsed_role or "Remote internship (post)"
     lead = fresh_lead(
         company=comp_name,
         domain=dom or "",

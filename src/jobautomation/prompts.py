@@ -1,6 +1,8 @@
 """Prompt builders: cold outreach + LinkedIn post reply drafting prompt and follow-up prompt."""
 from __future__ import annotations
 
+from .jobpost import application_instructions
+
 _JOB_SOURCES = {
     "remotive", "jobicy", "remoteok", "arbeitnow", "himalayas", "hn-whohiring",
     "weworkremotely", "hiredoor", "bluesky", "gmail-alert", "gullyhire",
@@ -215,6 +217,39 @@ def build_draft_prompt(lead, profile: dict) -> str:
     lane = _lane_label(mode)
     is_li = lane == "linkedin_post"
     template_block = _template_block_for(mode, platform, templates)
+    # Pasted job posts / LinkedIn posts may contain explicit application instructions ("Email your CV to x@y").
+    post_lane = is_li or (lead.source or "") in ("paste", "linkedin", "wellfound") or (lead.lane or "") == "paste"
+    app_info = application_instructions(lead.raw_text or "") if post_lane else {}
+    application_email = bool(app_info.get("is_email_apply")) and not is_li
+    application_block = ""
+    if post_lane and (app_info.get("is_email_apply") or app_info.get("asks_resume")):
+        app_lines = ["=== APPLICATION INSTRUCTIONS IN THE POST (MANDATORY) ==="]
+        if app_info.get("apply_email"):
+            app_lines.append(
+                f"- The post asks candidates to email their application to: {app_info['apply_email']} (this email is addressed there).")
+        if app_info.get("asks_resume"):
+            app_lines.append(
+                "- Requested attachment: CV/resume. attach_resume MUST be true and the body MUST say the CV/resume is attached "
+                "(natural wording, e.g. 'My CV is attached' or 'I have attached my CV'). Never ask whether to send it. "
+                "This overrides the generic rule about unsolicited cold emails: this application is requested by the post.")
+        if app_info.get("asks_linkedin_profile"):
+            app_lines.append(
+                "- The post also accepts a profile link; you are emailing the CV/resume instead, so do not paste a LinkedIn URL.")
+        if app_info.get("screening_ask"):
+            app_lines.append(
+                f'- The post asks for: "{app_info["screening_ask"]}" -> answer this directly in the opening paragraph with 2-3 '
+                "concrete, grounded sentences on why this role suits Bhavesh (tie his verified stack and projects to the role's actual asks).")
+        if application_email:
+            app_lines.append(
+                "- This is a direct application to a posted role, NOT an unsolicited cold pitch: do NOT use the "
+                "'Happy to take something scoped ... off your plate' Week-1 line and do NOT offer to send the resume on reply.")
+            app_lines.append(
+                "- Subject style: 'Application: <role title>' or '<role title> | <2-3 core stack keywords>' "
+                "(capital first letter, <=58 chars, no internal project names).")
+            app_lines.append(
+                "- Mirror the post's concrete requirements (languages, frameworks, databases, tests, tools) using ONLY verified "
+                "skills from resume_facts; never claim a skill Bhavesh has not verified, and flag nice-to-have gaps in reason.")
+        application_block = "\n".join(app_lines) + "\n\n"
 
     linkedin_meta = ""
     if is_li:
@@ -242,12 +277,18 @@ def build_draft_prompt(lead, profile: dict) -> str:
         f"Stack signals spotted locally: {', '.join(lead.stack_hits or []) or 'unknown'}"
     )
 
-    attach_rule = (
-        "Set attach_resume=true if the post asks for a resume/CV (or you are attaching it), else true/false per LinkedIn rules; "
-        "if attach_resume=false do NOT say the PDF is attached."
-        if is_li else
-        "Set attach_resume=false on this cold email and offer to send the resume PDF on reply (do NOT say a PDF is attached)."
-    )
+    if is_li:
+        attach_rule = (
+            "Set attach_resume=true if the post asks for a resume/CV (or you are attaching it), else true/false per LinkedIn rules; "
+            "if attach_resume=false do NOT say the PDF is attached."
+        )
+    elif application_email:
+        attach_rule = (
+            "Set attach_resume=true: the post tells candidates to email their CV/resume. State naturally in the body that your "
+            "CV/resume is attached (for example 'My CV is attached'), and never ask whether to send it."
+        )
+    else:
+        attach_rule = "Set attach_resume=false on this cold email and offer to send the resume PDF on reply (do NOT say a PDF is attached)."
 
     json_contract = (
         'Output STRICT JSON ONLY with these exact keys: '
@@ -285,7 +326,7 @@ PRE-DRAFT LEGITIMACY CHECK (MANDATORY — DO THIS BEFORE WRITING ANY EMAIL):
 - Silently verify inside <target_data> that this company is a real software/product startup and the opportunity is genuine — NOT a scam, MLM/pyramid/referral scheme, pay-to-apply scheme, candidate-paid training/course/certificate program, unpaid internship, or gig-bait promising things like "write up to 10k per month", "earn up to ₹X/month from your phone", or typing/ad-click tasks.
 - If ANY of those scam / paid-program / explicit-unpaid red flags apply (or pay status above is 'unpaid' or 'equity_only'), DO NOT write an outreach pitch: return fit: "skip", empty subject and body, and explain why in reason.
 
-<target_data>
+{application_block}<target_data>
 {target_data_inner}
 </target_data>
 

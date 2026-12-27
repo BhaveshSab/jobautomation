@@ -2556,13 +2556,15 @@ class Enricher:
         # Funding-news articles rarely link to the startup's own site (only share buttons / data sites).
         # Recover the official domain before running the finder waterfall, otherwise every finder
         # gets an empty domain and the lead dies with `no_email_found`.
+        company_name = str(getattr(lead, "company", "") or "").strip()
+        placeholder_company = company_name.lower() in ("", "unknown company", "unknown", "hn startup", "n/a")
         if (not domain and getattr(self.settings, "resolve_company_domain", True)
-                and (getattr(lead, "company", "") or "").strip()):
+                and not placeholder_company):
             from .company_search import resolve_company_domain
             ctx = " ".join([str(getattr(lead, "funding_summary", "") or ""),
                             (getattr(lead, "raw_text", "") or "")[:240]])
             resolved = resolve_company_domain(
-                lead.company, context=ctx,
+                company_name, context=ctx,
                 article_url=getattr(lead, "source_url", "") or "",
                 gemini=self.gemini,
             )
@@ -2682,19 +2684,25 @@ class Enricher:
         existing_named = self.db.count_verified_named_contacts(domain, exclude_lead_id=getattr(lead, "id", None)) if domain else 0
         if primary_from_inline:
             existing_named += 1  # primary inline contact already covers one of the company's slots
+        post_lead = (str(getattr(lead, "source", "") or "").strip().lower() in ("linkedin", "paste", "wellfound")
+                     or str(getattr(lead, "lane", "") or "").strip().lower() == "paste")
+        if post_lead:
+            # A user-supplied post always gets its own recipient lookup (poster first, then any company member)
+            # even when another lead at the same company already has a contact on file.
+            existing_named = 0
         found_named: list[str] = []
 
         def _named_reached() -> bool:
             return existing_named + len(found_named) >= max_contacts
 
+        dispatch = {
+            "hunter": self._hunter_fallback,
+            "datagma": self._datagma_fallback,
+            "snov": self._snov_fallback,
+            "tomba": self._tomba_fallback,
+            "salesql": self._salesql_fallback,
+        }
         if domain and not _named_reached():
-            dispatch = {
-                "hunter": self._hunter_fallback,
-                "datagma": self._datagma_fallback,
-                "snov": self._snov_fallback,
-                "tomba": self._tomba_fallback,
-                "salesql": self._salesql_fallback,
-            }
             for provider in getattr(self.settings, "finder_order", ["hunter", "datagma", "snov", "tomba", "salesql"]):
                 if _named_reached():
                     break
@@ -2711,6 +2719,30 @@ class Enricher:
         # A finder produced an acceptable verified contact -> stop before role-account last resort / pattern guessing.
         if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
             return lead
+
+        # --- 3b) Post leads (LinkedIn / pasted job posts) with no inline email ---
+        # The poster/author lookup (people=[poster]) may miss (recruiter reposting, freelancer, nickname).
+        # Before falling back to generic role mailboxes, search the company domain for ANY member:
+        # Snov / Tomba / SalesQL domain search only run when the people list is empty.
+        still_missing = not ((lead.contact_email or "").strip()
+                             and lead.verify_status in self.settings.sendable_verify_statuses)
+        if post_lead and domain and people and still_missing and not _named_reached():
+            any_people: list[dict] = []
+            for provider in getattr(self.settings, "finder_order", ["snov", "tomba", "salesql"]):
+                if provider not in ("snov", "tomba", "salesql"):
+                    continue
+                if _named_reached():
+                    break
+                fn = dispatch.get(provider)
+                if fn is None:
+                    continue
+                try:
+                    fn(lead, domain, any_people, tried, found_named, existing_named, max_contacts, _remember_catchall)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Finder provider %s (domain-search pass) raised %s",
+                                provider, redact_secrets(type(e).__name__))
+            if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+                return lead
 
         # --- 4) Inline role accounts (info@/careers@/jobs@ etc.) as free last resort ---
         if _try_inline(post_emails, "post_inline", True):

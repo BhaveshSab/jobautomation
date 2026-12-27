@@ -274,7 +274,7 @@ def test_bot_linkedin_url_drafts_and_saves_gmail_draft(settings, db, monkeypatch
     joined = "\n".join(b.sent)
     # Telegram gets ONLY the compact one-line receipt (company, founder, website) — never the email body
     assert "Sent to the - " in joined
-    assert "Hiring Full Stack AI Engineer Intern" in joined
+    assert "VoiceDots Infotech" in joined  # company parsed from the post, not the job-title first line
     assert "Remote AI work." not in joined and "Hi Samiksha" not in joined
 
 

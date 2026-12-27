@@ -87,6 +87,13 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
         ensure_gmail_draft(row["id"], settings, db)
         row = db.get_lead(row["id"])
     if row is not None and row["status"] == "gmail_draft":
+        if not str(row["contact_email"] or "").strip():
+            who = str(row["contact_name"] or "").strip()
+            author = f"the post author ({who})" if who else "the post author"
+            send_msg(bot, f"📝 Draft saved in Gmail Drafts for {row['company']}, but I could not find an email address for "
+                          f"{author} or anyone at the company: the post has no email and no company website could be "
+                          f"confirmed. The draft has a blank To: — add the recipient in Gmail before sending.")
+            return "gmail_draft"
         # Compact one-line receipt only — never the full email text in Telegram
         send_msg(bot, compact_sent_line(row))
         return "gmail_draft"
