@@ -472,6 +472,35 @@ def strip_html(html: str) -> str:
     return re.sub(r"\s+", " ", _html.unescape(html)).strip()
 
 
+_BLOCK_TAGS = (
+    "p|div|section|article|main|header|footer|nav|aside|h[1-6]|li|ul|ol|tr|td|th|table|dt|dd|dl|"
+    "blockquote|pre|figure|figcaption|form|fieldset|button"
+)
+
+
+def html_to_text_lines(html: str) -> list[str]:
+    """HTML -> text with block boundaries kept as separate lines (Cloudflare-obfuscated emails decoded).
+
+    strip_html() flattens a page to one long line, which is fine for the draft prompt but loses the structure a
+    careers page needs: role headings, the role's own block (location / pay / questions) and the shared
+    "How to apply" block. Keeping lines lets the bot pick the role the user linked to.
+    """
+    h = decode_cloudflare_emails(html or "")
+    h = re.sub(r"(?is)<(script|style|noscript|svg|template)[^>]*>.*?</\1>", " ", h)
+    h = re.sub(r"(?s)<!--.*?-->", " ", h)
+    h = re.sub(r"(?i)<br\s*/?>", "\n", h)
+    h = re.sub(rf"(?i)</(?:{_BLOCK_TAGS})>", "\n", h)
+    h = re.sub(rf"(?i)<(?:{_BLOCK_TAGS})(?:\s[^>]*)?>", "\n", h)
+    h = re.sub(r"(?s)<[^>]+>", " ", h)
+    h = _html.unescape(h)
+    out: list[str] = []
+    for ln in h.split("\n"):
+        ln = re.sub(r"[ \t\r\f\v\u00a0]+", " ", ln).strip()
+        if ln:
+            out.append(ln)
+    return out
+
+
 def extract_outbound_domain(article_html: str, own_domain: str = "") -> str | None:
     """First external, non-blocked http(s) link in <article> (or body) — startup's site heuristic."""
     raw = article_html or ""

@@ -22,12 +22,16 @@ from .telegram import TelegramBot
 log = logging.getLogger("jobauto.bot")
 
 _LI_URL_RE = re.compile(r"https?://[^\s<>()\"']*(?:lnkd\.in|linkedin\.com)[^\s<>()\"']*", re.I)
+_WEB_URL_RE = re.compile(r"https?://[^\s<>()\"']+", re.I)
 _TIME_RE = re.compile(r"^\d{1,2}:\d{2}$")
 
 HELP_TEXT = (
     "🤖 JobAuto bot is ready.\n\n"
     "• Send me any LinkedIn post link (linkedin.com or lnkd.in) — I will read the post, write a custom email "
     "for it, and save it in your Gmail Drafts (resume PDF attached if the post asks for it), plus send you companion LinkedIn comment/DM text.\n"
+    "• Send a careers-page or job-post link (any other http/https URL, e.g. https://www.supero.dev/careers/#interns) — "
+    "I read the page, pick the role you linked to, follow its \"How to apply\" block (apply email, subject line, CV, "
+    "screening questions) and save the application as a Gmail draft.\n"
     "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
     "• Or paste a full job post text here directly.\n"
     "• /run — start today's daily draft batch right now (10 startups × 2 people = up to 20 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
@@ -161,6 +165,117 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
     return _report_draft_result(getattr(lead, "id", None), status, lead.source_url or final_url, settings, db, bot)
 
 
+def _fetch_web_page_lines(url: str) -> tuple[list[str], str, list[str]]:
+    """Fetch a public careers page / job post and return (text lines, final URL, emails on the page)."""
+    from .textutil import decode_cloudflare_emails, extract_emails, html_to_text_lines
+
+    html = ""
+    final_url = url
+    try:
+        r = http.session().get(url, timeout=20, allow_redirects=True, headers={
+            "User-Agent": paste_mod.UA_BROWSER,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+        })
+        final_url = r.url or url
+        if r.status_code == 200 and r.text:
+            html = r.text
+    except Exception as e:  # noqa: BLE001
+        log.info("web page fetch failed: %s", type(e).__name__)
+    if len(html) >= 400:
+        decoded = decode_cloudflare_emails(html)
+        lines = html_to_text_lines(decoded)
+        if lines:
+            return lines, final_url, list(dict.fromkeys(extract_emails(decoded)))
+    # Reader fallback for JS-rendered / bot-protected pages
+    try:
+        jr = http.get(f"https://r.jina.ai/{url}", timeout=25,
+                      headers={"User-Agent": "Mozilla/5.0", "X-Return-Format": "text"})
+        if jr.status_code == 200 and len(jr.text or "") > 200:
+            text = jr.text
+            lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
+            return lines, final_url, list(dict.fromkeys(extract_emails(text)))
+    except Exception as e:  # noqa: BLE001
+        log.info("web page reader fallback failed: %s", type(e).__name__)
+    return [], final_url, []
+
+
+def web_lead_from_page(url: str, lines: list[str], emails: list[str], extra_note: str = "",
+                       final_url: str = ""):
+    """Build a paste-lane lead from a careers-page / job-post URL.
+
+    The page is sliced to the role the user linked to (URL fragment like #interns, path or the note he typed;
+    otherwise the entry-level role), plus the page's shared "How to apply" block (apply email, subject line,
+    requested CV, screening questions). The role block stays in front of the "--- careers page ---" marker so
+    policy checks (remote / India-eligible) judge the linked role, not other roles listed on the same page.
+    """
+    from urllib.parse import urlparse
+
+    from .jobpost import slice_careers_page
+    from .textutil import is_blocked_domain, normalize_domain
+
+    parsed = urlparse(url or "")
+    hint = " ".join(p for p in (parsed.fragment or "", parsed.path or "", extra_note or "") if p)
+    sl = slice_careers_page(lines, hint=hint)
+    role_text = sl.get("role_text") or ""
+    apply_text = sl.get("apply_text") or ""
+    raw_text = role_text
+    if apply_text:
+        raw_text = role_text.rstrip() + "\n\n--- careers page ---\n" + apply_text
+    if extra_note.strip():
+        raw_text = raw_text.rstrip() + f"\n\n[Instructions from Bhavesh for this email]: {extra_note.strip()}"
+
+    dom = normalize_domain(url)
+    if dom and is_blocked_domain(dom):
+        dom = ""
+    lead = paste_mod.build_lead_from_payload(
+        url="", text=raw_text, domain=dom, candidate_emails=emails, remote_hint=False)
+    lead.source = "paste"
+    lead.sources = "paste"
+    lead.lane = "paste"
+    lead.source_url = final_url or url
+    role = (sl.get("role") or "").strip()
+    if role and (not lead.role or lead.role == "Remote internship (post)"):
+        lead.role = role[:90]
+    return lead
+
+
+def draft_from_web_url(url: str, extra_note: str, settings, db, bot: TelegramBot, *,
+                       gemini=None, enricher=None, profile=None,
+                       fetch_lines_fn=None, process_lead_fn=None) -> str:
+    send_msg(bot, f"🔗 Reading the job page and writing a custom application email…\n{url}")
+    lines, final_url, emails = (fetch_lines_fn or _fetch_web_page_lines)(url)
+    if len("\n".join(lines)) < 120:
+        send_msg(bot, "⚠️ Couldn't read that page (blocked, login-walled or empty).\n"
+                      "Just copy the role text from the page and paste it here — I'll draft it right away.")
+        return "fetch_failed"
+
+    lead = web_lead_from_page(url, lines, emails, extra_note, final_url=final_url)
+    st = copy.copy(settings)
+    st.paste_require_email = False
+    st.auto_gmail_drafts = True
+    st.send_mode = "draft"  # never auto-send from bot
+
+    if gemini is None or enricher is None or profile is None:
+        from .enrich import Enricher
+        from .gemini import GeminiClient
+        from .profile import load_profile
+        gemini = gemini or GeminiClient(st)
+        enricher = enricher or Enricher(st, db, gemini=gemini)
+        profile = profile or load_profile()
+
+    if process_lead_fn is None:
+        from .pipeline import process_lead as process_lead_fn
+    try:
+        status = process_lead_fn(lead, st, db, gemini, enricher, profile,
+                                 skip_cap=True, force=False, notify_fn=None)
+    except Exception as e:  # noqa: BLE001
+        log.exception("web page draft failed")
+        send_msg(bot, f"❌ Drafting failed with an internal error ({type(e).__name__}). "
+                      f"Try again or paste the post text.")
+        return "error"
+    return _report_draft_result(getattr(lead, "id", None), status, lead.source_url or final_url, settings, db, bot)
+
+
 def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> str:
     t = (text or "").strip()
     if not t:
@@ -207,6 +322,16 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
     if url:
         extra = (t[:t.find(url)] + " " + t[t.find(url) + len(url):]).strip()
         return draft_from_linkedin_url(url, extra, settings, db, bot, **deps)
+
+    # A careers-page / job-post link (not LinkedIn): read the page and draft from the role the user linked to.
+    # Only when the message is basically just the link (+ a short note); a pasted post that merely contains a
+    # link keeps going down the paste lane below.
+    m_web = _WEB_URL_RE.search(t)
+    if m_web and "\n" not in t.strip():
+        wurl = m_web.group(0).rstrip(".,;:!?)]}>")
+        rest = (t[:m_web.start()] + " " + t[m_web.end():]).strip()
+        if len(rest) < 80:
+            return draft_from_web_url(wurl, rest, settings, db, bot, **deps)
 
     if len(t) >= 40:
         from .enrich import Enricher

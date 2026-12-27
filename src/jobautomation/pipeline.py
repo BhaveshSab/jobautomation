@@ -1065,6 +1065,8 @@ def _apply_careers_instructions(lead: Lead, settings) -> bool:
     """
     if (lead.source or "").strip().lower() != "paste" or not lead.domain:
         return False
+    if "--- careers page ---" in (lead.raw_text or ""):
+        return False  # the careers page / its "How to apply" block is already part of the post text (URL lane)
     from .jobpost import application_instructions as _app_instr, needs_apply_lookup
     if not needs_apply_lookup(_post_body(lead.raw_text)):
         return False

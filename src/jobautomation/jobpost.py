@@ -18,7 +18,8 @@ _ROLE_WORDS_RE = re.compile(
     r"\b(?:intern|interns|internship|engineer|engineering|developer|designer|analyst|manager|architect|"
     r"scientist|consultant|specialist|executive|associate|trainee|recruiter|sde|swe|qa|devops|"
     r"frontend|front[- ]end|backend|back[- ]end|full[- ]?stack|data scientist|machine learning|"
-    r"marketing|sales|operations|writer|editor|accountant)\b", re.I)
+    r"marketing|sales|operations|writer|editor|accountant|founder|co-founder|founding|"
+    r"representative|coordinator|researcher|assistant|technician|officer)\b", re.I)
 _HIRING_PHRASE_RE = re.compile(
     r"\b(?:we'?re hiring|we are hiring|now hiring|hiring|job opening|open role|open position|apply now|walk[- ]in)\b", re.I)
 _COMPANY_SUFFIX_WORDS = re.compile(
@@ -397,6 +398,131 @@ def application_instructions(text: str) -> dict:
         "subject_line": subject_line,
         "asks_links": asks_links,
     }
+
+
+# ---------------- careers page (URL lane): pick the role the user linked to ----------------
+_FIELD_LABEL_RE = re.compile(
+    r"^(?:location|location type|type|job type|employment type|pay|salary|compensation|stipend|duration|"
+    r"reports to|team|department|role|experience|start date|work mode|deadline|apply for this role|apply now|"
+    r"about the role|what you'?ll do|responsibilities)\b", re.I)
+_ROLE_META_LINE_RE = re.compile(r"[·•|]|\b\d+\s+openings?\b", re.I)
+_APPLY_HEADING_RE = re.compile(
+    r"^(?:how to apply|how to apply:|to apply|how do i apply|application process|application instructions|"
+    r"ways to apply|ready to apply)\b", re.I)
+_ROLE_LABEL_LINE_RE = re.compile(r"^([A-Z][A-Za-z][\w-]{2,24}?)s?:\s+\S")
+_GENERIC_ROLE_LABELS = {"apply", "subject", "note", "email", "all", "please", "send", "include", "next", "tip"}
+_ROLE_HEADING_META_RE = re.compile(r"^\d+\s+openings?\b", re.I)
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:5] for w in re.findall(r"[a-z]{3,}", (text or "").lower())}
+
+
+def _role_heading_indices(lines: list[str]) -> list[int]:
+    """Line indices that read like a role heading on a careers page.
+
+    A heading is a short role-title line whose next line is a field label ("Location", "Pay", ...) and whose
+    previous line is not itself a field label (so "Reports to" / "VP of Engineering" is not mistaken for a
+    heading), or a title repeated from the page's open-roles list, or one right after "N openings".
+    """
+    counts: dict[str, int] = {}
+    for ln in lines:
+        k = re.sub(r"\s+", " ", ln).strip().lower()
+        if k:
+            counts[k] = counts.get(k, 0) + 1
+    out: list[int] = []
+    for i, raw in enumerate(lines):
+        ln = re.sub(r"\s+", " ", raw).strip()
+        if not (3 <= len(ln) <= 90):
+            continue
+        if _ROLE_META_LINE_RE.search(ln) or ln.endswith((".", "?", "!", ":")):
+            continue
+        if not looks_like_role_title(ln):
+            continue
+        nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        prev = lines[i - 1].strip() if i > 0 else ""
+        next_is_label = bool(_FIELD_LABEL_RE.match(nxt)) and not _FIELD_LABEL_RE.match(prev)
+        if next_is_label or counts.get(ln.lower(), 0) >= 2 or bool(_ROLE_HEADING_META_RE.match(prev)):
+            out.append(i)
+    return out
+
+
+def _pick_role_heading(lines: list[str], headings: list[int], hint: str) -> int:
+    titles = {i: re.sub(r"\s+", " ", lines[i]).strip() for i in headings}
+    hint_stems = _stems(hint)
+    if hint_stems:
+        scored = [(len(hint_stems & _stems(titles[i])), -pos, i) for pos, i in enumerate(headings)]
+        best = max(scored)
+        if best[0] > 0:
+            return best[2]
+    # No hint match (e.g. link has no #fragment): prefer the entry-level role this bot applies to.
+    for pref in ("inter", "junio", "gradu", "fres", "train"):
+        for i in headings:
+            if pref in titles[i].lower():
+                return i
+    return headings[0]
+
+
+def _filter_role_label_lines(lines: list[str], role: str) -> list[str]:
+    """Drop apply-block lines that belong to a different role on the same page ("Co-founder: your LinkedIn..."
+    while the linked role is the intern role)."""
+    role_stems = _stems(role)
+    out: list[str] = []
+    for ln in lines:
+        m = _ROLE_LABEL_LINE_RE.match(ln)
+        if m:
+            label = m.group(1)
+            if label.lower() not in _GENERIC_ROLE_LABELS and not (_stems(label) & role_stems):
+                continue
+        out.append(ln)
+    return out
+
+
+def slice_careers_page(lines: list[str], hint: str = "", max_role_chars: int = 4500,
+                       max_apply_chars: int = 1800) -> dict:
+    """Pick the role the user linked to from a careers page (line-preserved text).
+
+    Returns {"role": title, "role_text": ..., "apply_text": ...}. apply_text is the page's shared
+    "How to apply" block (apply email, requested attachments, subject line, questions pointer), trimmed of
+    lines that clearly belong to another role. A single-role page / plain job post yields the whole page
+    as role_text (apply block split off when a "How to apply" heading exists).
+    """
+    ls = [re.sub(r"\s+", " ", str(x)).strip() for x in (lines or []) if str(x).strip()]
+    if not ls:
+        return {"role": "", "role_text": "", "apply_text": ""}
+    headings = _role_heading_indices(ls)
+    apply_idx = next((i for i, ln in enumerate(ls) if _APPLY_HEADING_RE.match(ln)), -1)
+    if not headings:
+        body = ls if apply_idx < 0 else ls[:apply_idx]
+        return {
+            "role": extract_role_title("\n".join(ls)),
+            "role_text": "\n".join(body)[:max_role_chars].strip(),
+            "apply_text": ("\n".join(ls[apply_idx:])[:max_apply_chars].strip() if apply_idx >= 0 else ""),
+        }
+    pick = _pick_role_heading(ls, headings, hint)
+    role = ls[pick][:90]
+    later = [i for i in headings if i > pick]
+    end = later[0] if later else len(ls)
+    if apply_idx > pick:
+        end = min(end, apply_idx)
+    role_lines = ls[pick:end]
+    # Drop the next role's meta line ("1 opening · USA only") that sits just above its heading.
+    while len(role_lines) > 1 and (_ROLE_HEADING_META_RE.match(role_lines[-1])
+                                   or re.match(r"^\d+\s+openings?\b.*openings?\b", role_lines[-1], re.I)):
+        role_lines.pop()
+    role_text = "\n".join(role_lines)[:max_role_chars].strip()
+    apply_text = ""
+    if apply_idx >= 0:
+        tail = ls[apply_idx:]
+        cut = len(tail)
+        for j, ln in enumerate(tail[1:], start=1):
+            if re.match(r"^(?:©|\(c\)\s*\d{4}|all rights reserved|cookie|privacy policy|terms of (?:service|use))\b",
+                        ln, re.I):
+                cut = j
+                break
+        apply_lines = _filter_role_label_lines(tail[:min(cut, 40)], role)
+        apply_text = "\n".join(apply_lines)[:max_apply_chars].strip()
+    return {"role": role, "role_text": role_text, "apply_text": apply_text}
 
 
 def needs_apply_lookup(text: str) -> bool:
