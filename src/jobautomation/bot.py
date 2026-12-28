@@ -587,7 +587,31 @@ def handle_callback_query(cq: dict, settings, db, bot: TelegramBot, msg_id=None)
     return "ignored"
 
 
-def maybe_run_scheduled_daily(settings, db, now: datetime | None = None) -> bool:
+def _scheduled_daily_batch(settings, db) -> None:
+    """The long daily batch (tens of minutes when LLM providers are degraded). Sends its own Telegram messages."""
+    try:
+        run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
+        try:
+            from .followups import maybe_auto_send_followups
+            maybe_auto_send_followups(settings, db, force=True)
+        except Exception:  # noqa: BLE001
+            log.exception("scheduled follow-up pass failed")
+    except Exception as e:  # noqa: BLE001
+        log.exception("scheduled daily batch failed")
+        if settings.telegram_bot_token and settings.telegram_chat_id:
+            try:
+                TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id).send_text(
+                    f"⚠️ Scheduled daily draft batch hit an error ({type(e).__name__}). Send /run on Telegram to retry.")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def maybe_run_scheduled_daily(settings, db, now: datetime | None = None, background: bool = False) -> bool:
+    """Run today's daily batch once after AUTO_DRAFT_TIME.
+
+    background=True (used by the bot daemon): the batch runs in a worker thread with its OWN Database
+    connection so the Telegram poll loop keeps answering messages/commands while the batch is running.
+    """
     target = (getattr(settings, "auto_draft_time", "20:30") or "20:30").strip()
     if not _TIME_RE.match(target):
         return False
@@ -600,19 +624,33 @@ def maybe_run_scheduled_daily(settings, db, now: datetime | None = None) -> bool
     if db.kv_get("bot:last_daily_run", "") == today:
         return False
     db.kv_set("bot:last_daily_run", today)  # stamp first so restarts/crashes don't re-run same day
+    if background:
+        import threading
+        path = getattr(db, "path", "") or ""
+        log.info("running scheduled daily auto-draft batch in background (trigger >= %s)", target_norm)
+
+        def _worker():
+            bg_db = None
+            try:
+                if path and path != ":memory:":
+                    from .db import Database
+                    bg_db = Database(path)
+                    _scheduled_daily_batch(settings, bg_db)
+                else:
+                    _scheduled_daily_batch(settings, db)
+            except Exception:  # noqa: BLE001
+                log.exception("scheduled daily background worker failed")
+            finally:
+                if bg_db is not None:
+                    try:
+                        bg_db.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        threading.Thread(target=_worker, name="scheduled-daily", daemon=True).start()
+        return True
     log.info("running scheduled daily auto-draft batch (trigger >= %s)", target_norm)
-    try:
-        run_auto_draft_batch(settings, db, run_cold=True, send_notifications=True)
-        try:
-            from .followups import maybe_auto_send_followups
-            maybe_auto_send_followups(settings, db, force=True)
-        except Exception:  # noqa: BLE001
-            log.exception("scheduled follow-up pass failed")
-    except Exception as e:  # noqa: BLE001
-        log.exception("scheduled daily batch failed")
-        if settings.telegram_bot_token and settings.telegram_chat_id:
-            TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id).send_text(
-                f"⚠️ Scheduled daily draft batch hit an error ({type(e).__name__}). Send /run on Telegram to retry.")
+    _scheduled_daily_batch(settings, db)
     return True
 
 
@@ -650,32 +688,10 @@ def _auto_reload_enabled() -> bool:
     return str(os.environ.get("BOT_AUTO_RELOAD", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
-def _reload_daemon() -> bool:
-    """Replace this process image with a fresh `jobauto bot` running the newest code (os.execv).
-
-    execv swaps the code in place: the new interpreter starts immediately, the old process exits (releasing the
-    single-instance lock), and cmd_bot's lock-retry loop lets the new daemon take over and rebind the dashboard.
-    Never returns on success; returns False if exec failed (caller keeps running the old code).
-    """
-    import os
-    import sys
-    from .config import REPO_ROOT
-    for k in _ENV_DROP_ON_RESTART:
-        os.environ.pop(k, None)
-    try:
-        os.chdir(str(REPO_ROOT))
-    except Exception:  # noqa: BLE001
-        pass
-    exe = sys.executable
-    # Windows CRT _wexecv joins argv with spaces WITHOUT quoting, so an exe path containing spaces
-    # ("WorkBuddy AI") must be quoted explicitly or the new image fails to start.
-    args = ([f'"{exe}"'] if os.name == "nt" else [exe]) + ["-m", "jobautomation.cli", "bot"]
-    try:
-        os.execv(exe, args)
-    except Exception:  # noqa: BLE001
-        log.exception("could not re-exec bot daemon with the new code")
-        return False
-    return True
+# Exit code returned by run_bot when the source/config changed: the supervisor process then starts a fresh
+# `jobauto bot --child` interpreter (newest code). Never use os.execv here — on Windows the CRT joins argv
+# with spaces and the venv pythonw path contains spaces, so execv dies silently and the daemon vanishes.
+RELOAD_EXIT_CODE = 42
 
 
 def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int = 25,
@@ -740,13 +756,13 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
                         db.close()
                     except Exception:  # noqa: BLE001
                         pass
-                    if _reload_daemon():
-                        return cycles       # execv failed silently in a test double; real execv replaces the image
-                    code_fp = fp            # reload failed: keep running, retry on next code change
+                    return RELOAD_EXIT_CODE   # supervisor starts a fresh interpreter with the new code
             except Exception:  # noqa: BLE001
                 log.debug("code fingerprint check failed", exc_info=True)
         try:
-            maybe_run_scheduled_daily(settings, db)
+            # Background thread + own DB connection: the batch can take many minutes (LLM retries) and
+            # must never block the Telegram poll loop — commands/messages keep working while it runs.
+            maybe_run_scheduled_daily(settings, db, background=True)
         except Exception:  # noqa: BLE001
             log.exception("schedule check failed")
         try:

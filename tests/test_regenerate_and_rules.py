@@ -345,8 +345,9 @@ def test_regenerate_drafts_integration(settings, db, monkeypatch):
             raise AssertionError("sent row draft must never be inspected")
         return {"id": draft_id, "attachments": [{"filename": "resume.pdf", "size": 9000}]}
 
-    def fake_update_draft(settings_, draft_id, *, subject, body, to_addr=""):
-        update_calls.append({"draft_id": draft_id, "subject": subject, "body": body, "to_addr": to_addr})
+    def fake_update_draft(settings_, draft_id, *, subject, body, to_addr="", attachment_path=None):
+        update_calls.append({"draft_id": draft_id, "subject": subject, "body": body, "to_addr": to_addr,
+                             "attachment_path": attachment_path})
         return {"id": draft_id, "message_id": f"m-{draft_id}", "threadId": f"t-{draft_id}",
                 "attachments": [{"filename": "resume.pdf", "size": 9000}]}
 
@@ -376,9 +377,11 @@ def test_regenerate_drafts_integration(settings, db, monkeypatch):
     assert res["discovery_calls"] == 0 and res["email_lookup_calls"] == 0 and res["emails_sent"] == 0
     assert len(update_calls) == 6 and len(create_calls) == 0
     assert {c["draft_id"] for c in update_calls} == {f"d{i}" for i in range(6)}
+    from jobautomation.draft_rules import COLD_INTERNSHIP_LINE, COLD_OPENING_PREFIX
     for c in update_calls:
         assert INTRO_LINE in c["body"]
-        assert "My CV is attached." in c["body"]
+        assert COLD_INTERNSHIP_LINE in c["body"] and "I've attached my resume" in c["body"]
+        assert f"{COLD_OPENING_PREFIX} Company " in c["body"]
         assert c["body"].endswith("Thanks,\nBhavesh Sabnani")
         assert "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)" in c["body"]
         assert "GitHub: https://github.com/BhaveshSab" not in c["body"]

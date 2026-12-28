@@ -251,6 +251,14 @@ class Database:
         self.conn = sqlite3.connect(self.path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            # Background batch thread + Telegram loop share the DB file: wait for locks instead of failing,
+            # and use WAL so readers never block the writer (and vice versa).
+            self.conn.execute("PRAGMA busy_timeout = 15000")
+            if self.path != ":memory:":
+                self.conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
         self.conn.executescript(SCHEMA)
         self._migrate()
         self._lead_columns = {

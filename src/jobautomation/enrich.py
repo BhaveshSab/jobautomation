@@ -44,6 +44,7 @@ from .verify import (
     has_mx, is_role_account, normalize_verify_status, parse_bool,
     verify_email, verify_email_detailed,
 )
+from .draft_rules import is_hr_inbox, is_hr_role
 
 log = logging.getLogger("jobauto.enrich")
 KEY_HUNTER_FINDER = "finder"
@@ -1804,7 +1805,8 @@ def _salesql_title_priority(title: str) -> int:
         (1, ("vp", "vice president", "head of engineering", "head of eng", "head of technology", "head of tech")),
         (2, ("founding engineer", "engineering manager", "eng manager", "lead engineer", "engineering lead")),
         (3, ("ceo", "chief executive", "founder", "co-founder", "cofounder")),
-        (4, ("tech recruiter", "technical recruiter", "recruiter", "talent")),
+        (4, ("tech recruiter", "technical recruiter", "recruiter", "talent", "human resources",
+             "hr manager", "hr executive", "hr lead", "hr business", "people ops", "people operations")),
         (5, ("coo", "chief operating", "operations", "ops")),
     )
     for prio, keys in rules:
@@ -2530,13 +2532,17 @@ class Enricher:
             return 1
         if any(k in r for k in ("head", "vp", "engineering", "technical")):
             return 2
-        return 3
+        if is_hr_role(r):
+            return 3          # HR / recruiter / talent: searched as the 2nd contact (and fallback)
+        return 4
 
     def _people_for_lead(self, lead) -> list[dict]:
         people: list[dict] = []
         for dm in (getattr(lead, "decision_makers", None) or []):
             if not isinstance(dm, dict):
                 continue
+            if str(dm.get("email") or "").strip():
+                continue      # email already known (e.g. an extra HR contact recorded inline) — nothing to find
             name = str(dm.get("name") or "").strip()
             first = str(dm.get("first") or (name.split()[0] if name else "")).strip()
             last = str(dm.get("last") or (name.split()[-1] if len(name.split()) > 1 else "")).strip()
@@ -2552,8 +2558,10 @@ class Enricher:
                 "name": lead.contact_name or lead.contact_first,
                 "role": lead.contact_role or "unknown", "linkedin_url": "",
             })
-        if not people and self.gemini and self.gemini.available and (getattr(lead, "site_text", "") or ""):
-            for p in self.gemini.extract_people(lead.site_text):
+        extractor = getattr(self.gemini, "extract_people", None)
+        can_extract = bool(extractor) and bool(getattr(self.gemini, "available", False))
+        if not people and can_extract and (getattr(lead, "site_text", "") or ""):
+            for p in extractor(lead.site_text):
                 role = str(p.get("role") or "unknown").lower()
                 site_l = lead.site_text.lower()
                 if role == "founder" and not re.search(rf"{re.escape(p['first'])}\s+{re.escape(p['last'])}[^.]{{0,80}}founder", site_l):
@@ -2561,13 +2569,32 @@ class Enricher:
                         role = "unknown"
                 people.append({"first": p["first"], "last": p["last"], "name": f"{p['first']} {p['last']}",
                                "role": role, "linkedin_url": ""})
+        # Also look for an HR / recruiter / talent contact on the company site: it becomes the 2nd
+        # recipient (own draft) when a founder/CTO email is found, or the fallback when theirs isn't.
+        if (people and can_extract and (getattr(lead, "site_text", "") or "")
+                and not any(is_hr_role(p.get("role", "")) for p in people)):
+            try:
+                for p in extractor(lead.site_text):
+                    role = str(p.get("role") or "unknown").lower()
+                    if is_hr_role(role):
+                        people.append({"first": p["first"], "last": p["last"], "name": f"{p['first']} {p['last']}",
+                                       "role": role, "linkedin_url": ""})
+                        break
+            except Exception:  # noqa: BLE001
+                pass
         out, seen = [], set()
         for p in people:
             k = (p["first"].lower(), p["last"].lower())
             if k not in seen:
                 seen.add(k)
                 out.append(p)
-        return out[:3]
+        # Search order: top decision-maker -> HR/recruiter contact -> remaining execs/others, so the
+        # 2nd contact slot goes to HR whenever an HR email exists.
+        hr = [p for p in out if is_hr_role(p.get("role", ""))]
+        if hr and len(out) > 1:
+            rest = [p for p in out if p not in hr]
+            out = rest[:1] + hr[:1] + rest[1:] + hr[1:]
+        return out[:4]
 
     def _hunter_finder_status(self, email: str, hit: dict) -> tuple[str, str, str]:
         """Map Hunter Finder built-in verification WITHOUT calling ZB or Hunter Verifier."""
@@ -2785,7 +2812,12 @@ class Enricher:
                                 provider, redact_secrets(type(e).__name__))
 
         # A finder produced an acceptable verified contact -> stop before role-account last resort / pattern guessing.
+        # ONE verified email is enough to mail — the lead is never discarded for lacking a 2nd contact.
+        # When a 2nd contact is allowed and not yet found, also record a published HR/recruiter mailbox.
         if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+            if not want_second or _named_reached():
+                return lead
+            self._record_inline_hr_contact(lead, post_emails, site_emails, tried, found_named)
             return lead
 
         # --- 3b) Post leads (LinkedIn / pasted job posts) with no inline email ---
@@ -2810,6 +2842,8 @@ class Enricher:
                     log.warning("Finder provider %s (domain-search pass) raised %s",
                                 provider, redact_secrets(type(e).__name__))
             if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+                if want_second and not _named_reached():
+                    self._record_inline_hr_contact(lead, post_emails, site_emails, tried, found_named)
                 return lead
 
         # --- 4) Inline role accounts (info@/careers@/jobs@ etc.) as free last resort ---
@@ -2821,13 +2855,15 @@ class Enricher:
         # --- 5) Opt-in Hunter domain search & pattern guessing ---
         if domain and self.hunter.available and getattr(self.settings, "hunter_domain_search", False):
             hits = self.hunter.domain_search(domain, limit=5)
-            # Prefer founders/execs, but accept any sendable-verified named personal address
-            # (role mailboxes and catch-alls are still excluded below).
-            hits.sort(key=lambda h: 0 if any(k in (h.get("position") or "").lower()
-                                             for k in ("founder", "ceo", "cto", "chief", "head")) else 1)
+            # Prefer founders/execs, then HR/recruiter mailboxes, then any sendable-verified named personal
+            # address (other role mailboxes and catch-alls are still excluded below).
+            hits.sort(key=lambda h: (0 if any(k in (h.get("position") or "").lower()
+                                              for k in ("founder", "ceo", "cto", "chief", "head"))
+                                     else (2 if is_hr_inbox(h.get("email") or "") else 1)))
             for hit in hits:
                 email = hit["email"]
-                if email in tried or self.db.email_bounced(email) or is_role_account(email):
+                if email in tried or self.db.email_bounced(email) or (
+                        is_role_account(email) and not is_hr_inbox(email)):
                     continue
                 pos = (hit.get("position") or "").lower()
                 st, det, verifier = self._hunter_finder_status(email, hit)
@@ -2877,6 +2913,32 @@ class Enricher:
         lead.last_error = lead.last_error or ("no_email_found" if not site_text else "no_deliverable_email_found")
         return lead
 
+    def _record_inline_hr_contact(self, lead, post_emails: list[str], site_emails: list[str],
+                                  tried: set[str], found_named: list[str]) -> bool:
+        """Record a published HR/recruiter mailbox (hr@, careers@, jobs@, talent@, recruiting@, ...) as an
+        extra contact when a primary founder/exec email already exists. Returns True when recorded."""
+        primary = (getattr(lead, "contact_email", "") or "").strip().lower()
+        if not primary:
+            return False
+        candidates = [(e, "post_inline") for e in (post_emails or [])] + \
+                     [(e, "site_inline") for e in (site_emails or [])]
+        for e, provider in candidates:
+            em = (e or "").strip().lower()
+            if not em or em == primary or em in tried or not clean_email_address(em):
+                continue
+            if not is_hr_inbox(em) or self.db.email_bounced(em):
+                continue
+            tried.add(em)
+            st, det, verifier = self._verify_with_meta(em)
+            if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
+                continue
+            if st not in self.settings.sendable_verify_statuses:
+                continue
+            self._record_extra_contact(lead, em, "", "", "", "hr", provider, verifier, st)
+            found_named.append(em)
+            return True
+        return False
+
     def _record_extra_contact(self, lead, email: str, name: str, first: str, last: str,
                               role: str, provider: str, verifier: str, status: str,
                               linkedin_url: str = ""):
@@ -2904,18 +2966,21 @@ class Enricher:
         if not email or not clean_email_address(email) or email in tried or self.db.email_bounced(email):
             return False
         tried.add(email)
-        if is_role_account(email) or hit.get("generic") is True:
-            return False  # generic role mailboxes are never named decision-makers
-        first = str(hit.get("first") or "").strip()
-        last = str(hit.get("last") or "").strip()
-        name = str(hit.get("name") or f"{first} {last}".strip()).strip()
+        # Generic role mailboxes are never named decision-makers — EXCEPT HR/recruiter mailboxes
+        # (hr@ / careers@ / jobs@ / talent@ / recruiting@), which are accepted as an HR contact.
+        hr_mailbox = is_hr_inbox(email) and hit.get("generic") is not True
+        if (is_role_account(email) and not hr_mailbox) or hit.get("generic") is True:
+            return False
+        first = "" if hr_mailbox else str(hit.get("first") or "").strip()
+        last = "" if hr_mailbox else str(hit.get("last") or "").strip()
+        name = "" if hr_mailbox else str(hit.get("name") or f"{first} {last}".strip()).strip()
         if not first and name:
             first = name.split()[0]
         if not last and len(name.split()) > 1:
             last = name.split()[-1]
         pos = str(hit.get("position") or hit.get("title") or "").strip()
-        role = str(hit.get("role") or "").strip().lower()
-        if role in ("", "unknown", "generic") and pos and pos.lower() != "unknown":
+        role = "hr" if hr_mailbox else str(hit.get("role") or "").strip().lower()
+        if not hr_mailbox and role in ("", "unknown", "generic") and pos and pos.lower() != "unknown":
             role = pos.lower()
         role = role or "unknown"
         v_label = str(hit.get("verifier_label") or provider).strip() or provider
@@ -2974,7 +3039,7 @@ class Enricher:
             return
         hits = 0
         last_err = ""
-        for person in people[:max(1, max_contacts)]:
+        for person in people[:4]:
             if _reached() or not hc.available or hc.finder_cap_reached():
                 break
             first = person.get("first") or (person.get("name") or "").split(" ")[0]
@@ -3038,7 +3103,7 @@ class Enricher:
             return
         hits = 0
         last_err = ""
-        for person in people[:max(1, max_contacts)]:
+        for person in people[:4]:
             if _reached() or not dm.available:
                 break
             if not person.get("name") and not person.get("first"):
@@ -3093,7 +3158,7 @@ class Enricher:
         last_err = ""
         saw_hits = False
         if people:
-            for person in people[:max(1, max_contacts)]:
+            for person in people[:4]:
                 if _reached() or not sn.available:
                     break
                 first = person.get("first") or (person.get("name") or "").split(" ")[0]
@@ -3157,7 +3222,7 @@ class Enricher:
         last_err = ""
         saw_hits = False
         if people:
-            for person in people[:max(1, max_contacts)]:
+            for person in people[:4]:
                 if _reached() or not tb.available:
                     break
                 first = person.get("first") or (person.get("name") or "").split(" ")[0]

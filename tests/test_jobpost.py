@@ -218,15 +218,23 @@ def test_draft_for_lead_rewrites_resume_offer_to_canonical_cv_attached_line(sett
     assert "share my resume on reply" not in out.body.lower()
 
 
-def test_cold_outreach_lead_never_attaches_resume(settings, db):
+def test_cold_outreach_lead_always_attaches_resume_with_new_template(settings, db):
+    """Cold emails now always attach the tailored resume and use the new opening / closing template."""
     from jobautomation import pipeline as pl
+    from jobautomation.draft_rules import COLD_INTERNSHIP_LINE, COLD_OPENING_PREFIX, has_valid_intro
 
     lead = Lead(company="Kiteflow", domain="kite.ai", source="rss:Inc42", funded=True, role="Cold startup",
                 contact_email="founder@kite.ai", raw_text="Kiteflow raised a seed round to build billing infra.")
     gem = _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached.", ""))
     out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
-    assert out.attach_resume is False
+    assert out.attach_resume is True
     assert "Portfolio: https://bhaveshsabnani.tech" in gem.prompts[0]  # portfolio link is required in every email
+    assert COLD_INTERNSHIP_LINE in out.body and "I've attached my resume" in out.body
+    assert out.body.startswith("Hi ") and f"{COLD_OPENING_PREFIX} Kiteflow" in out.body
+    assert has_valid_intro(out.body)
+    hard = [ln for ln in gem.prompts[0].splitlines() if ln.startswith("- lane = ")]
+    assert hard and "Set attach_resume=true" in hard[0]
+    assert "Set attach_resume=false" not in gem.prompts[0]
 
 
 def test_draft_for_lead_builds_clean_link_block_even_when_model_omits_links(settings, db):

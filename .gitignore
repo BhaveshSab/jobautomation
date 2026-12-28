@@ -14,9 +14,12 @@ venv/
 # Local secrets & data (never commit)
 .env
 *.db
+*.db-wal
+*.db-shm
 *.sqlite3
 bot.log
 bot.console.log
+bot.crash.log
 data/
 token.json
 client_secret.json

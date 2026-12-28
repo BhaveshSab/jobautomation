@@ -22,7 +22,8 @@ import urllib.parse
 from datetime import datetime, timezone
 
 from .draft_rules import (
-    INTRO_PREFIX, PORTFOLIO_URL, ROLE_PHRASES, classify_role_kind, intro_line, role_probabilities,
+    INTRO_PREFIX, PORTFOLIO_URL, ROLE_PHRASES, classify_role_kind, intro_line, is_hr_role,
+    role_probabilities,
 )
 
 log = logging.getLogger("jobauto.linkedin_outreach")
@@ -1746,39 +1747,79 @@ def extract_linkedin_profile_url(text: str) -> str:
     return m.group(0).rstrip(".,;:!?)]}>\"'")
 
 
+_PRONOUN_RX = re.compile(r"^(?:he|she|they|ze|xe)\s*/\s*(?:him|her|them|hir|zir|xem)$", re.I)
+_NAV_LINE_RX = re.compile(
+    r"^(?:linkedin|notifications|my network|jobs|messaging|home|search|connect|message|follow|following|"
+    r"pending|about|experience|education|activity|posts|comments|images|more|contact info|show all|"
+    r"see more|open to work|hiring|premium|verified|·|·\s*(?:1st|2nd|3rd\+?))$", re.I)
+_PROFILE_LOCATION_RX = re.compile(
+    r"\b(?:india|pakistan|bangladesh|district|pradesh|maharashtra|karnataka|punjab|haryana|delhi|mumbai|"
+    r"bangalore|bengaluru|chandigarh|mohali|hyderabad|pune|chennai|kolkata|noida|gurgaon|gurugram|remote)\b", re.I)
+_PROFILE_EDU_RX = re.compile(r"\b(?:PEC|University|College|Institute|School|Academy)\b", re.I)
+
+
 def parse_profile_details(raw: dict) -> dict:
-    """Normalize a recruiter profile: {name, headline, company, text} from raw page text / pasted text."""
+    """Normalize a recruiter profile: {name, headline, company, text} from raw page text / pasted text.
+
+    Handles the real LinkedIn profile header layout: Name -> pronouns ("She/Her") -> "· 2nd" ->
+    headline -> location -> "Contact info" -> "Company Name" -> "6,340 followers" -> About/Activity.
+    """
     text = str((raw or {}).get("text") or "")
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in text.splitlines() if ln.strip()]
-    name = str((raw or {}).get("name") or "").strip()
+    name = re.sub(r"\s+", " ", str((raw or {}).get("name") or "")).strip()
     if not name and lines:
-        # first line that looks like a person's name (not a nav label / greeting)
+        # first line that looks like a person's name (not a nav label / pronoun / greeting)
         for ln in lines[:8]:
-            if 2 <= len(ln) <= 60 and not re.search(
-                    r"\b(?:linkedin|notifications|my network|jobs|messaging|home|search|connect|message|follow|"
-                    r"about|experience|education|activity|posts|contact info)\b", ln, re.I):
+            if (2 <= len(ln) <= 60 and not _PRONOUN_RX.match(ln) and not _NAV_LINE_RX.match(ln)
+                    and not re.search(
+                        r"\b(?:linkedin|notifications|my network|jobs|messaging|home|search|connect|message|follow|"
+                        r"about|experience|education|activity|posts|contact info)\b", ln, re.I)):
                 name = ln
                 break
     headline = ""
     if name and name in lines:
         i = lines.index(name)
-        for cand in lines[i + 1:i + 7]:
-            if re.search(r"^(?:·\s*)?(?:1st|2nd|3rd)|^(?:connect|message|follow|more|pending|·)$", cand, re.I):
+        for cand in lines[i + 1:i + 10]:
+            if _PRONOUN_RX.match(cand) or _NAV_LINE_RX.match(cand):
+                continue
+            if re.search(r"^(?:·\s*)?(?:1st|2nd|3rd)", cand, re.I):
                 continue
             if re.search(r"\b(?:contact info|mutual connections?|followers?|connections?)\b", cand, re.I):
+                continue
+            if _PROFILE_LOCATION_RX.search(cand) and len(cand) <= 60 and not re.search(r"\bat\b|@|\|", cand):
                 continue
             if len(cand) >= 5:
                 headline = cand[:220]
                 break
     if not headline:
-        desc = str((raw or {}).get("desc") or "")
+        desc = re.sub(r"\s+", " ", str((raw or {}).get("desc") or "")).strip()
         headline = re.split(r"\s*[·|]\s*", desc)[0].strip()[:220]
     company = ""
-    for hay in [headline] + lines[:40]:
-        m = re.search(r"\b(?:at|@)\s+([A-Z][A-Za-z0-9&.'\-]*(?: [A-Z][A-Za-z0-9&.'\-]*){0,4})", hay or "")
-        if m and not re.search(r"\b(?:PEC|Chandigarh|University|College|Institute|School)\b", m.group(1), re.I):
-            company = m.group(1).strip(" .,-")
-            break
+    # 1) "Role at Company" / "Role @ Company" in the headline
+    m = re.search(r"\b(?:at|@)\s+([A-Z][A-Za-z0-9&.'\-]*(?: [A-Z][A-Za-z0-9&.'\-]*){0,5})", headline or "")
+    if m and not _PROFILE_EDU_RX.search(m.group(1)):
+        company = m.group(1).strip(" .,-")
+    # 2) LinkedIn header: the current company line sits right above "<N> followers"
+    if not company:
+        for i, ln in enumerate(lines):
+            if i > 0 and re.match(r"^(?:[\d.,]+\s+)?followers?$", ln, re.I):
+                prev = lines[i - 1]
+                if (prev.lower() not in (name.lower(), headline.lower())
+                        and 2 <= len(prev) <= 80 and not _PRONOUN_RX.match(prev)
+                        and not _NAV_LINE_RX.match(prev)
+                        and not re.search(r"\b(?:connections?|mutual|followers?)\b", prev, re.I)
+                        and not _PROFILE_LOCATION_RX.search(prev)):
+                    company = prev[:80]
+                    break
+    # 3) Experience section heading followed by the company / role line
+    if not company:
+        for i, ln in enumerate(lines):
+            if re.match(r"^(?:experience|work experience)$", ln, re.I):
+                for cand in lines[i + 1:i + 8]:
+                    if len(cand) >= 2 and not _NAV_LINE_RX.match(cand) and not _PROFILE_LOCATION_RX.search(cand):
+                        company = cand[:80]
+                        break
+                break
     return {"name": name, "headline": headline, "company": company, "text": text}
 
 
@@ -1875,6 +1916,12 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
         company = str(prof.get("company") or "").strip()
         res.update({"name": name, "headline": headline, "company": company,
                     "latest_post": prof.get("latest_post") or ""})
+        # The recipient is an HR / recruiter / talent contact: use a clean role label so the closer says
+        # "Since you're in recruiting..." instead of matching random words in a long headline ("MARKETING INTERNS").
+        _hr_headline = bool(is_hr_role(headline) or re.search(
+            r"\b(hr|hrd|human resources|recruit\w*|talent|people ops|people operations|hiring|staffing)\b",
+            headline or "", re.I))
+        hr_contact_role = "recruiter" if _hr_headline else (headline[:80] if headline else "recruiter")
         if not name and not headline and not company:
             res["status"] = "no_profile"
             res["lines"].append("Could not read a recruiter profile from that message — send a linkedin.com/in/... URL "
@@ -1920,7 +1967,7 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
                 lead.contact_name = name
                 lead.contact_first = parts[0] if parts else ""
                 lead.contact_last = parts[-1] if len(parts) > 1 else ""
-                lead.contact_role = headline
+                lead.contact_role = hr_contact_role
                 lead.site_text = site_text or ""
                 lead.site_fetched = True
                 lead.candidate_emails = list(dict.fromkeys(site_emails))
@@ -1969,7 +2016,7 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
                 lead.contact_name = name
                 lead.contact_first = parts[0] if parts else ""
                 lead.contact_last = parts[-1] if len(parts) > 1 else ""
-                lead.contact_role = headline or "recruiter"
+                lead.contact_role = hr_contact_role
                 lead.contact_email = email
                 lead.verify_status = email_status or ("valid" if email else "")
                 lead.email_verification_status = lead.verify_status

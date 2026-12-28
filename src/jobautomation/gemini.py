@@ -738,9 +738,11 @@ TEXT:
 
     def extract_people(self, page_text: str) -> list[dict]:
         prompt = (
-            "Extract named founders, co-founders, C-level executives, or Head of Engineering from the text below.\n"
+            "Extract named founders, co-founders, C-level executives, Head of Engineering, AND any named "
+            "HR / recruiter / talent / people-ops contact from the text below.\n"
             "Return strict JSON: {\"people\": [{\"first\": \"...\", \"last\": \"...\", \"role\": \"exact role from text or 'unknown'\"}]}.\n"
-            "Only real people explicitly named in the text. If none, return {\"people\": []}. Never invent names or titles.\n\n"
+            "Only real people explicitly named in the text. If none, return {\"people\": []}. Never invent names or titles.\n"
+            "Include an HR / recruiter / talent person when one is named (their role must say so). Max 4 people.\n\n"
             f"TEXT:\n{page_text[:3500]}"
         )
         out = self.generate_json(prompt, temperature=0.1, max_output_tokens=400)
@@ -757,7 +759,7 @@ TEXT:
                 continue
             if re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", first) and re.match(r"^[A-Za-z][A-Za-z'\-]{1,30}$", last):
                 good.append({"first": first, "last": last, "role": role})
-        return good[:3]
+        return good[:4]
 
     def classify_post(self, text: str) -> dict | None:
         """Compatibility wrapper around the unified classification schema."""

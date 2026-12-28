@@ -12,4 +12,8 @@ set "CLAUDE_SESSION_ID="
 set "CODEBUDDY_SAFE_DELETE_ENABLED="
 set "CODEBUDDY_SAFE_DELETE_SANDBOX="
 set "CODEBUDDY_BROKERED_FS_HOOK_ENABLED="
+set "PYTHONPATH="
+set "PYTHONSTARTUP="
+set "PYTHONHOME="
+set "PYTHONEXECUTABLE="
 start "" "C:/Users/bhave/WorkBuddy AI/2026-12-25-19-42-55/jobautomation/.venv/Scripts/pythonw.exe" -m jobautomation.cli bot

@@ -99,3 +99,89 @@ def test_resolve_returns_empty_when_no_candidate_verifies(monkeypatch):
 
     monkeypatch.setattr(cs.http, "get", lambda url, **kw: _Resp(404, ""))
     assert cs.resolve_company_domain("Kintai", context="Physical AI", gemini=_G()) == ""
+
+
+def test_direct_candidates_build_slugs_from_company_name():
+    cands = cs._direct_candidates("Helios Tech Labs", ["helios", "tech", "labs"])
+    assert "heliostechlabs.com" in cands and "heliostechlabs.in" in cands
+    assert "heliostech.com" in cands and "helios.com" in cands
+
+
+def test_verify_site_rejects_same_first_word_other_industry(monkeypatch):
+    pages = {
+        "heliosindia.com": "<html><body>Premium Shoe Care & Foot Care | Helios India. Best shoe care products.</body></html>",
+        "heliostechlabs.com": "<html><body>Helios Tech Labs - Zoho Partner, custom software and web development.</body></html>",
+    }
+
+    def fake_get(url, **kw):
+        for dom, html in pages.items():
+            if dom in url:
+                return _Resp(200, html)
+        return _Resp(404, "")
+
+    monkeypatch.setattr(cs.http, "get", fake_get)
+    tokens = ["helios", "tech", "labs"]
+    assert not cs._verify_site("heliosindia.com", tokens)
+    assert cs._verify_site("heliostechlabs.com", tokens)
+
+
+def test_resolve_prefers_direct_slug_over_wrong_llm_domain(monkeypatch):
+    class _G:
+        def generate_json(self, prompt, **kw):
+            return {"domains": ["heliosindia.com"]}
+
+    def fake_get(url, **kw):
+        if url.startswith("https://www.bing.com/search"):
+            return _Resp(200, "")
+        if "heliostechlabs.com" in url:
+            return _Resp(200, "<html><body>Helios Tech Labs - Zoho Partner and software company</body></html>")
+        if "heliosindia.com" in url:
+            return _Resp(200, "<html><body>Premium Shoe Care & Foot Care | Helios India</body></html>")
+        return _Resp(404, "")
+
+    monkeypatch.setattr(cs.http, "get", fake_get)
+    assert cs.resolve_company_domain("Helios Tech Labs", context="Zoho partner in Mohali", gemini=_G()) == \
+        "heliostechlabs.com"
+
+
+def test_direct_candidates_build_slugs_from_company_name():
+    cands = cs._direct_candidates("Helios Tech Labs", ["helios", "tech", "labs"])
+    assert "heliostechlabs.com" in cands and "heliostechlabs.in" in cands
+    assert "heliostech.com" in cands and "helios.com" in cands
+
+
+def test_verify_site_rejects_same_first_word_other_industry(monkeypatch):
+    pages = {
+        "heliosindia.com": "<html><body>Premium Shoe Care & Foot Care | Helios India. Best shoe care products.</body></html>",
+        "heliostechlabs.com": "<html><body>Helios Tech Labs - Zoho Partner, custom software and web development.</body></html>",
+    }
+
+    def fake_get(url, **kw):
+        for dom, html in pages.items():
+            if dom in url:
+                return _Resp(200, html)
+        return _Resp(404, "")
+
+    monkeypatch.setattr(cs.http, "get", fake_get)
+    tokens = ["helios", "tech", "labs"]
+    assert not cs._verify_site("heliosindia.com", tokens)
+    assert cs._verify_site("heliostechlabs.com", tokens)
+
+
+def test_resolve_prefers_direct_slug_over_wrong_llm_domain(monkeypatch):
+    class _G:
+        def generate_json(self, prompt, **kw):
+            return {"domains": ["heliosindia.com"]}
+
+    def fake_get(url, **kw):
+        if url.startswith("https://www.bing.com/search"):
+            return _Resp(200, "")
+        if "heliostechlabs.com" in url:
+            return _Resp(200, "<html><body>Helios Tech Labs - Zoho Partner and software company</body></html>")
+        if "heliosindia.com" in url:
+            return _Resp(200, "<html><body>Premium Shoe Care & Foot Care | Helios India</body></html>")
+        return _Resp(404, "")
+
+    monkeypatch.setattr(cs.http, "get", fake_get)
+    assert cs.resolve_company_domain("Helios Tech Labs", context="Zoho partner in Mohali", gemini=_G()) == \
+        "heliostechlabs.com"

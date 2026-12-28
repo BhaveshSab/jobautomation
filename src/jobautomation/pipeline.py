@@ -33,7 +33,7 @@ from . import project_ranker
 from .draft_rules import (
     INTRO_TEMPLATE, RESUME_SHARE_LINE, classify_role_kind, has_valid_intro, postprocess_body,
     detect_human_review_items, recipient_kind, greeting_line, greeting_first_name, is_role_inbox,
-    first_name_from_email, pick_closer, normalize_copy,
+    first_name_from_email, pick_closer, normalize_copy, is_hr_inbox,
 )
 from .models import (
     DRAFT_PENDING_STATUSES, Lead, STATUS_DRAFTED, STATUS_ENRICHED, STATUS_FAILED_FETCH,
@@ -311,12 +311,15 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
 
     body = str(parsed.get("body", "")).strip()
     words = len(body.split())
-    min_w, max_w = (70, 170) if is_linkedin else (65, 160 + 45 * len(questions))
+    # Cold emails carry the mandatory "I've been following your work at ..." opener and the internship +
+    # attached-resume closing line (deterministic, ~35 words), so their ceiling is 40 words higher.
+    cold_extra = 40 if (not is_linkedin and not questions) else 0
+    min_w, max_w = (70, 170) if is_linkedin else (65, 160 + 45 * len(questions) + cold_extra)
     if words < min_w or words > max_w:
         if questions:
             band = f"140-{max_w} (each posted question answered in 2-3 sentences)"
         else:
-            band = "80-145 (ceiling 160)" if is_linkedin else "100-150 (ceiling 160)"
+            band = "80-145 (ceiling 170)" if is_linkedin else f"100-150 (ceiling {160 + cold_extra})"
         raise DraftValidationError(f"body {words} words outside allowed range — target {band} words")
     if "—" in body:
         raise DraftValidationError("body contains an em-dash (—) — use commas, periods, colons, or parentheses")
@@ -604,11 +607,12 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     role_title = str(posting.get("role_title") or lead.role or "").strip() if post_lane else ""
 
     # attachment decision (moved before drafting so the deterministic post-processor knows which tail to build)
+    # Every outreach email attaches the tailored CV/resume PDF, cold emails included (Bhavesh's rule).
     is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
     if attach_override is not None:
         attach_resume = bool(attach_override)
     else:
-        attach_resume = bool(is_li or is_application or is_gmail_alert)
+        attach_resume = True
 
     # dynamic project ordering: Project #1 matches company problem, opening hook, JD and subject
     try:
@@ -843,7 +847,9 @@ def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Databas
         email = str(dm.get("email") or "").strip().lower()
         if not email or email == primary_email or not clean_email_address(email):
             continue
-        if is_role_account(email) or db.email_bounced(email) or db.lead_exists_for_email(email):
+        # HR/recruiter mailboxes (hr@, careers@, jobs@, talent@, recruiting@) ARE valid extra contacts;
+        # other generic role mailboxes are still skipped (never duplicate a company's info@ inbox).
+        if (is_role_account(email) and not is_hr_inbox(email)) or db.email_bounced(email) or db.lead_exists_for_email(email):
             dm["drafted"] = True  # already covered by another lead row — never duplicate
             changed = True
             continue
@@ -1817,6 +1823,26 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     summary["selection"] = selection
     log.info("daily slot allocation: %s", selection["summary"])
 
+    # ONE verified email is enough — a company is never dropped for lacking a 2nd contact.
+    # Queue the remaining qualified companies AFTER the planned ones; they are only enriched when the
+    # daily draft cap is still open after the planned companies (e.g. each yielded 1 email instead of 2).
+    # When the planned companies already fill the cap, backfill rows are never touched (0 extra credits).
+    planned_keys = {_company_key(l) for l in ordered_leads}
+    planned_ids = {id(l) for l in ordered_leads}
+    backfill: list[Lead] = []
+    seen_bf: set[str] = set()
+    for l in sorted_survivors:
+        if id(l) in planned_ids:
+            continue
+        ck = _company_key(l)
+        if ck in planned_keys or ck in seen_bf:
+            continue
+        seen_bf.add(ck)
+        backfill.append(l)
+    if backfill:
+        selection["backfill_queued"] = len(backfill)
+        ordered_leads = list(ordered_leads) + backfill
+
     # Stage 8 & 9: enrich from top of sorted queue down, stop at DAILY_DRAFT_CAP / caps
     drafted_this_run = 0
     summary["daily_cap"] = 0
@@ -1921,7 +1947,8 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     # Qualified companies that did not fit into today's company slots were deferred only because
     # the daily draft cap is already full — count them under `daily_cap` for the summary.
     if db.drafts_made_today() >= settings.daily_draft_cap:
-        summary["daily_cap"] += int(selection.get("unselected_qualified") or 0)
+        queued_bf = int(selection.get("backfill_queued") or 0)
+        summary["daily_cap"] += max(0, int(selection.get("unselected_qualified") or 0) - queued_bf)
 
     # Also draft any previously enriched backlog if daily draft cap still has room and Gemini is available
     if gemini.available and db.drafts_made_today() < settings.daily_draft_cap:

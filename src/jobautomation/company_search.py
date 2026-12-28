@@ -125,9 +125,21 @@ def _verify_site(domain: str, tokens: list[str], timeout: int = 8) -> bool:
             continue
         if not tokens:
             return True
-        name_in_domain = any(len(t) >= 4 and t in domain.lower() for t in tokens)
-        name_in_page = any(len(t) >= 4 and t in body for t in tokens)
-        return name_in_domain and name_in_page
+        toks = [t for t in tokens if len(t) >= 4]
+        if not toks:
+            return True
+        d_low = domain.lower()
+        in_domain = [t for t in toks if t in d_low]
+        in_page = [t for t in toks if t in body]
+        if not in_page:
+            return False
+        if len(toks) == 1:
+            return toks[0] in d_low
+        # Multi-word company: the DOMAIN must carry the compact name (heliostechlabs.com) or at least 2 distinct
+        # name tokens, so a same-first-word business in another industry (heliosindia.com shoe care for
+        # "Helios Tech Labs") is rejected even if its page happens to contain "tech"/"labs".
+        compact = "".join(tokens)
+        return (len(compact) >= 6 and compact in d_low) or len(set(in_domain)) >= 2
     return False
 
 
@@ -158,6 +170,27 @@ _GENERIC_NEWS_WORDS = {
     "capital", "ventures", "series", "startup", "backed", "company", "launches", "reports",
     "valuation", "deals", "participation", "existing", "rounds", "fund", "seed", "equity",
 }
+
+
+def _direct_candidates(company: str, tokens: list[str]) -> list[str]:
+    """Slug candidates built from the company name itself (e.g. "Helios Tech Labs" -> heliostechlabs.com/.in/...)."""
+    if not tokens:
+        return []
+    compact = "".join(tokens)
+    slugs = [compact]
+    if len(tokens) >= 2:
+        slugs.append("".join(tokens[:2]))
+        core = [t for t in tokens if t not in ("tech", "technologies", "technology", "labs", "solutions",
+                                               "systems", "software", "services", "group", "india")]
+        if core and len(core) < len(tokens):
+            slugs.append("".join(core))
+    out: list[str] = []
+    for slug in dict.fromkeys(slugs):
+        if not (3 <= len(slug) <= 30):
+            continue
+        for tld in (".com", ".in", ".co.in", ".io", ".ai"):
+            out.append(slug + tld)
+    return out
 
 
 def _bing_candidates(company: str, context: str, tokens: list[str]) -> list[str]:
@@ -198,7 +231,7 @@ def _bing_candidates(company: str, context: str, tokens: list[str]) -> list[str]
 
 
 def resolve_company_domain(company: str, *, context: str = "", article_url: str = "",
-                           gemini=None, max_checks: int = 4, timeout: int = 18) -> str:
+                           gemini=None, max_checks: int = 8, timeout: int = 18) -> str:
     """Best-effort official website domain for a company name. Returns '' when unsure."""
     company = (company or "").strip()
     tokens = _company_tokens(company)
@@ -219,9 +252,13 @@ def resolve_company_domain(company: str, *, context: str = "", article_url: str 
         seen.add(d)
         candidates.append(d)
 
+    # 1) Direct slug guesses from the company name (most reliable: heliostechlabs.com for "Helios Tech Labs")
+    for raw in _direct_candidates(company, tokens):
+        _add(raw)
+    # 2) LLM-suggested domains
     for raw in _gemini_candidates(company, context, gemini):
         _add(raw)
-    # Bing supplements Gemini when its suggestions are incomplete or stale.
+    # 3) Bing supplements when the above are incomplete or stale.
     for raw in _bing_candidates(company, context, tokens):
         _add(raw)
 

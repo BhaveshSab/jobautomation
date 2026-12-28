@@ -1237,6 +1237,8 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 concrete = True
             elif _CONCRETE_TECH_RX.search(first):
                 concrete = True
+            elif re.search(r"I(?:'ve| have) been following (?:your|the|[\w&.'-]+'s?) work\b", first, re.I):
+                concrete = True   # approved cold-email opening line ("I've been following your work at <Company>...")
             else:
                 for w in re.findall(r"[A-Za-z]{5,}", jd_low):
                     if w in first.lower():

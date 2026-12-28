@@ -195,7 +195,10 @@ class Settings:
     # Strict fail-through waterfall order overrides (comma-separated provider names).
     finder_waterfall_order: str = field(default_factory=lambda: os.environ.get("FINDER_WATERFALL_ORDER", ",".join(FINDER_ORDER_DEFAULT)).strip())
     verifier_waterfall_order: str = field(default_factory=lambda: os.environ.get("VERIFIER_WATERFALL_ORDER", ",".join(VERIFIER_ORDER_DEFAULT)).strip())
-    # Max verified named contacts to collect per company (1-2). Downstream backup providers are skipped once reached.
+    # Max verified contacts to collect per company (1-2). Downstream backup providers are skipped once
+    # reached. ONE verified email is enough to draft/mail — a lead is never discarded for lacking a 2nd
+    # contact; remaining draft capacity is filled by backfilling more qualified companies (incl. an HR /
+    # recruiter contact — named HR person or hr@/careers@/talent@ inbox — as the 2nd recipient when found).
     max_contacts_per_company: int = field(default_factory=lambda: max(1, min(2, _int("MAX_CONTACTS_PER_COMPANY", 2))))
     prospeo_api_key: str = field(default_factory=lambda: os.environ.get("PROSPEO_API_KEY", "").strip())
     prospeo_verify_url: str = field(default_factory=lambda: os.environ.get("PROSPEO_VERIFY_URL", "https://api.prospeo.io/email-verifier").strip())

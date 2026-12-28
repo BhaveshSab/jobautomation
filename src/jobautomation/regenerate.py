@@ -150,12 +150,9 @@ def regenerate_drafts(settings, db, *, dry_run: bool = True, apply: bool = False
             except Exception as e:  # noqa: BLE001
                 gmail_note = f"Gmail inspect unavailable: {type(e).__name__}"
 
-        # preserve existing attachments; otherwise keep the row's attach flag (cold rows stay attachment-free)
-        attach_override = None
-        if existing_att:
-            attach_override = True
-        elif bool(row["attach_resume"]):
-            attach_override = True
+        # every regenerated outreach email attaches the tailored resume PDF (existing attachments are preserved
+        # byte-for-byte; cold rows that had none get the local resume PDF attached on update)
+        attach_override = True
         local_resume = resume_path_for_track(settings, str(row["resume_track"] or "ai"))
         local_resume_size = 0
         try:
@@ -279,8 +276,11 @@ def regenerate_drafts(settings, db, *, dry_run: bool = True, apply: bool = False
             if gid:
                 try:
                     try:
+                        _att_path = None
+                        if not existing_att and local_resume and os.path.exists(local_resume):
+                            _att_path = local_resume
                         gmail_res = gmail.update_draft(settings, gid, subject=new_lead.subject, body=new_lead.body,
-                                                       to_addr=email)
+                                                       to_addr=email, attachment_path=_att_path)
                         gmail_action = "updated_in_place"
                     except gmail.DraftNotFound:
                         if new_lead.attach_resume:

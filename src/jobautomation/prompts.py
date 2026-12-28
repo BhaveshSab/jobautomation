@@ -4,7 +4,8 @@ from __future__ import annotations
 from . import question_parser, role_matcher, project_ranker
 from .autofill.qa_writer import SHARED_WRITER_RULES, email_envelope_block
 from .draft_rules import (
-    INTRO_TEMPLATE, RESUME_SHARE_LINE, classify_role_kind, intro_line, role_probabilities, recipient_kind,
+    INTRO_TEMPLATE, RESUME_SHARE_LINE, COLD_OPENING_PREFIX, COLD_INTERNSHIP_LINE, PROJECT_STORY_TEMPLATE,
+    classify_role_kind, intro_line, role_probabilities, recipient_kind,
     pick_closer, is_role_inbox, greeting_first_name,
 )
 from .jobpost import application_instructions
@@ -81,8 +82,7 @@ Project presentation:
   - Disable "off your plate" whenever the recipient is non-engineering (strategic accounts, sales, partnerships, marketing, HR/recruiting, legal, finance) -> ask politely for routing/forwarding ("Since you're in <team>, could you point me to who owns <AI/frontend/full-stack/backend> engineering or forward my resume?").
   - Broad exec/leadership inbox (CEO/VP/Head of/C-suite where specific team ownership is unclear) -> brief scoped pitch + clean routing line ("If that sits with another team, pointing me there works too.").
 - Remote vs. Paid rule: say "remote intern" once. Do NOT write "paid" in the first email for funded_startup, product_launch, YC, startup_pitch, or open_role cold lanes (pay is confirmed on reply).
-- Resume share line (cold emails, attach_resume=false): ALWAYS include this exact sentence verbatim: "Happy to send my resume PDF if you're open to a chat." NEVER claim a PDF is attached when none is attached.
-- Set attach_resume=false on all unsolicited cold emails (funded_startup, product_launch, open_role, startup_pitch) EXCEPT Gmail job-alert hiring mails (which attach the tailored CV: see section 5 and the format block). Hiring posts (LinkedIn posts, pasted job posts) always attach the tailored CV.
+- Cold email template (ALL unsolicited cold emails: funded_startup, product_launch, open_role, startup_pitch): ALWAYS set attach_resume=true (the tailored CV/resume PDF is attached, never offer to send it on reply). Sentence 1 = "I've been following your work at <Company>..." (e.g. "I've been following your work at <Company> on <specific truthful detail>."), sentence 2 = the role-aware intro line, then each project told as "Recently, I worked on <Project>, which taught me how to <Key Value or Lesson Learned>.", and close with this exact line verbatim: "I'm looking for an internship where I can grow and contribute to a team doing meaningful work. I've attached my resume. Happy to share more if this feels like a fit." Hiring posts (LinkedIn posts, pasted job posts, Gmail job alerts) always attach the tailored CV too.
 - Include the exact verbatim quote from <target_data> supporting your opener as personalization_evidence.
 
 ### Subject Line Rule (Cold Lanes)
@@ -443,11 +443,14 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
             "attached'), and never ask whether to send it."
         )
     else:
-        attach_rule = ("Set attach_resume=false on this cold email and include exactly: \"" + RESUME_SHARE_LINE +
-                       "\" (do NOT say a PDF is attached).")
+        attach_rule = (
+            "Set attach_resume=true: this cold email ALSO attaches the tailored CV/resume PDF. Include this closing "
+            f"sentence block verbatim (it states the resume is attached): \"{COLD_INTERNSHIP_LINE}\" Never ask whether "
+            "to send the resume."
+        )
 
     is_gmail_alert_guess = (lead.source or "").lower() == "gmail-alert"
-    attach_resume_guess = bool(is_li or is_application or is_gmail_alert_guess)
+    attach_resume_guess = True   # every outreach email (cold included) attaches the tailored resume PDF
 
     # ---- deterministic blocks injected into the prompt ----
     order_lines = ["=== PROJECT ORDER FOR THIS EMAIL (MANDATORY, computed from company + role + JD) ==="]
@@ -470,6 +473,20 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
                       "Never include https://github.com/BhaveshSab, never write '(Demo video available here)' without a URL "
                       "directly after it, never live app links (*.vercel.app, bhaveshsabnani.tech/<project>).")
     link_block = "\n".join(link_lines)
+
+    cold_template_block = ""
+    if not is_li and not is_application and not is_gmail_alert:
+        _comp = (lead.company or "the company").strip()
+        cold_template_block = (
+            f"- COLD OPENING (mandatory): sentence 1 of the body must start with \"{COLD_OPENING_PREFIX} {_comp}...\" "
+            f"(for example \"{COLD_OPENING_PREFIX} {_comp} on <one specific, truthful detail from target_data>.\"). "
+            "Sentence 2 is the mandatory intro line.\n"
+            f"- PROJECT STYLE (mandatory for EVERY project you mention): tell it as \"{PROJECT_STORY_TEMPLATE}\" "
+            "(for example \"Recently, I worked on AssetFlow, which taught me how to wire Terraform-provisioned AWS "
+            "restores.\"). One project per sentence; the lesson must be grounded ONLY in the verified resume_facts "
+            "for that project, never invented.\n"
+            f"- INTERNSHIP + RESUME LINE (cold emails, exact, verbatim): \"{COLD_INTERNSHIP_LINE}\"\n"
+        )
 
     if is_li:
         closer_block = "- No cold closer: this is a LinkedIn hiring-post reply (state that your CV is attached, no 'off your plate')."
@@ -527,8 +544,8 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
 - resume_track must be ai, backend, devops, or frontend ("resume_track (ai|backend|devops|frontend)").
 - Remember: ZERO em-dashes, subject capitalized first letter (never all-lowercase), plain text body, no **bold** markdown, no <target_data> tags or angle-bracket placeholders in output.
 - MANDATORY INTRO LINE (cold/application emails): include this exact sentence verbatim right after sentence 1: "{intro_for_prompt}" (chosen role kind for this company/role: {role_kind}; probability hint — {role_prob_top}).
-- OPENING: never summarize what the company sells, builds or does. Sentence 1 = the engineering problem/failure mode, a specific public technical artifact/stack area, or the exact open role.
-- {project_order_block}
+- OPENING: never summarize what the company sells, builds or does. Sentence 1 = the engineering problem/failure mode, a specific public technical artifact/stack area, or the exact open role (cold emails: sentence 1 is the "{COLD_OPENING_PREFIX} <company>" line below).
+{cold_template_block}- {project_order_block}
 - {link_block}
 - {closer_block}
 - {signoff_block}

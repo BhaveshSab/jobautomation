@@ -240,12 +240,13 @@ def _list_bot_daemon_pids() -> list[int]:
     return sorted(set(pids))
 
 
-def _replace_stale_bot_daemon() -> bool:
+def _replace_stale_bot_daemon(take_lock: bool = True) -> bool:
     """Stop older `jobauto bot` daemon(s) that still hold data/bot.lock, then take the lock.
 
     The launcher runs pythonw (no console), so a duplicate start used to exit silently and the
     OLD daemon — possibly running pre-update code — kept serving Telegram. Double-clicking the
     launcher now replaces it with the latest code. Returns True when the lock was acquired.
+    take_lock=False only stops the old processes (used by the supervisor before spawning its child).
     """
     import time as _time
     from .config import REPO_ROOT
@@ -259,6 +260,8 @@ def _replace_stale_bot_daemon() -> bool:
         pass
     for pid in pids:
         _stop_pid(pid)
+    if not take_lock:
+        return True
     deadline = _time.monotonic() + 8.0
     while _time.monotonic() < deadline:
         if _acquire_bot_lock() is not None:
@@ -267,14 +270,178 @@ def _replace_stale_bot_daemon() -> bool:
     return False
 
 
+def _lock_file_nonblocking(path: Path):
+    """Open + OS-lock `path` non-blocking. Returns the open handle when the lock was acquired, else None."""
+    import os
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+b")
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        fh.seek(0)
+        if not fh.read(1):
+            fh.write(b"x")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:  # noqa: BLE001
+        try:
+            fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    return fh
+
+
+def _bot_lock_is_held() -> bool:
+    """True when some process currently holds data/bot.lock (the bot daemon is alive)."""
+    import os
+    from .config import REPO_ROOT
+    lock_path = Path(REPO_ROOT) / "data" / "bot.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+    except Exception:  # noqa: BLE001
+        return True
+    try:
+        fh.seek(0)
+        if not fh.read(1):
+            fh.write(b"x")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        return False
+    except Exception:  # noqa: BLE001
+        return True
+    finally:
+        try:
+            fh.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_SUPERVISOR_LOCK_HANDLE = None
+
+
+def _cmd_bot_supervisor(args) -> int:
+    """Supervisor: keeps ONE `jobauto bot --child` process alive and restarts it with the newest code.
+
+    * child exits with RELOAD_EXIT_CODE (42) because src/config changed -> restart immediately (fresh interpreter
+      imports the new code; os.execv is NOT usable on Windows because argv paths contain spaces);
+    * child crashes -> log the exit code and restart after 5s (the daemon can no longer die silently).
+    The supervisor itself holds data/bot_supervisor.lock so double-clicks never stack supervisors.
+    """
+    global _SUPERVISOR_LOCK_HANDLE
+    import os
+    import subprocess
+    import sys
+    import time as _time
+    from .config import REPO_ROOT
+    from .bot import RELOAD_EXIT_CODE
+    _ensure_console_streams()
+    lock_path = Path(REPO_ROOT) / "data" / "bot_supervisor.lock"
+    _SUPERVISOR_LOCK_HANDLE = _lock_file_nonblocking(lock_path)
+    if _SUPERVISOR_LOCK_HANDLE is None:
+        # An older supervisor/daemon is still running (maybe with old code): replace it like the launcher does.
+        _replace_stale_bot_daemon(take_lock=False)
+        for _ in range(20):
+            _SUPERVISOR_LOCK_HANDLE = _lock_file_nonblocking(lock_path)
+            if _SUPERVISOR_LOCK_HANDLE is not None:
+                break
+            _time.sleep(0.5)
+    if _SUPERVISOR_LOCK_HANDLE is None:
+        print("jobauto bot supervisor already running — exiting (it keeps the daemon alive).")
+        return 0
+    log_path = Path(REPO_ROOT) / "bot.log"
+
+    def _note(level: str, msg: str) -> None:
+        import datetime as _dt
+        try:
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S,%f')[:-3]} {level} jobauto.bot: {msg}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    env = dict(os.environ)
+    # Strip IDE/agent runtime injections: node hooks break the Playwright driver, and a host-provided
+    # PYTHONPATH (e.g. a sandbox sitecustomize.py) makes a detached pythonw child exit with code 5 before it
+    # can even import the bot. The venv already carries every dependency the daemon needs.
+    for k in ("NODE_OPTIONS", "NODE_PATH", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID",
+              "CODEBUDDY_SAFE_DELETE_ENABLED", "CODEBUDDY_SAFE_DELETE_SANDBOX", "CODEBUDDY_BROKERED_FS_HOOK_ENABLED",
+              "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONINSPECT"):
+        env.pop(k, None)
+    cmd = [sys.executable, "-m", "jobautomation.cli", "bot", "--child"]
+    if getattr(args, "once", False):
+        cmd.append("--once")
+    # The supervisor itself is usually launched by `start pythonw.exe` (no console, invalid OS std handles).
+    # Passing explicit valid std handles to the child keeps the venv pythonw redirector happy; console output
+    # lands in bot.console.log exactly like before.
+    child_stdout = None
+    try:
+        child_stdout = open(Path(REPO_ROOT) / "bot.console.log", "a", encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        child_stdout = None
+    while True:
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env, close_fds=True,
+                                    stdin=subprocess.DEVNULL if child_stdout is not None else None,
+                                    stdout=child_stdout, stderr=child_stdout,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+        except Exception as e:  # noqa: BLE001
+            _note("ERROR", f"supervisor could not start child ({type(e).__name__}) — retrying in 5s")
+            _time.sleep(5)
+            continue
+        # Wait for the real child (venv pythonw redirector exits early, so track the bot.lock instead of proc.wait).
+        started = False
+        rc: int | None = None
+        while True:
+            held = _bot_lock_is_held()
+            if held:
+                started = True
+            prc = proc.poll()
+            if prc is not None and not held:
+                rc = prc
+                break
+            if started and not held:
+                _time.sleep(0.5)
+                if not _bot_lock_is_held():
+                    rc = prc if prc is not None else 0
+                    break
+            _time.sleep(1.0)
+        if getattr(args, "once", False):
+            return int(rc or 0)
+        if rc == RELOAD_EXIT_CODE:
+            _note("INFO", "source code changed — supervisor starting the daemon with the new code")
+            _time.sleep(0.5)
+        else:
+            _note("WARNING", f"bot daemon exited (code={rc}) — supervisor restarting it in 5s")
+            _time.sleep(5)
+
+
 def cmd_bot(args):
-    """Run the Telegram link-listener + daily auto-draft daemon."""
+    """Run the Telegram link-listener + daily auto-draft daemon (supervisor by default; --child = worker)."""
+    if not getattr(args, "child", False):
+        return _cmd_bot_supervisor(args)
     import logging
     from .config import REPO_ROOT
     _ensure_console_streams()
     lock = _acquire_bot_lock()
     if lock is None:
-        # A freshly auto-reloaded daemon may still be shutting down and releasing the lock — wait briefly
+        # A freshly restarted daemon may still be shutting down and releasing the lock — wait briefly
         # before treating this as a duplicate start and replacing the old daemon.
         import time as _time
         for _ in range(20):
@@ -297,8 +464,24 @@ def cmd_bot(args):
     fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.getLogger().addHandler(fh)
     print(f"jobauto bot starting (daily auto-draft at {settings.auto_draft_time} local time; log: {REPO_ROOT / 'bot.log'}). Ctrl+C to stop.")
-    from .bot import run_bot
-    run_bot(settings, db, max_cycles=1 if args.once else None)
+    # pythonw swallows stderr: record hard crashes (faulthandler) in bot.crash.log.
+    try:
+        import faulthandler
+        _crash_fh = open(Path(REPO_ROOT) / "bot.crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=_crash_fh, all_threads=True)
+    except Exception:  # noqa: BLE001
+        _crash_fh = None
+    from .bot import RELOAD_EXIT_CODE, run_bot
+    try:
+        out = run_bot(settings, db, max_cycles=1 if args.once else None)
+    except KeyboardInterrupt:
+        return 0
+    except Exception:  # noqa: BLE001
+        logging.getLogger("jobauto.bot").exception("bot daemon crashed")
+        return 1
+    if out == RELOAD_EXIT_CODE:
+        return RELOAD_EXIT_CODE
+    return 0
 
 
 def cmd_clean_drafts(args):
@@ -1250,6 +1433,7 @@ def main(argv=None):
 
     p = sub.add_parser("bot", help="run Telegram bot daemon: LinkedIn link -> Gmail draft + daily auto-drafts at AUTO_DRAFT_TIME")
     p.add_argument("--once", action="store_true", help="run a single poll cycle and exit (for testing)")
+    p.add_argument("--child", action="store_true", help=argparse.SUPPRESS)  # internal: worker spawned by the supervisor
     p.set_defaults(func=cmd_bot)
 
     p = sub.add_parser("auto-drafts", help="run daily auto-draft batch now -> saves Gmail drafts (never sends) + Telegram cards")

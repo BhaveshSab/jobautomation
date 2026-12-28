@@ -188,6 +188,18 @@ def has_valid_intro(text: str) -> bool:
 
 
 RESUME_SHARE_LINE = "Happy to send my resume PDF if you're open to a chat."
+# Cold-email template (requested by Bhavesh): every cold email opens with the "following your work" line, tells
+# each project as "Recently, I worked on X, which taught me how to Y.", closes with the internship + attached
+# resume line, and always attaches the tailored resume PDF.
+COLD_OPENING_PREFIX = "I've been following your work at"
+COLD_OPENING_RX = re.compile(r"^\s*I(?:'ve| have) been following (?:your|the|[\w&.'-]+'s?) work\b", re.I)
+COLD_INTERNSHIP_LINE = ("I'm looking for an internship where I can grow and contribute to a team doing meaningful work. "
+                        "I've attached my resume. Happy to share more if this feels like a fit.")
+PROJECT_STORY_TEMPLATE = "Recently, I worked on {project}, which taught me how to {lesson}."
+_COLD_INTERNSHIP_LINE_RX = re.compile(
+    r"I(?:'m| am) looking for an internship where I can grow and contribute[^.\n]*\.?|"
+    r"I(?:'ve| have) attached my resume[,.;]?\s*happy to share more[^.\n]*\.?|"
+    r"happy to share more if this feels like a fit\.?", re.I)
 PORTFOLIO_URL = "https://bhaveshsabnani.tech"
 GITHUB_PROFILE_URL = "https://github.com/BhaveshSab"
 SIGN_OFF_LINES = ("Thanks,", "Bhavesh Sabnani")
@@ -248,6 +260,38 @@ def is_role_inbox(email: str) -> bool:
         return False
     first = re.split(r"[._+\-]", local)[0]
     return local in ROLE_INBOX_PREFIXES or first in ROLE_INBOX_PREFIXES or bool(_ROLE_LOCAL_RX.match(first))
+
+
+# HR / recruiter / hiring-team mailboxes: these are valid EXTRA recipients (2nd contact) and are also
+# the preferred fallback when no founder/CTO email can be found.
+HR_INBOX_PREFIXES = {
+    "hr", "hrd", "careers", "career", "jobs", "job", "recruiting", "recruitment", "talent",
+    "hiring", "people", "apply", "resume", "resumes", "work", "placement", "placements",
+}
+_HR_LOCAL_RX = re.compile(
+    r"^(?:[a-z]{2})?(?:hr|hrd|careers?|jobs?|recruit(?:ing|ment)?|talent|hiring|people|apply|"
+    r"resumes?|placements?)\d*$")
+
+
+def is_hr_inbox(email: str) -> bool:
+    """True for hr@ / careers@ / jobs@ / talent@ / recruiting@ / hiring@ / people@ / apply@ style mailboxes."""
+    local = (email or "").strip().lower().split("@")[0]
+    if not local:
+        return False
+    first = re.split(r"[._+\-]", local)[0]
+    if first in HR_INBOX_PREFIXES or re.sub(r"\d+$", "", first) in HR_INBOX_PREFIXES:
+        return True
+    return bool(_HR_LOCAL_RX.match(first))
+
+
+_HR_ROLE_RX = re.compile(
+    r"\b(hr|hrd|human resources|recruit(?:er|ing|ment)?|talent|people ops|people operations|"
+    r"hiring manager|staffing|placements?)\b", re.I)
+
+
+def is_hr_role(role: str) -> bool:
+    """True when a job title / role string is an HR, recruiter, talent or hiring-manager role."""
+    return bool(_HR_ROLE_RX.search(str(role or "")))
 
 
 _FREE_MAIL_DOMAINS = {"gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com",
@@ -351,9 +395,9 @@ def closer_options(kind: str, role: str = "", role_kind: str = "") -> list[tuple
     if kind == "non_engineering":
         team = team_label(role)
         return [
-            ("noneng_point", f"Since you're in {team}, could you point me to who owns {task} engineering, or forward my resume?"),
-            ("noneng_owner", f"Since you're on the {team} side, could you point me to the {task} engineering owner, or forward my resume?"),
-            ("noneng_forward", f"I know this sits outside {team}, so could you forward my resume to whoever owns {task} engineering?"),
+            ("noneng_point", f"Since you're in {team}, could you point me to who owns the {task} intern role, or forward my resume?"),
+            ("noneng_owner", f"Since you're on the {team} side, could you point me to the {task} intern hiring owner, or forward my resume?"),
+            ("noneng_forward", f"I know this sits outside {team}, so could you forward my resume to whoever owns the {task} intern role?"),
         ]
     if kind == "exec":
         return [
@@ -732,6 +776,34 @@ def _strip_links(text: str) -> str:
     return t.strip()
 
 
+def cold_opening_line(company: str = "") -> str:
+    """Canonical first sentence of every cold email: 'I've been following your work at <Company>.'"""
+    comp = re.sub(r"\s+", " ", str(company or "")).strip(" .,-")
+    return f"{COLD_OPENING_PREFIX} {comp}." if comp else "I've been following your work."
+
+
+def has_cold_opening(text: str) -> bool:
+    return bool(COLD_OPENING_RX.match((text or "").lstrip("\n")))
+
+
+def _ensure_cold_opening(text: str, *, is_linkedin: bool, is_application: bool, lead,
+                         company_text: str = "") -> str:
+    """Cold emails start with 'I've been following your work at <Company>...' (replaces a company-summary opener)."""
+    if is_linkedin or is_application or str(getattr(lead, "source", "") or "").lower() == "gmail-alert":
+        return text
+    stripped = (text or "").lstrip("\n")
+    if not stripped or has_cold_opening(stripped):
+        return text
+    comp = str(getattr(lead, "company", "") or "")
+    opening = cold_opening_line(comp)
+    parts = _SENT_SPLIT.split(stripped, maxsplit=1)
+    first = parts[0].strip()
+    rest = parts[1] if len(parts) > 1 else ""
+    if is_company_summary_opener(first, comp, company_text):
+        return f"{opening} {rest}".strip()
+    return f"{opening} {stripped}"
+
+
 def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", role_kind: str = "",
                   company_text: str = "") -> str:
     kind = _lead_role_kind(lead, role_title, role_kind, company_text)
@@ -771,13 +843,17 @@ def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str =
 
 
 def _assemble_tail(body_core: str, *, ranked, attach_resume: bool, include_closer: bool,
-                   closer: str, is_linkedin: bool, include_resume_line: bool) -> str:
+                   closer: str, is_linkedin: bool, include_resume_line: bool, is_cold: bool = False) -> str:
     core = (body_core or "").strip()
     tail_lines: list[str] = []
     if include_closer and closer:
         tail_lines.append(closer)
     if attach_resume:
-        tail_lines.append("My CV is attached.")
+        if is_cold:
+            # Cold emails always attach the tailored resume and close with the internship + attached-resume line.
+            tail_lines.append(COLD_INTERNSHIP_LINE)
+        else:
+            tail_lines.append("My CV is attached.")
     elif include_resume_line and not is_linkedin:
         tail_lines.append(RESUME_SHARE_LINE)
     link_lines = [rp.link_line for rp in (ranked or []) if getattr(rp, "link_line", "")]
@@ -812,7 +888,11 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     # sign-off + attachment claim + resume offer + closer / application pitch cleanup
     lines = _strip_signoff_lines(t.splitlines())
     t = "\n".join(lines).strip()
+    is_cold = ((not is_linkedin) and (not is_application)
+               and str(getattr(lead, "source", "") or "").lower() != "gmail-alert")
     strip_rxs = [_ATTACH_RX, _RESUME_OFFER_RX]
+    if is_cold:
+        strip_rxs.append(_COLD_INTERNSHIP_LINE_RX)   # re-added verbatim in the tail
     if is_application:
         strip_rxs.append(_APP_PITCH_RX)
     strip_rxs.extend(_CLOSER_PATTERNS)
@@ -834,6 +914,8 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     greeting = lines[g_idx].strip() if lines else gl
     rest = "\n".join(lines[g_idx + 1:]).strip("\n")
 
+    rest = _ensure_cold_opening(rest, is_linkedin=is_linkedin, is_application=is_application, lead=lead,
+                                company_text=company_text)
     rest = _fix_summary_opener(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title,
                                company_text=company_text, role_kind=rk)
     rest = _ensure_intro(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title, role_kind=rk,
@@ -850,7 +932,7 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     core = f"{greeting}\n\n{rest}".strip() if rest else greeting
     out = _assemble_tail(core, ranked=ranked, attach_resume=attach_resume, include_closer=include_closer,
                          closer=closer or "", is_linkedin=is_linkedin,
-                         include_resume_line=(not is_application and not is_linkedin))
+                         include_resume_line=(not is_application and not is_linkedin), is_cold=is_cold)
     # final tidy
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()

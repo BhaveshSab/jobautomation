@@ -91,6 +91,26 @@ def test_closers_follow_role_kind_and_recipient_kind():
     assert "AI/ML" in noneng
 
 
+def test_noneng_closers_keep_intern_in_role_title_and_recruiter_label():
+    raw_headline = "HR Executive HIRING Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS"
+    # the raw long headline used to match "marketing" in team_label -> "Since you're in marketing"
+    assert dr.team_label(raw_headline) == "marketing"
+    assert dr.team_label("recruiter") == "recruiting"
+    for key, text in dr.closer_options("non_engineering", role="recruiter", role_kind="fullstack"):
+        assert "intern" in text.lower(), (key, text)
+        assert "full-stack" in text and "marketing" not in text.lower()
+
+
+def test_noneng_closers_keep_intern_in_role_title_and_recruiter_label():
+    raw_headline = "HR Executive HIRING Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS"
+    # the raw long headline used to match "marketing" in team_label -> "Since you're in marketing"
+    assert dr.team_label(raw_headline) == "marketing"
+    assert dr.team_label("recruiter") == "recruiting"
+    for key, text in dr.closer_options("non_engineering", role="recruiter", role_kind="fullstack"):
+        assert "intern" in text.lower(), (key, text)
+        assert "full-stack" in text and "marketing" not in text.lower()
+
+
 # ---------------------------------------------------------------------------
 # 2) daily India + AI startup guarantee
 # ---------------------------------------------------------------------------
@@ -283,6 +303,40 @@ def test_hr_outreach_writes_cold_email_and_saves_gmail_draft(hr_env, settings, d
     assert res["lead_id"] and hr_env["gmail"] == [res["lead_id"]]
     row = db.conn.execute("SELECT company, status, source FROM leads WHERE id=?", (res["lead_id"],)).fetchone()
     assert row["company"] == "Acme AI" and row["status"] == "drafted" and row["source"] == "hr"
+
+
+def test_hr_outreach_uses_recruiter_contact_role_for_long_hr_headline(hr_env, settings, db):
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    text = (
+        "Kanika Sharma\n"
+        "HR Executive HIRING Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS at Helios Tech Labs\n"
+        "Chandigarh, India\n"
+    )
+    res = lo.hr_outreach(text, db=db, settings=settings, open_browser=False, role_hint="Full Stack Intern")
+    assert res["status"] == "ok", res.get("lines")
+    assert res["company"] == "Helios Tech Labs"
+    assert res["role_kind"] == "fullstack"
+    lead = hr_env["drafted"]["lead"]
+    assert lead.contact_role == "recruiter"
+    assert dr.team_label(lead.contact_role) == "recruiting"
+
+
+def test_hr_outreach_uses_recruiter_contact_role_for_long_hr_headline(hr_env, settings, db):
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    text = (
+        "Kanika Sharma\n"
+        "HR Executive HIRING Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS at Helios Tech Labs\n"
+        "Chandigarh, India\n"
+    )
+    res = lo.hr_outreach(text, db=db, settings=settings, open_browser=False, role_hint="Full Stack Intern")
+    assert res["status"] == "ok", res.get("lines")
+    assert res["company"] == "Helios Tech Labs"
+    assert res["role_kind"] == "fullstack"
+    lead = hr_env["drafted"]["lead"]
+    assert lead.contact_role == "recruiter"
+    assert dr.team_label(lead.contact_role) == "recruiting"
 
 
 def test_hr_outreach_without_profile_text_reports_no_profile(settings, db):
@@ -553,27 +607,38 @@ def test_code_fingerprint_changes_when_source_or_config_changes(tmp_path):
     assert fp1 != fp2
 
 
-def test_reload_daemon_reexecs_with_newest_code_without_ide_hooks(monkeypatch, tmp_path):
+def test_supervisor_spawns_child_with_newest_code_without_ide_hooks(monkeypatch, tmp_path):
     import os
+    import subprocess as sp
     import sys
+    import jobautomation.cli as cli_mod
     import jobautomation.config as cfg
 
-    calls = []
-    monkeypatch.setattr(os, "execv", lambda exe, args: calls.append((exe, args)))
+    spawned = []
+
+    class FakePopen:
+        def __init__(self, args, **kwargs):
+            spawned.append((args, kwargs))
+
+        def poll(self):
+            return 0
+
+    class Args:
+        once = True
+        child = False
+
+    monkeypatch.setattr(sp, "Popen", FakePopen)
     monkeypatch.setattr(cfg, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(cli_mod, "_lock_file_nonblocking", lambda p: object())
+    held = iter([True, False, False, False])
+    monkeypatch.setattr(cli_mod, "_bot_lock_is_held", lambda: next(held, False))
     monkeypatch.setenv("NODE_OPTIONS", "--require /tmp/dead-shim.js")
     monkeypatch.setenv("CODEBUDDY_SESSION_ID", "dead")
-    old_cwd = os.getcwd()
-    try:
-        assert bot_mod._reload_daemon() is True
-        assert os.getcwd() == str(tmp_path)
-    finally:
-        os.chdir(old_cwd)
-    exe, args = calls[0]
-    expected_exe_arg = f'"{sys.executable}"' if os.name == "nt" else sys.executable
-    assert exe == sys.executable
-    assert args == [expected_exe_arg, "-m", "jobautomation.cli", "bot"]
-    assert "NODE_OPTIONS" not in os.environ and "CODEBUDDY_SESSION_ID" not in os.environ
+    assert cli_mod._cmd_bot_supervisor(Args()) == 0
+    args, kwargs = spawned[0]
+    assert args == [sys.executable, "-m", "jobautomation.cli", "bot", "--child", "--once"]
+    assert kwargs["cwd"] == str(tmp_path)
+    assert "NODE_OPTIONS" not in kwargs["env"] and "CODEBUDDY_SESSION_ID" not in kwargs["env"]
 
 
 def test_daemon_auto_restarts_when_code_changes(settings, monkeypatch):
@@ -621,8 +686,6 @@ def test_daemon_auto_restarts_when_code_changes(settings, monkeypatch):
     fps = iter(["fp-old", "fp-new"])
     monkeypatch.setattr(bot_mod, "_code_fingerprint", lambda root=None: next(fps))
     monkeypatch.setattr(bot_mod, "_auto_reload_enabled", lambda: True)
-    reloads = []
-    monkeypatch.setattr(bot_mod, "_reload_daemon", lambda: (reloads.append(1) or True))
     monkeypatch.setattr(bot_mod, "maybe_run_scheduled_daily", lambda *a, **k: False)
     monkeypatch.setattr(bot_mod, "send_msg", lambda *a, **k: None)
     monkeypatch.setattr(cards_mod, "maybe_send_apply_cards", lambda *a, **k: None)
@@ -630,4 +693,281 @@ def test_daemon_auto_restarts_when_code_changes(settings, monkeypatch):
     monkeypatch.setattr(dmr, "make_server", lambda *a, **k: NoSrv())
 
     out = bot_mod.run_bot(settings, FakeDB(), bot=FakeBot(), poll_timeout=0, max_cycles=5)
-    assert out == 1 and reloads == [1]        # reloaded on cycle 1 (fresh code takes over the lock)
+    assert out == bot_mod.RELOAD_EXIT_CODE     # supervisor restarts the daemon with the new code
+
+
+# ---------------------------------------------------------------------------
+# 8) one verified email is enough (never discard; backfill companies) + HR email lookup
+# ---------------------------------------------------------------------------
+
+def test_is_hr_inbox_and_is_hr_role_helpers():
+    assert dr.is_hr_inbox("hr@acme.ai") and dr.is_hr_inbox("careers@acme.ai")
+    assert dr.is_hr_inbox("jobs@acme.ai") and dr.is_hr_inbox("talent@acme.ai")
+    assert dr.is_hr_inbox("recruiting@acme.ai") and dr.is_hr_inbox("people@acme.ai")
+    assert dr.is_hr_inbox("hr.india@acme.ai") and dr.is_hr_inbox("careers2026@acme.ai")
+    assert not dr.is_hr_inbox("info@acme.ai") and not dr.is_hr_inbox("hello@acme.ai")
+    assert not dr.is_hr_inbox("ada@acme.ai") and not dr.is_hr_inbox("sales@acme.ai")
+    assert dr.is_hr_role("HR Manager") and dr.is_hr_role("Technical Recruiter")
+    assert dr.is_hr_role("Talent Acquisition Specialist") and dr.is_hr_role("People Ops")
+    assert not dr.is_hr_role("CTO") and not dr.is_hr_role("Founder")
+
+
+def test_people_for_lead_interleaves_hr_contact_after_top_exec(settings, db):
+    from jobautomation.enrich import Enricher
+
+    class FakeGem:
+        available = True
+
+        def extract_people(self, text):
+            return [{"first": "Meera", "last": "Nair", "role": "hr manager"}]
+
+    enr = Enricher(settings, db, gemini=FakeGem())
+    lead = Lead(company="Acme", domain="acme.ai", decision_makers=[
+        {"name": "Ada Lovelace", "role": "founder"},
+        {"name": "Bob Smith", "role": "cto"},
+    ], site_text="Meera Nair, HR Manager. Careers at careers@acme.ai")
+    people = enr._people_for_lead(lead)
+    names = [p["name"] for p in people]
+    assert names[:2] == ["Ada Lovelace", "Meera Nair"]   # HR searched right after the top decision-maker
+    assert "Bob Smith" in names
+    assert len(people) <= 4
+
+
+def test_people_for_lead_skips_decision_makers_with_known_email(settings, db):
+    from jobautomation.enrich import Enricher
+    enr = Enricher(settings, db)
+    lead = Lead(company="Acme", domain="acme.ai", decision_makers=[
+        {"name": "Ada Lovelace", "role": "founder"},
+        {"name": "Meera Nair", "role": "hr", "email": "careers@acme.ai", "verify_status": "valid"},
+    ])
+    assert [p["name"] for p in enr._people_for_lead(lead)] == ["Ada Lovelace"]
+
+
+def test_enrich_adds_hr_inbox_as_second_contact(settings, db, monkeypatch):
+    import jobautomation.enrich as em
+
+    monkeypatch.setattr(em.Enricher, "_verify_with_meta",
+                        lambda self, email: ("valid", f"test:{email}", "zerobounce"))
+    lead = Lead(company="Acme", domain="acme.ai", company_domain="acme.ai", source="remotive",
+                raw_text="Remote software internship. NestJS PostgreSQL.",
+                contact_email="ada@acme.ai", verify_status="valid", email_verification_status="valid",
+                site_text="About Acme. Reach our people team at careers@acme.ai or info@acme.ai.",
+                site_fetched=True,
+                decision_makers=[{"name": "Ada Lovelace", "role": "founder"}])
+    em.Enricher(settings, db).enrich(lead)
+    assert lead.contact_email == "ada@acme.ai" and lead.verify_status == "valid"
+    extras = [d for d in lead.decision_makers if d.get("email")]
+    assert [d["email"] for d in extras] == ["careers@acme.ai"]
+    assert extras[0]["role"] == "hr" and extras[0]["email_provider"] == "site_inline"
+    assert extras[0]["verify_status"] == "valid"
+
+
+def test_enrich_keeps_lead_with_single_email_when_no_second_contact(settings, db, monkeypatch):
+    import jobautomation.enrich as em
+
+    monkeypatch.setattr(em.Enricher, "_verify_with_meta",
+                        lambda self, email: ("valid", f"test:{email}", "zerobounce"))
+    lead = Lead(company="Solo", domain="solo.ai", company_domain="solo.ai", source="remotive",
+                raw_text="Remote software internship. NestJS PostgreSQL.",
+                contact_email="ada@solo.ai", verify_status="valid", email_verification_status="valid",
+                site_text="Solo builds developer tools.", site_fetched=True,
+                decision_makers=[{"name": "Ada Lovelace", "role": "founder"}])
+    em.Enricher(settings, db).enrich(lead)
+    # only ONE email found -> still enriched & sendable (never rejected/discarded for lacking a 2nd)
+    assert lead.contact_email == "ada@solo.ai"
+    assert lead.verify_status == "valid"
+    assert lead.status != "rejected_hard"
+
+
+def test_accept_finder_hit_allows_hr_mailbox_but_not_info(settings, db):
+    from jobautomation.enrich import Enricher
+    enr = Enricher(settings, db)
+    lead = Lead(company="Acme", domain="acme.ai", contact_email="ada@acme.ai", verify_status="valid",
+                email_provider="hunter", email_verifier="hunter_finder")
+    tried, found = set(), []
+    assert enr._accept_finder_hit(lead, {"email": "info@acme.ai", "verification_status": "valid"},
+                                  "hunter", tried, found, lambda *a, **k: None) is False
+    assert enr._accept_finder_hit(lead, {"email": "careers@acme.ai", "verification_status": "valid"},
+                                  "hunter", tried, found, lambda *a, **k: None) is True
+    assert lead.contact_email == "ada@acme.ai"           # primary unchanged
+    extras = [d for d in lead.decision_makers if d.get("email") == "careers@acme.ai"]
+    assert extras and extras[0]["role"] == "hr" and extras[0]["verify_status"] == "valid"
+
+
+def test_draft_extra_contacts_drafts_hr_mailbox_but_skips_info(settings, db, monkeypatch):
+    from jobautomation.db import utcnow
+
+    def fake_draft(lead, s, d, g, p, note=""):
+        lead.subject = "s"
+        lead.body = "Hi team,"
+        lead.status = "drafted"
+        lead.drafted_at = utcnow()
+        return lead
+
+    monkeypatch.setattr(pl, "_draft_with_retry", fake_draft)
+    lead = Lead(company="Acme", domain="acme.ai", company_domain="acme.ai", source="remotive",
+                contact_email="ada@acme.ai", verify_status="valid", contact_role="founder",
+                status="drafted", subject="s", body="b",
+                decision_makers=[
+                    {"email": "info@acme.ai", "role": "generic", "verify_status": "valid"},
+                    {"email": "careers@acme.ai", "role": "hr", "verify_status": "valid",
+                     "email_provider": "site_inline", "email_verifier": "zerobounce"},
+                ])
+    lid = db.insert_lead(lead)
+    ids = pl._draft_extra_contacts(lead, lid, settings, db, gemini=object(), profile={})
+    assert len(ids) == 1
+    row = db.get_lead(ids[0])
+    assert row["contact_email"] == "careers@acme.ai" and row["contact_role"] == "hr"
+    dms = json.loads(db.get_lead(lid)["decision_makers"])
+    by_email = {d["email"]: d for d in dms}
+    assert by_email["careers@acme.ai"]["drafted"] is True
+    assert not by_email["info@acme.ai"].get("lead_id")
+
+
+def test_run_daily_backfills_another_company_when_only_one_contact_found(settings, db, monkeypatch):
+    import jobautomation.enrich as em
+    import jobautomation.gemini as gmod
+    from jobautomation.db import utcnow
+
+    def stamp(lead):
+        lead.fit = "backend"
+        lead.subject = "Remote Backend Intern | ledger proof"
+        lead.body = f"Hi {lead.contact_first or 'team'},\n\nRemote backend internship with VendorBridge."
+        lead.matched_project = "VendorBridge"
+        lead.resume_track = "backend"
+        lead.status = "drafted"
+        lead.drafted_at = utcnow()
+        return lead
+
+    monkeypatch.setattr(em.Enricher, "_verify_with_meta",
+                        lambda self, email: ("valid", f"test:{email}", "zerobounce"))
+    monkeypatch.setattr(pl, "fetch_site_text_detailed",
+                        lambda target, settings, **kw: ("Remote NestJS PostgreSQL software startup site.",
+                                                        {"ok": True, "transient": False, "homepage_ok": True,
+                                                         "pages_fetched": 1, "emails": []}))
+    monkeypatch.setattr(pl, "run_manual_track", lambda s, d: {"jsearch": 0, "gmail_digest": 0})
+    monkeypatch.setattr(pl, "resolve_company_domain", lambda *a, **kw: "")
+    monkeypatch.setattr(pl, "_draft_for_lead", lambda lead, s, d, g, p, note="": stamp(lead))
+    monkeypatch.setattr(gmod.GeminiClient, "classify_lead",
+                        lambda self, text, **kw: {**self.heuristic_classify(text), "is_genuine": True,
+                                                  "work_mode": "remote", "remote_india_eligible": True,
+                                                  "pay_status": "paid", "pay_evidence": "$1500/month"})
+    monkeypatch.setattr(gmod.GeminiClient, "available", property(lambda self: True))
+
+    def mk(company, domain, email):
+        return Lead(company=company, domain=domain, source="remotive",
+                    raw_text="Remote software engineering internship. Work from home worldwide, NestJS PostgreSQL backend. "
+                             "Stipend $1500/month. We are hiring software interns now.",
+                    work_mode="remote", remote_india_eligible=True, remote=True, stipend_signal=True,
+                    pay_status="paid", intern=True, stack_hits=["nestjs", "postgresql"],
+                    contact_email=email, contact_first="Ada", contact_role="founder", verify_status="valid")
+
+    settings.daily_draft_cap = 2            # 1 planned company (2 contacts assumed) -> needs backfill for 2nd email
+    monkeypatch.setattr(pl, "collect_all", lambda settings, db=None: [mk("Acme", "acme.ai", "ada@acme.ai"),
+                                                                       mk("Beta", "beta.ai", "ada@beta.ai")])
+    out = pl.run_daily(settings, db)
+    rows = db.conn.execute("SELECT company, contact_email FROM leads WHERE status='drafted' ORDER BY id").fetchall()
+    assert sorted(r["company"] for r in rows) == ["Acme", "Beta"]
+    assert out["drafted"] == 2 and out["companies_drafted"] == 2
+    assert out["selection"]["backfill_queued"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 9) scheduled daily batch runs in the background so Telegram stays responsive
+# ---------------------------------------------------------------------------
+
+def test_scheduled_daily_background_returns_immediately_and_runs_once(settings, db, monkeypatch):
+    import time as _t
+    settings.auto_draft_time = "00:00"
+    db.kv_set("bot:last_daily_run", "")
+    done = threading.Event()
+    seen = {}
+
+    def fake_batch(s, d):
+        seen["path"] = getattr(d, "path", "")
+        done.set()
+
+    monkeypatch.setattr(bot_mod, "_scheduled_daily_batch", fake_batch)
+    t0 = _t.monotonic()
+    assert bot_mod.maybe_run_scheduled_daily(settings, db, background=True) is True
+    assert _t.monotonic() - t0 < 1.0          # poll loop is NOT blocked by the batch
+    assert done.wait(5)
+    assert seen["path"] == ":memory:"
+    assert bot_mod.maybe_run_scheduled_daily(settings, db, background=True) is False   # once per day
+
+
+def test_scheduled_daily_background_opens_own_db_connection(settings, tmp_path, monkeypatch):
+    from jobautomation.db import Database
+    p = str(tmp_path / "bot.db")
+    d = Database(p)
+    try:
+        d.kv_set("bot:last_daily_run", "")
+        settings.auto_draft_time = "00:00"
+        seen = {}
+        ev = threading.Event()
+
+        def fake_batch(s, bg):
+            seen["path"] = getattr(bg, "path", "")
+            seen["same"] = bg is d
+            ev.set()
+
+        monkeypatch.setattr(bot_mod, "_scheduled_daily_batch", fake_batch)
+        assert bot_mod.maybe_run_scheduled_daily(settings, d, background=True) is True
+        assert ev.wait(5)
+        assert seen["path"] == p and seen["same"] is False
+    finally:
+        d.close()
+
+
+def test_parse_profile_details_handles_linkedin_header_layout():
+    """Real LinkedIn layout: Name -> pronouns -> · 2nd -> headline -> location -> Contact info -> Company -> N followers."""
+    raw = {"name": "", "text": "\n".join([
+        "Kanika Sharma", "", "She/Her", "", "· 2nd", "",
+        "HR Executive     HIRING  Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS",
+        "", "Mohali district, India", "", "·", "", "Contact info", "",
+        "Helios Tech Labs", "", "6,340 followers", "", "Naman is a mutual connection",
+        "Follow", "Message", "More", "About", "",
+        "I am a dedicated HR professional with 1 years of experience in Human Resources...",
+        "Activity", "6,340 followers", "Posts", "Comments",
+        "Kanika Sharma", "3d", "HR Executive     HIRING  Fin", "We're Hiring: Full Stack Developer Intern",
+        "This festive season, we're looking for a new addition to the Helios team!",
+    ])}
+    prof = lo.parse_profile_details(raw)
+    assert prof["name"] == "Kanika Sharma"
+    assert prof["headline"].startswith("HR Executive HIRING")
+    assert prof["headline"] != "She/Her"
+    assert prof["company"] == "Helios Tech Labs"
+
+
+def test_parse_profile_details_company_from_headline_and_pasted_text():
+    prof = lo.parse_profile_details({"text": "Priya Nair\nShe/Her\nTalent Acquisition Lead at Acme Labs\nBengaluru, India\nAbout\nHiring interns."})
+    assert prof["name"] == "Priya Nair"
+    assert prof["headline"] == "Talent Acquisition Lead at Acme Labs"
+    assert prof["company"] == "Acme Labs"
+
+
+def test_parse_profile_details_handles_linkedin_header_layout():
+    """Real LinkedIn layout: Name -> pronouns -> · 2nd -> headline -> location -> Contact info -> Company -> N followers."""
+    raw = {"name": "", "text": "\n".join([
+        "Kanika Sharma", "", "She/Her", "", "· 2nd", "",
+        "HR Executive     HIRING  Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS",
+        "", "Mohali district, India", "", "·", "", "Contact info", "",
+        "Helios Tech Labs", "", "6,340 followers", "", "Naman is a mutual connection",
+        "Follow", "Message", "More", "About", "",
+        "I am a dedicated HR professional with 1 years of experience in Human Resources...",
+        "Activity", "6,340 followers", "Posts", "Comments",
+        "Kanika Sharma", "3d", "HR Executive     HIRING  Fin", "We're Hiring: Full Stack Developer Intern",
+        "This festive season, we're looking for a new addition to the Helios team!",
+    ])}
+    prof = lo.parse_profile_details(raw)
+    assert prof["name"] == "Kanika Sharma"
+    assert prof["headline"].startswith("HR Executive HIRING")
+    assert prof["headline"] != "She/Her"
+    assert prof["company"] == "Helios Tech Labs"
+
+
+def test_parse_profile_details_company_from_headline_and_pasted_text():
+    prof = lo.parse_profile_details({"text": "Priya Nair\nShe/Her\nTalent Acquisition Lead at Acme Labs\nBengaluru, India\nAbout\nHiring interns."})
+    assert prof["name"] == "Priya Nair"
+    assert prof["headline"] == "Talent Acquisition Lead at Acme Labs"
+    assert prof["company"] == "Acme Labs"
