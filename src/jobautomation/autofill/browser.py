@@ -180,8 +180,16 @@ def _import_playwright():
         ) from e
 
 
+def _normalize_channel(raw: str | None) -> str:
+    """Chrome is the only system browser we launch; legacy msedge/edge values map to chrome."""
+    ch = (raw or "").strip()
+    if ch.lower() in {"msedge", "edge", "microsoft-edge", "microsoft edge"}:
+        return "chrome"
+    return ch
+
+
 def launch_session(cfg: AutofillConfig) -> BrowserSession:
-    """Visible Chromium/Chrome with a dedicated persistent profile dir.
+    """Visible Google Chrome with a dedicated persistent profile dir (falls back to bundled Chromium).
 
     Retries once with a fresh Playwright driver if the driver/transport dies on launch
     ("Connection closed while reading from the driver" — seen transiently when a long-running
@@ -191,7 +199,7 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
     profile_dir = Path(cfg.profile_dir)
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    channel = (cfg.chrome_channel or "").strip()
+    channel = _normalize_channel(cfg.chrome_channel)
     custom_path = (os.environ.get("AUTOFILL_CHROMIUM_PATH") or "").strip()
     custom_args = [a for a in (os.environ.get("AUTOFILL_CHROMIUM_ARGS") or "").split() if a]
     # escape hatch for environments without a stock Chrome/Chromium install
@@ -366,7 +374,7 @@ def _find_reusable(cfg: AutofillConfig) -> BrowserSession | None:
     """Return a still-open retained launch session using the same profile dir (if any)."""
     _prune_dead()
     want_dir = str(Path(cfg.profile_dir))
-    want_channel = (cfg.chrome_channel or "").strip()
+    want_channel = _normalize_channel(cfg.chrome_channel)
     for s in reversed(_RETAINED):
         if getattr(s, "mode", "") != "launch":
             continue

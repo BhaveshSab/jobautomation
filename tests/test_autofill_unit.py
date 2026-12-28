@@ -391,6 +391,57 @@ def test_autofill_env_defaults_and_overrides(monkeypatch):
     assert cfg.enabled is False and cfg.max_steps == 10 and cfg.browser_use_fallback is True
 
 
+def test_autofill_channel_defaults_to_chrome_and_normalises_legacy_edge(monkeypatch):
+    monkeypatch.delenv("AUTOFILL_CHROME_CHANNEL", raising=False)
+    assert afenv.AutofillConfig.from_env().chrome_channel == "chrome"
+    # stale Edge settings must never launch Edge
+    for legacy in ("msedge", "edge", "Microsoft-Edge", " MSEDGE "):
+        monkeypatch.setenv("AUTOFILL_CHROME_CHANNEL", legacy)
+        assert afenv.AutofillConfig.from_env().chrome_channel == "chrome"
+    # explicit empty -> Playwright's bundled Chromium
+    monkeypatch.setenv("AUTOFILL_CHROME_CHANNEL", "")
+    assert afenv.AutofillConfig.from_env().chrome_channel == ""
+    monkeypatch.setenv("AUTOFILL_CHROME_CHANNEL", "chrome")
+    assert afenv.AutofillConfig.from_env().chrome_channel == "chrome"
+
+
+def test_browser_launch_normalises_legacy_edge_channel_to_chrome(monkeypatch, tmp_path):
+    from jobautomation.autofill import browser as br
+
+    seen = {}
+
+    class _FakePage:
+        url = "about:blank"
+
+    class _Ctx:
+        pages = []
+
+        def add_init_script(self, *_a, **_k):
+            pass
+
+        def new_page(self):
+            return _FakePage()
+
+    class _Chromium:
+        def launch_persistent_context(self, **kw):
+            seen.update(kw)
+            return _Ctx()
+
+    class _PW:
+        chromium = _Chromium()
+
+    class _Starter:
+        def start(self):
+            return _PW()
+
+    monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
+    cfg = afenv.AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    sess = br.launch_session(cfg)
+    assert seen.get("channel") == "chrome"
+    assert sess.channel == "chrome"
+    br.release_session(sess)
+
+
 # ---------------- db / worker / cards roundtrip ----------------
 
 def test_autofill_runs_table_roundtrip(db):
@@ -527,7 +578,7 @@ def test_launch_session_restarts_driver_after_connection_closed(tmp_path, monkey
             return _PW()
 
     monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
-    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
     sess = br.launch_session(cfg)
     assert sess.mode == "launch"
     assert state["starts"] == 2          # first driver died, a fresh one was started
@@ -553,7 +604,7 @@ def test_hold_session_waits_for_window_close_and_releases(monkeypatch):
         pages = [_P()]
 
     sess = br.BrowserSession(mode="launch", playwright=None, context=_C(), page=_C.pages[0],
-                             profile_dir="x", channel="msedge")
+                             profile_dir="x", channel="chrome")
     br.retain_session(sess)
     monkeypatch.setattr(br, "close_session", lambda s: state.__setitem__("closes", state["closes"] + 1))
     br.hold_session(sess, interactive=False, poll_ms=1)
@@ -586,7 +637,7 @@ def test_open_session_reuses_open_window_in_new_tab_and_keeps_other_tab_released
 
     ctx = _C()
     old = br.BrowserSession(mode="launch", playwright=object(), context=ctx, page=ctx.pages[0],
-                            profile_dir=str(tmp_path / "profile"), channel="msedge")
+                            profile_dir=str(tmp_path / "profile"), channel="chrome")
     br.retain_session(old)
 
     def _no_launch(cfg):
@@ -596,7 +647,7 @@ def test_open_session_reuses_open_window_in_new_tab_and_keeps_other_tab_released
     monkeypatch.setattr(br, "launch_session", _no_launch)
     monkeypatch.setattr(br, "apply_guard_mode", lambda page, mode: calls["guard"].append((page, mode)))
     try:
-        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
         sess = br.open_session(cfg)
         assert calls["launch"] == 0 and calls["new_tabs"] == 1
         assert sess.context is ctx and sess.page is not old.page
@@ -622,7 +673,7 @@ def test_open_session_launches_fresh_when_old_window_closed(tmp_path, monkeypatc
         pages = [_P()]
 
     old = br.BrowserSession(mode="launch", playwright=object(), context=_C(), page=_C.pages[0],
-                            profile_dir=str(tmp_path / "profile"), channel="msedge")
+                            profile_dir=str(tmp_path / "profile"), channel="chrome")
     br.retain_session(old)
     fresh = object()
     launched = {"n": 0}
@@ -634,7 +685,7 @@ def test_open_session_launches_fresh_when_old_window_closed(tmp_path, monkeypatc
     monkeypatch.setattr(br, "launch_session", _fake_launch)
     monkeypatch.setattr(br, "close_session", lambda s: None)
     try:
-        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+        cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
         got = br.open_session(cfg)
         assert got is fresh and launched["n"] == 1
         assert old not in br._RETAINED and fresh in br._RETAINED
@@ -680,7 +731,7 @@ def test_launch_session_retries_when_driver_start_fails(tmp_path, monkeypatch):
 
     monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
     monkeypatch.setattr(br.time, "sleep", lambda s: None)
-    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
     sess = br.launch_session(cfg)
     assert sess.mode == "launch" and state["starts"] == 3
 
@@ -809,7 +860,7 @@ def test_launch_session_closes_profile_holders_and_retries_after_lock_error(tmp_
         return 2
 
     monkeypatch.setattr(br, "_close_profile_holders", _fake_close)
-    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
     sess = br.launch_session(cfg)
     assert sess.mode == "launch"
     assert state["launches"] == 2
@@ -843,7 +894,7 @@ def test_profile_lock_error_detection_and_no_kill_for_other_errors(tmp_path, mon
     monkeypatch.setattr(br, "_import_playwright", lambda: (lambda: _Starter()))
     monkeypatch.setattr(br.time, "sleep", lambda s: None)
     monkeypatch.setattr(br, "_close_profile_holders", lambda d: state.__setitem__("killed", state["killed"] + 1) or 1)
-    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="msedge")
+    cfg = AutofillConfig(profile_dir=str(tmp_path / "profile"), chrome_channel="chrome")
     try:
         br.launch_session(cfg)
         raise AssertionError("expected launch to fail")

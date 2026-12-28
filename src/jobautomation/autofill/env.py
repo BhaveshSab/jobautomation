@@ -24,7 +24,7 @@ def _int(v: str | None, default: int, lo: int = 1, hi: int = 100) -> int:
 class AutofillConfig:
     enabled: bool = True
     profile_dir: str = "./data/browser_profile"
-    chrome_channel: str = "chrome"          # '' -> bundled Playwright Chromium
+    chrome_channel: str = "chrome"          # Google Chrome; '' -> bundled Playwright Chromium
     cdp_url: str = ""                        # e.g. http://127.0.0.1:9222 to attach
     resume_path: str = ""                    # resumes/ai-resume.pdf fallback
     max_landing_rounds: int = 6
@@ -47,10 +47,19 @@ class AutofillConfig:
                 return value
 
         profile = os.environ.get("AUTOFILL_PROFILE_DIR", "./data/browser_profile") or "./data/browser_profile"
+        # Chrome is the default browser. Legacy "msedge"/"edge" values are normalised to Chrome so a
+        # stale .env never launches Edge. An explicitly empty value selects Playwright's bundled Chromium.
+        raw_channel = os.environ.get("AUTOFILL_CHROME_CHANNEL")
+        if raw_channel is None:
+            channel = "chrome"
+        else:
+            channel = raw_channel.strip()
+            if channel.lower() in {"msedge", "edge", "microsoft-edge", "microsoft edge"}:
+                channel = "chrome"
         return cls(
             enabled=_truthy(os.environ.get("AUTOFILL_ENABLED"), True),
             profile_dir=_rp(profile),
-            chrome_channel=(os.environ.get("AUTOFILL_CHROME_CHANNEL", "chrome") or "").strip() or "chrome",
+            chrome_channel=channel,
             cdp_url=(os.environ.get("AUTOFILL_CDP_URL", "") or "").strip(),
             resume_path=_rp(os.environ.get("AUTOFILL_RESUME_PATH", "") or ""),
             max_landing_rounds=_int(os.environ.get("AUTOFILL_MAX_LANDING_ROUNDS"), 6, 1, 20),
