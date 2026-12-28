@@ -272,7 +272,17 @@ def cmd_bot(args):
     import logging
     from .config import REPO_ROOT
     _ensure_console_streams()
-    if _acquire_bot_lock() is None and not _replace_stale_bot_daemon():
+    lock = _acquire_bot_lock()
+    if lock is None:
+        # A freshly auto-reloaded daemon may still be shutting down and releasing the lock — wait briefly
+        # before treating this as a duplicate start and replacing the old daemon.
+        import time as _time
+        for _ in range(20):
+            _time.sleep(0.5)
+            lock = _acquire_bot_lock()
+            if lock is not None:
+                break
+    if lock is None and not _replace_stale_bot_daemon():
         print("Another jobauto bot daemon is already running and could not be replaced — this instance exits "
               "(only one may drive Telegram/browser).\nClose the OLD bot window / stop its process, then start this launcher again.")
         try:

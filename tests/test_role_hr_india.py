@@ -407,3 +407,227 @@ def test_dashboard_api_exposes_company_for_ready_cards(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 6) dashboard referral DM follows the career page provided to /referal
+# ---------------------------------------------------------------------------
+
+def test_html_excerpt_reads_jsonld_and_plain_html():
+    html = ('<html><head><script type="application/ld+json">'
+            '{"@type":"JobPosting","description":"<p>Build AI agents and RAG pipelines.</p><ul><li>Python</li></ul>"}'
+            '</script></head><body>Apply now</body></html>')
+    ex = lo._html_excerpt(html)
+    assert "Build AI agents and RAG pipelines." in ex and "Python" in ex
+    plain = ("<html><body><nav>Home About</nav><main><h1>Backend Intern</h1>"
+             "<p>Responsibilities: build APIs with NestJS and PostgreSQL. Requirements: final year student.</p>"
+             "</main></body></html>")
+    ex2 = lo._html_excerpt(plain)
+    assert "Responsibilities: build APIs" in ex2 and "<" not in ex2
+
+
+def test_job_context_is_cached_per_career_page(db, monkeypatch):
+    calls = []
+
+    def fake_resolve(url, company_hint="", role_hint=""):
+        calls.append(url)
+        return {"company": "Amazon", "role": "SDE I Intern", "title": "SDE I Intern | AtoZ Amazon",
+                "job_url": url, "excerpt": "Build distributed systems and mentor interns."}
+
+    monkeypatch.setattr(lo, "resolve_job_target", fake_resolve)
+    url = AMAZON_URL
+    ctx = lo.job_context_for(db, url)
+    assert ctx["role"] == "SDE I Intern" and "distributed systems" in ctx["excerpt"]
+    assert calls == [url]
+    ctx2 = lo.job_context_for(db, url)                      # cached — no second fetch
+    assert ctx2["role"] == "SDE I Intern" and calls == [url]
+    block = lo.job_dm_context(ctx)
+    assert "SDE I Intern" in block and "referral for this exact role" in block and url in block
+
+
+def test_draft_dm_text_asks_referral_for_the_career_page_role():
+    txt = lo.draft_dm_text("Mayank Agarwal", "Amazon", "SDE I Intern")
+    assert "saw the SDE I Intern role at Amazon" in txt
+    assert "referring me for the SDE I Intern role" in txt
+    assert len(txt.split()) <= 110
+
+
+def test_draft_dm_ai_prompt_uses_career_page_role_and_asks_referral(settings, monkeypatch):
+    import jobautomation.gemini as gmod
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def generate_json(self, prompt, **kw):
+            captured["prompt"] = prompt
+            return {"dm": ("Hi Mayank, " + dr.intro_line("ai") + " I saw the SDE I Intern role at Amazon on the "
+                           "career page and would love a referral for it. I built VendorBridge with 692 automated "
+                           "checks. Portfolio: https://bhaveshsabnani.tech")}
+
+    monkeypatch.setattr(gmod, "GeminiClient", FakeClient)
+    ctx = lo.job_dm_context({"company": "Amazon", "role": "SDE I Intern", "job_url": AMAZON_URL,
+                             "excerpt": "Build distributed systems for the University Talent team."})
+    out = lo.draft_dm_ai(settings, name="Mayank Agarwal", company="Amazon", role="SDE I Intern",
+                         extra_context=ctx, purpose="referral")
+    p = captured["prompt"]
+    assert "SDE I Intern" in p and "career page" in p.lower() and "referral" in p.lower()
+    assert AMAZON_URL in p and "Build distributed systems" in p
+    assert out.startswith("Hi Mayank")
+
+
+def test_dashboard_draft_uses_career_page_role_and_context(tmp_path, monkeypatch):
+    from jobautomation import dm_review
+    from jobautomation.db import Database
+
+    p = str(tmp_path / "dash.db")
+    d = Database(p)
+    lo._ensure_table(d)
+    lo._save_rows(d, [{"job_url": AMAZON_URL, "company": "Amazon", "role": "",
+                       "profile_url": "https://www.linkedin.com/in/mayank/", "name": "Mayank Agarwal",
+                       "headline": "Software Engineer at Amazon", "degree": "2nd", "tier": 1,
+                       "action": "connect", "status": "accepted"}])
+    lo.save_job_context(d, {"job_url": AMAZON_URL, "company": "Amazon", "role": "SDE I Intern",
+                            "title": "SDE I Intern | AToZ Amazon",
+                            "excerpt": "Design and build distributed systems for Amazon University Talent."})
+    rid = d.conn.execute("SELECT id FROM linkedin_outreach ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    d.close()
+
+    calls = []
+
+    def fake_ai(settings, **kw):
+        calls.append(kw)
+        return "Hi Mayank, referral DM written from the career page."
+
+    monkeypatch.setattr(lo, "draft_dm_ai", fake_ai)
+    res = dm_review.queue_draft(p, rid)
+    assert res["ok"] is True and res["status"] == "dm_drafting"
+    dm_review._DRAFT_QUEUE.join()
+    assert calls, "AI DM writer was not called"
+    assert calls[0]["role"] == "SDE I Intern"                 # role taken from the career page
+    assert calls[0]["purpose"] == "referral"
+    ctx = calls[0]["extra_context"]
+    assert "SDE I Intern" in ctx and f"Career page link: {AMAZON_URL}" in ctx
+    assert "distributed systems" in ctx
+    row = dm_review._with_db(p, lambda db: lo.get_row(db, rid))
+    assert row["status"] == "dm_drafted" and row["dm_text"].startswith("Hi Mayank")
+
+
+def test_requeue_orphaned_dm_drafting_rows(tmp_path, monkeypatch):
+    from jobautomation import dm_review
+    from jobautomation.db import Database
+
+    p = str(tmp_path / "orphan.db")
+    d = Database(p)
+    lo._ensure_table(d)
+    lo._save_rows(d, [{"job_url": AMAZON_URL, "company": "Amazon", "role": "SDE I Intern",
+                       "profile_url": "https://www.linkedin.com/in/x/", "name": "X Y", "headline": "SDE at Amazon",
+                       "action": "connect", "status": "dm_drafting", "dm_text": "old backend draft"}])
+    rid = d.conn.execute("SELECT id FROM linkedin_outreach ORDER BY id DESC LIMIT 1").fetchone()["id"]
+    d.close()
+    queued = []
+    monkeypatch.setattr(dm_review, "queue_draft", lambda db_path, row_id: (queued.append(int(row_id)) or {"ok": True}))
+    assert dm_review.requeue_orphaned_drafts(p) == 1
+    assert queued == [rid]
+
+
+# ---------------------------------------------------------------------------
+# 7) daemon auto-reload: always runs the newest code
+# ---------------------------------------------------------------------------
+
+def test_code_fingerprint_changes_when_source_or_config_changes(tmp_path):
+    import os
+    import time as _t
+
+    (tmp_path / "src" / "jobautomation").mkdir(parents=True)
+    (tmp_path / "config").mkdir()
+    src = tmp_path / "src" / "jobautomation" / "x.py"
+    src.write_text("a = 1\n", encoding="utf-8")
+    (tmp_path / "config" / "profile.yaml").write_text("k: v\n", encoding="utf-8")
+    fp1 = bot_mod._code_fingerprint(tmp_path)
+    src.write_text("a = 2\n", encoding="utf-8")
+    os.utime(src, ns=(_t.time_ns(), _t.time_ns() + 2_000_000))
+    fp2 = bot_mod._code_fingerprint(tmp_path)
+    assert fp1 != fp2
+
+
+def test_reload_daemon_reexecs_with_newest_code_without_ide_hooks(monkeypatch, tmp_path):
+    import os
+    import sys
+    import jobautomation.config as cfg
+
+    calls = []
+    monkeypatch.setattr(os, "execv", lambda exe, args: calls.append((exe, args)))
+    monkeypatch.setattr(cfg, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("NODE_OPTIONS", "--require /tmp/dead-shim.js")
+    monkeypatch.setenv("CODEBUDDY_SESSION_ID", "dead")
+    old_cwd = os.getcwd()
+    try:
+        assert bot_mod._reload_daemon() is True
+        assert os.getcwd() == str(tmp_path)
+    finally:
+        os.chdir(old_cwd)
+    exe, args = calls[0]
+    expected_exe_arg = f'"{sys.executable}"' if os.name == "nt" else sys.executable
+    assert exe == sys.executable
+    assert args == [expected_exe_arg, "-m", "jobautomation.cli", "bot"]
+    assert "NODE_OPTIONS" not in os.environ and "CODEBUDDY_SESSION_ID" not in os.environ
+
+
+def test_daemon_auto_restarts_when_code_changes(settings, monkeypatch):
+    import jobautomation.autofill.telegram_cards as cards_mod
+    import jobautomation.dm_review as dmr
+    import jobautomation.followups as fu_mod
+
+    class FakeDB:
+        path = ""
+
+        def __init__(self):
+            self.kv = {}
+
+        def kv_get(self, k, d=""):
+            return self.kv.get(k, d)
+
+        def kv_set(self, k, v):
+            self.kv[k] = v
+
+        def close(self):
+            pass
+
+    class FakeBot:
+        available = True
+
+        def get_updates(self, offset=None, timeout=0):
+            return []
+
+        def send_text(self, *a, **k):
+            pass
+
+        def api(self, *a, **k):
+            return {}
+
+    class NoSrv:
+        def serve_forever(self):
+            return
+
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    fps = iter(["fp-old", "fp-new"])
+    monkeypatch.setattr(bot_mod, "_code_fingerprint", lambda root=None: next(fps))
+    monkeypatch.setattr(bot_mod, "_auto_reload_enabled", lambda: True)
+    reloads = []
+    monkeypatch.setattr(bot_mod, "_reload_daemon", lambda: (reloads.append(1) or True))
+    monkeypatch.setattr(bot_mod, "maybe_run_scheduled_daily", lambda *a, **k: False)
+    monkeypatch.setattr(bot_mod, "send_msg", lambda *a, **k: None)
+    monkeypatch.setattr(cards_mod, "maybe_send_apply_cards", lambda *a, **k: None)
+    monkeypatch.setattr(fu_mod, "maybe_auto_send_followups", lambda *a, **k: None)
+    monkeypatch.setattr(dmr, "make_server", lambda *a, **k: NoSrv())
+
+    out = bot_mod.run_bot(settings, FakeDB(), bot=FakeBot(), poll_timeout=0, max_cycles=5)
+    assert out == 1 and reloads == [1]        # reloaded on cycle 1 (fresh code takes over the lock)

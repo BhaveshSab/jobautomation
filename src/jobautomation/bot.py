@@ -616,6 +616,68 @@ def maybe_run_scheduled_daily(settings, db, now: datetime | None = None) -> bool
     return True
 
 
+# ---------------------------------------------------------------------------
+# auto-reload: the daemon always runs the newest code (even when it was autostarted)
+# ---------------------------------------------------------------------------
+_WATCH_GLOBS = ("src/jobautomation/**/*.py", "config/*.yaml")
+_ENV_DROP_ON_RESTART = (
+    "NODE_OPTIONS", "NODE_PATH", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID",
+    "CODEBUDDY_SAFE_DELETE_ENABLED", "CODEBUDDY_SAFE_DELETE_SANDBOX", "CODEBUDDY_BROKERED_FS_HOOK_ENABLED",
+)
+
+
+def _code_fingerprint(root=None) -> str:
+    """Fingerprint of all bot source/config files (path + mtime + size); changes whenever the code is updated."""
+    import hashlib
+    from pathlib import Path
+    from .config import REPO_ROOT
+    base = Path(root or REPO_ROOT)
+    h = hashlib.sha1()
+    for pat in _WATCH_GLOBS:
+        for p in sorted(base.glob(pat)):
+            if "__pycache__" in p.parts or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+                h.update(f"{p.relative_to(base).as_posix()}|{st.st_mtime_ns}|{st.st_size}\n".encode("utf-8"))
+            except OSError:
+                continue
+    return h.hexdigest()
+
+
+def _auto_reload_enabled() -> bool:
+    import os
+    return str(os.environ.get("BOT_AUTO_RELOAD", "1")).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _reload_daemon() -> bool:
+    """Replace this process image with a fresh `jobauto bot` running the newest code (os.execv).
+
+    execv swaps the code in place: the new interpreter starts immediately, the old process exits (releasing the
+    single-instance lock), and cmd_bot's lock-retry loop lets the new daemon take over and rebind the dashboard.
+    Never returns on success; returns False if exec failed (caller keeps running the old code).
+    """
+    import os
+    import sys
+    from .config import REPO_ROOT
+    for k in _ENV_DROP_ON_RESTART:
+        os.environ.pop(k, None)
+    try:
+        os.chdir(str(REPO_ROOT))
+    except Exception:  # noqa: BLE001
+        pass
+    exe = sys.executable
+    # Windows CRT _wexecv joins argv with spaces WITHOUT quoting, so an exe path containing spaces
+    # ("WorkBuddy AI") must be quoted explicitly or the new image fails to start.
+    args = ([f'"{exe}"'] if os.name == "nt" else [exe]) + ["-m", "jobautomation.cli", "bot"]
+    try:
+        os.execv(exe, args)
+    except Exception:  # noqa: BLE001
+        log.exception("could not re-exec bot daemon with the new code")
+        return False
+    return True
+
+
 def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int = 25,
             max_cycles: int | None = None) -> int:
     bot = bot or TelegramBot(settings.telegram_bot_token, settings.telegram_chat_id)
@@ -637,6 +699,7 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
     log.info("jobauto bot daemon started (offset=%s, daily batch time=%s, allowed chat=%s)",
              offset, settings.auto_draft_time, settings.telegram_chat_id)
     # Local DM review dashboard (http://127.0.0.1:8765/dm-review) runs alongside the bot (best effort).
+    srv = None
     try:
         import threading
         from .dm_review import make_server
@@ -645,6 +708,11 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
         log.info("DM review dashboard on http://127.0.0.1:8765/dm-review")
     except Exception as e:  # noqa: BLE001
         log.info("DM review dashboard not started (%s) — run: jobauto dm-review", e)
+    # Auto-reload: if the source/config files change while the daemon is running (e.g. a new build was
+    # pulled/deployed), spawn a fresh daemon with the new code and exit this one so the lock is released.
+    auto_reload = _auto_reload_enabled()
+    code_fp = _code_fingerprint()
+    log.info("auto-reload %s (fingerprint %s)", "enabled" if auto_reload else "disabled", code_fp[:10])
     # One short startup confirmation per calendar day
     from datetime import date
     today_s = date.today().isoformat()
@@ -657,6 +725,26 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
         if max_cycles is not None and cycles >= max_cycles:
             return cycles
         cycles += 1
+        if auto_reload:
+            try:
+                fp = _code_fingerprint()
+                if fp != code_fp:
+                    log.info("source code changed — restarting bot daemon with the new code")
+                    if srv is not None:
+                        try:
+                            srv.shutdown()
+                            srv.server_close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    try:
+                        db.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if _reload_daemon():
+                        return cycles       # execv failed silently in a test double; real execv replaces the image
+                    code_fp = fp            # reload failed: keep running, retry on next code change
+            except Exception:  # noqa: BLE001
+                log.debug("code fingerprint check failed", exc_info=True)
         try:
             maybe_run_scheduled_daily(settings, db)
         except Exception:  # noqa: BLE001

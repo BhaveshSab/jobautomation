@@ -160,17 +160,31 @@ def _process_draft_job(job: dict) -> None:
     row = _with_db(db_path, lambda db: lo.get_row(db, row_id))
     if not row:
         return
+    # Career-page context: the job link the user sent with /referal (cached in linkedin_jobs; fetched once if missing)
+    job: dict = {}
+    job_url = str(row.get("job_url") or "").strip()
+    if job_url:
+        try:
+            job = _with_db(db_path, lambda db: lo.job_context_for(db, job_url)) or {}
+        except Exception as e:  # noqa: BLE001
+            log.info("career page context lookup failed for %s (%s)", job_url, e)
+            job = {}
+    company = str(row.get("company") or job.get("company") or "").strip()
+    role = str(row.get("role") or job.get("role") or "").strip()
+    extra_context = lo.job_dm_context(job) if job else ""
     text = ""
     try:
         from .config import load_settings
         settings = load_settings()
-        text = lo.draft_dm_ai(settings, name=row.get("name") or "", company=row.get("company") or "",
-                              role=row.get("role") or "", headline=row.get("headline") or "",
-                              college=row.get("college") or "", angle=angle, previous=row.get("dm_text") or "")
+        text = lo.draft_dm_ai(settings, name=row.get("name") or "", company=company,
+                              role=role, headline=row.get("headline") or "",
+                              college=row.get("college") or "", angle=angle, previous=row.get("dm_text") or "",
+                              extra_context=extra_context, purpose="referral")
     except Exception as e:  # noqa: BLE001
         log.info("AI DM draft failed (%s) — using template", e)
     if not text:
-        text = lo.draft_dm_text(row.get("name") or "", row.get("company") or "", row.get("role") or "")
+        rk = lo.classify_role_kind(role, extra_context, "")
+        text = lo.draft_dm_text(row.get("name") or "", company, role, role_kind=rk, extra_context=extra_context)
     if _DRAFT_GEN.get(key) != gen:
         return                                    # a newer click arrived while the LLM was running
     compose = lo.compose_url_for(row)
@@ -333,6 +347,8 @@ _PAGE = """<!DOCTYPE html>
   .top { display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
   .title { font-weight:800; font-size:16px; }
   .sub { margin-top:3px; display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+  .sub a.job { color:var(--accent); font-size:12px; text-decoration:none; }
+  .sub a.job:hover { text-decoration:underline; }
   .name { font-weight:700; font-size:15px; }
   .head { color:var(--muted); }
   .meta { color:var(--muted); font-size:12px; margin-left:auto; }
@@ -437,6 +453,11 @@ function cardHead(d, badgeCls, badgeText) {
   const sub = el('div', 'sub');
   sub.appendChild(el('span', 'name', d.name || '(unknown)'));
   if (d.headline) sub.appendChild(el('span', 'head', d.headline));
+  if (d.job_url) {
+    const j = el('a', 'job', 'Career page');
+    j.href = d.job_url; j.target = '_blank'; j.rel = 'noopener';
+    sub.appendChild(j);
+  }
   c.appendChild(sub);
   return c;
 }
@@ -691,9 +712,41 @@ def make_handler(db_path: str):
     return Handler
 
 
+def requeue_orphaned_drafts(db_path: str) -> int:
+    """Re-queue rows stuck in `dm_drafting` from a previous daemon run (the in-memory queue is lost on restart).
+
+    This also regenerates old drafts with the current prompt + career-page context.
+    """
+    def _find(db):
+        lo._ensure_table(db)
+        rows = db.conn.execute("SELECT id FROM linkedin_outreach WHERE status='dm_drafting' ORDER BY id").fetchall()
+        return [int(r["id"]) for r in rows]
+
+    try:
+        ids = _with_db(db_path, _find)
+    except Exception as e:  # noqa: BLE001
+        log.info("orphaned draft scan failed: %s", e)
+        return 0
+    n = 0
+    for rid in ids:
+        try:
+            res = queue_draft(db_path, rid)
+            if res.get("ok"):
+                n += 1
+        except Exception as e:  # noqa: BLE001
+            log.info("requeue of orphaned draft #%s failed: %s", rid, e)
+    if n:
+        log.info("requeued %d orphaned dm_drafting row(s) with the latest code/career-page context", n)
+    return n
+
+
 def make_server(db_path: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer((host, int(port)), make_handler(db_path))
     srv.daemon_threads = True
+    try:
+        requeue_orphaned_drafts(db_path)
+    except Exception as e:  # noqa: BLE001
+        log.info("orphaned draft requeue skipped: %s", e)
     return srv
 
 
