@@ -144,13 +144,13 @@ def test_linkedin_subject_and_word_rules():
     body = (
         "Hi Krish,\n\n"
         "Your post about handling concurrent AI tool calls without stray clicks is a sharp problem.\n"
-        "In Cuebolt I built intent/UI fencing that blocked 3 queued clicks with 0 stray clicks and 929 ms p95 time-to-first-command. "
-        "For your backend stack, I also built AssetFlow in NestJS with Postgres and 451 automated tests: "
-        "https://github.com/BhaveshSab/assetflow (Demo video available here).\n"
+        "In CueBolt I built intent/UI fencing that blocked 3 queued clicks with 0 stray clicks and 929 ms p95 time-to-first-command. "
+        "For your backend stack, I also built AssetFlow in NestJS with Postgres and 451 automated checks: "
+        "https://github.com/BhaveshSab/assetflow (demo in README).\n"
         "The problem I like solving most is keeping concurrent state consistent under retries, like enforcing row-locked "
         "double-entry ledgers with signed webhook settlement so two workers never double-spend.\n"
         "Resume PDF attached as requested, and my work is at https://bhaveshsabnani.tech.\n"
-        "Bhavesh Sabnani"
+        "Thanks,\nBhavesh Sabnani"
     )
     p = {"fit": "backend", "subject": "Backend Intern | Node, Postgres (Bhavesh)", "body": body, "resume_track": "backend"}
     assert validate_draft(p, is_linkedin=True)["resume_track"] == "backend"

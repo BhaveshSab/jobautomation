@@ -87,26 +87,22 @@ An offer in writing
 If it fits both sides, we put the role and its terms in writing.
 """
 
-# Valid cold-lane body (2-3 verified GitHub URLs, "Demo video available here", 65-160 words, ends with Bhavesh).
+# Valid application body: intro line, 2 project-named repos + portfolio, CV attached, Thanks / Bhavesh Sabnani.
 GOOD_APPLICATION_BODY = (
     "Hi team,\n\n"
-    "I'm applying for the Software Engineer Intern (Full Stack) role at MAGDOX. I'm a 3rd-year Electrical Engineering "
-    "student at Punjab Engineering College, so my degree is in Electrical Engineering, not CS or IT, and I'd rather "
-    "say that up front. I can confirm my 3-month remote availability once we chat.\n\n"
-    "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP on a 25-model schema with 66 REST "
-    "endpoints. The ledger is append-only and row-locked with SELECT ... FOR UPDATE, Stripe test-mode Checkout "
-    "settles through signed webhooks, and automated checks span 8 suites, including 76-check and 106-check "
-    "Chromium end-to-end suites.\n\n"
+    "I'm applying for the Software Engineer Intern (Full Stack) role at MAGDOX. I'm a 3rd-year EE student at PEC "
+    "Chandigarh looking for a remote backend internship. My degree is in Electrical Engineering, not CS or IT, and "
+    "I'd rather say that up front.\n\n"
     "In AssetFlow I built a NestJS and PostgreSQL asset ERP deployed with Terraform on AWS EC2, backed by 451 "
-    "automated checks and a 14 s row-verified S3 restore. Other projects are on my GitHub profile: "
-    "https://github.com/BhaveshSab.\n\n"
-    "AssetFlow repo and demo: https://github.com/BhaveshSab/assetflow "
-    "(Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)\n\n"
-    "Portfolio: https://bhaveshsabnani.tech\n\n"
+    "automated checks and a 14 s row-verified S3 restore.\n\n"
+    "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP on a 25-model schema with 66 REST "
+    "endpoints, a row-locked append-only ledger and signed Stripe webhooks.\n\n"
     "My CV is attached.\n\n"
+    "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n"
+    "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+    "Portfolio: https://bhaveshsabnani.tech\n\n"
     "Thanks,\nBhavesh Sabnani"
 )
-
 
 def test_jobpost_parses_magdox_application_instructions():
     info = application_instructions(MAGDOX_POST)
@@ -210,16 +206,16 @@ def test_draft_for_lead_attaches_resume_for_email_application_post(settings, db)
     assert "APPLICATION INSTRUCTIONS IN THE POST" in gem.prompts[0]
 
 
-def test_draft_for_lead_rejects_body_that_offers_resume_on_reply(settings, db):
+def test_draft_for_lead_rewrites_resume_offer_to_canonical_cv_attached_line(settings, db):
     from jobautomation import pipeline as pl
     from jobautomation.sources import collect_paste_text
 
     lead, _ = collect_paste_text(MAGDOX_POST)
     bad_body = GOOD_APPLICATION_BODY.replace("My CV is attached.", "Happy to share my resume on reply.")
-    with pytest.raises(pl.DraftValidationError) as ei:
-        pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(bad_body),
-                           {"resume_facts": "", "templates": "", "routing_rules": ""})
-    assert "attached" in str(ei.value)
+    out = pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(bad_body),
+                             {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert "My CV is attached." in out.body
+    assert "share my resume on reply" not in out.body.lower()
 
 
 def test_cold_outreach_lead_never_attaches_resume(settings, db):
@@ -233,28 +229,23 @@ def test_cold_outreach_lead_never_attaches_resume(settings, db):
     assert "Portfolio: https://bhaveshsabnani.tech" in gem.prompts[0]  # portfolio link is required in every email
 
 
-def test_draft_for_lead_auto_adds_missing_portfolio_link_instead_of_rejecting(settings, db):
-    """Regression (Supero paste): a draft with only 2 URLs used to fail validation; the mandatory links are now
-    added deterministically instead of rejecting the draft."""
+def test_draft_for_lead_builds_clean_link_block_even_when_model_omits_links(settings, db):
+    """Regression (Supero paste): missing links are rebuilt deterministically as a clean project-named block."""
     from jobautomation import pipeline as pl
     from jobautomation.sources import collect_paste_text
 
     lead, _ = collect_paste_text(MAGDOX_POST)
-    body_without_portfolio = GOOD_APPLICATION_BODY.replace("Portfolio: https://bhaveshsabnani.tech\n\n", "")
-    gem = _FakeDraftGemini(body_without_portfolio)
+    body_without_links = GOOD_APPLICATION_BODY.replace(
+        "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n"
+        "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+        "Portfolio: https://bhaveshsabnani.tech\n\n", "")
+    gem = _FakeDraftGemini(body_without_links)
     out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
     assert "Portfolio: https://bhaveshsabnani.tech" in out.body
     assert out.attach_resume is True
-    # a body missing both the portfolio and the GitHub profile still validates after auto-fill
-    body_min = (body_without_portfolio
-                .replace("Other projects are on my GitHub profile: https://github.com/BhaveshSab.\n\n", "")
-                .replace(" (Demo video available here: https://bhaveshsab.github.io/assetflow/demo/)",
-                         " (Demo video available here)"))
-    out2 = pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(body_min),
-                              {"resume_facts": "", "templates": "", "routing_rules": ""})
-    assert "Portfolio: https://bhaveshsabnani.tech" in out2.body
-    assert "GitHub: https://github.com/BhaveshSab" in out2.body
-
+    assert "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)" in out.body
+    assert "GitHub: https://github.com/BhaveshSab" not in out.body
+    assert "(Demo video available here)" not in out.body
 
 def test_gmail_alert_hiring_mail_always_attaches_resume(settings, db):
     from jobautomation import pipeline as pl
@@ -268,12 +259,10 @@ def test_gmail_alert_hiring_mail_always_attaches_resume(settings, db):
     assert "My CV is attached" in out.body
     hard = [ln for ln in gem.prompts[0].splitlines() if ln.startswith("- lane = ")]
     assert hard and "Set attach_resume=true" in hard[0] and "Gmail job-alert" in hard[0]
-    # the body must state that the CV is attached (never offer it on reply)
-    with pytest.raises(pl.DraftValidationError) as ei:
-        pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached.", "")),
-                           {"resume_facts": "", "templates": "", "routing_rules": ""})
-    assert "attached" in str(ei.value)
-
+    # even when the model omits the CV line, the deterministic post-processor restores the canonical attached line
+    out2 = pl._draft_for_lead(lead, settings, db, _FakeDraftGemini(GOOD_APPLICATION_BODY.replace("My CV is attached.", "")),
+                              {"resume_facts": "", "templates": "", "routing_rules": ""})
+    assert out2.attach_resume is True and "My CV is attached." in out2.body
 
 def test_linkedin_hiring_post_always_attaches_resume_even_when_post_is_silent(settings, db):
     from jobautomation import pipeline as pl
@@ -286,17 +275,19 @@ def test_linkedin_hiring_post_always_attaches_resume_even_when_post_is_silent(se
             "Your post about a backend intern who can own Node.js and PostgreSQL services caught my attention.\n"
             "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP with a row-locked append-only "
             "double-entry ledger, signed Stripe webhook settlement and 692 automated checks.\n"
-            "In AssetFlow I built a NestJS and PostgreSQL asset ERP with 451 automated checks and a 14 s row-verified S3 restore.\n"
-            "Repo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here) | "
-            "Portfolio: https://bhaveshsabnani.tech\n"
-            "My CV is attached.\n\nBhavesh Sabnani")
+            "In AssetFlow I built a NestJS and PostgreSQL asset ERP with 451 automated checks and a 14 s row-verified S3 restore.\n\n"
+            "My CV is attached.\n\n"
+            "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+            "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n"
+            "Portfolio: https://bhaveshsabnani.tech\n\n"
+            "Thanks,\nBhavesh Sabnani")
     gem = _FakeDraftGemini(body)
     out = pl._draft_for_lead(lead, settings, db, gem, {"resume_facts": "", "templates": "", "routing_rules": ""})
     assert out.attach_resume is True  # model returned attach_resume=False; LinkedIn hiring posts always attach
     assert "My CV is attached" in out.body
+    assert out.body.endswith("Thanks,\nBhavesh Sabnani")
     hard = [ln for ln in gem.prompts[0].splitlines() if ln.startswith("- lane = ")]
     assert hard and "Set attach_resume=true" in hard[0]
-
 
 # ---------------- LinkedIn post with no email -> author, then any company member ----------------
 

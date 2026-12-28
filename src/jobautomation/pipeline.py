@@ -29,6 +29,12 @@ from .db import Database, IST, utcnow
 from .enrich import Enricher, fetch_careers_page_text, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .jobpost import application_instructions, looks_like_role_title
+from . import project_ranker
+from .draft_rules import (
+    INTRO_TEMPLATE, RESUME_SHARE_LINE, classify_role_kind, has_valid_intro, postprocess_body,
+    detect_human_review_items, recipient_kind, greeting_line, greeting_first_name, is_role_inbox,
+    first_name_from_email, pick_closer, normalize_copy,
+)
 from .models import (
     DRAFT_PENDING_STATUSES, Lead, STATUS_DRAFTED, STATUS_ENRICHED, STATUS_FAILED_FETCH,
     STATUS_HELD_ACCEPT_ALL, STATUS_NEW, STATUS_REJECTED_HARD, STATUS_REJECTED_SCORE,
@@ -273,44 +279,13 @@ _PORTFOLIO_LINE = "Portfolio: https://bhaveshsabnani.tech"
 
 
 def _ensure_required_links(body: str) -> str:
-    """Deterministically add the mandatory link lines the model omitted (portfolio + GitHub profile) so a draft is
-    never rejected just for a missing link line. Never duplicates an existing link and never rewrites the prose."""
-    urls = re.findall(r"https?://[^\s)<>]+", body or "")
-    norms = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:!?)")).lower() for u in urls]
-    add_lines: list[str] = []
-    if "https://bhaveshsabnani.tech" not in norms:
-        add_lines.append(_PORTFOLIO_LINE)
-    has_github = any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norms)
-    if not has_github:
-        add_lines.append(_GITHUB_PROFILE_LINE)
-    if not add_lines:
-        return body
-    lines = (body or "").splitlines()
-    # Insert before the CV line when present, else before the sign-off block ("Thanks," / "Bhavesh ...").
-    insert_at = None
-    for i, ln in enumerate(lines):
-        if re.match(r"^\s*my cv is attached\b", ln, re.I):
-            insert_at = i
-            break
-    if insert_at is None:
-        tail = len(lines)
-        for i in range(len(lines) - 1, -1, -1):
-            s = lines[i].strip()
-            if not s:
-                continue
-            if s in ("Thanks,", "Best,", "Regards,") or s == "Bhavesh" or s.startswith("Bhavesh "):
-                tail = i
-            else:
-                break
-        insert_at = tail
-    block = list(add_lines) + [""]
-    if insert_at > 0 and lines[insert_at - 1].strip():
-        block = [""] + block
-    return "\n".join(lines[:insert_at] + block + lines[insert_at:]).strip()
+    """Deprecated: the clean project-named link block is now built by draft_rules.postprocess_body."""
+    return body or ""
 
 
 def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
-                   questions: list[str] | None = None, subject_max: int | None = None) -> dict:
+                   questions: list[str] | None = None, subject_max: int | None = None,
+                   attach_resume: bool | None = None) -> dict:
     fit = str(parsed.get("fit", "skip")).lower()
     if fit not in ("ai", "backend", "devops", "frontend", "hw_ai"):
         raise DraftValidationError(f"fit={fit} — model chose to skip")
@@ -330,7 +305,7 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
     if subj_banned:
         raise DraftValidationError(f"banned phrase in subject: {subj_banned!r}")
     # No internal project names in LinkedIn subjects per spec (cold also avoids them)
-    if is_linkedin and re.search(r"\b(VendorBridge|AssetFlow|AuditLens|Cuebolt|OpenClaw)\b", subject, re.I):
+    if is_linkedin and re.search(r"\b(VendorBridge|AssetFlow|AuditLens|CueBolt|OpenClaw)\b", subject, re.I):
         raise DraftValidationError("LinkedIn subject must not contain an internal project name")
     parsed["subject"] = subject
 
@@ -341,7 +316,7 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
         if questions:
             band = f"140-{max_w} (each posted question answered in 2-3 sentences)"
         else:
-            band = "80-145 (ceiling 160)" if is_linkedin else "95-140 (stealth 80-115, ceiling 150)"
+            band = "80-145 (ceiling 160)" if is_linkedin else "100-150 (ceiling 160)"
         raise DraftValidationError(f"body {words} words outside allowed range — target {band} words")
     if "—" in body:
         raise DraftValidationError("body contains an em-dash (—) — use commas, periods, colons, or parentheses")
@@ -358,40 +333,49 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
         raise DraftValidationError("markdown bold (**) in body — plain text only")
     if not is_linkedin and "linkedin" in body.lower():
         raise DraftValidationError("do not mention 'LinkedIn' inside non-LinkedIn email lanes")
+    if not is_linkedin and not has_valid_intro(body):
+        raise DraftValidationError(
+            f"body is missing the mandatory intro line verbatim: \"{INTRO_TEMPLATE}\" with the role that fits this "
+            f"company (AI, frontend, full-stack, backend, software engineering, data, mobile or DevOps) right after sentence 1")
     urls = re.findall(r"https?://[^\s)<>]+", body)
     norm = [re.sub(r"^https?://", "https://", u.rstrip("/.,;:")).lower() for u in urls]
     if len(set(norm)) != len(norm):
-        raise DraftValidationError("body must contain distinct URLs (project GitHub link + GitHub profile + portfolio, no repeats)")
+        raise DraftValidationError("body must contain distinct URLs (2 project repos + portfolio, no repeats)")
     for u, n in zip(urls, norm):
         if n not in _VERIFIED_URLS:
             raise DraftValidationError(
                 f"unverified or live app URL in body: {u} — use only the verified GitHub links and the portfolio link "
                 f"{PORTFOLIO_URL} (never *.vercel.app or portfolio project subpages)")
+    if "https://github.com/bhaveshsab" in norm:
+        raise DraftValidationError(
+            "drop the GitHub profile link https://github.com/BhaveshSab — label the specific project repo URLs instead")
     if "https://bhaveshsabnani.tech" not in norm:
         raise DraftValidationError(f"body must include the portfolio link {PORTFOLIO_URL} (mandatory in every email)")
-    if is_linkedin:
-        if not (2 <= len(urls) <= 4):
-            raise DraftValidationError(
-                f"LinkedIn body must contain 2-4 verified URLs (project GitHub link(s) + portfolio {PORTFOLIO_URL}, "
-                f"optional GitHub profile, found {len(urls)})")
-    else:
-        if not (3 <= len(urls) <= 5):
-            raise DraftValidationError(
-                f"email body must contain 3-5 URLs (project GitHub link(s) + GitHub profile + portfolio {PORTFOLIO_URL}, "
-                f"optional demo link, found {len(urls)})")
-        if not any(n == "https://github.com/bhaveshsab" or n.startswith("https://bhaveshsab.github.io/") for n in norm):
-            raise DraftValidationError("email body must include a GitHub link (https://github.com/BhaveshSab or a GitHub Pages demo link)")
-        if _DEMO_VIDEO_PHRASE not in body.lower():
-            raise DraftValidationError("email body must include the phrase 'Demo video available here'")
+    if not any(n.startswith("https://github.com/bhaveshsab/") or n.startswith("https://bhaveshsab.github.io/") for n in norm):
+        raise DraftValidationError("body must include at least one specific project repo link (github.com/BhaveshSab/<repo>)")
+    if len(urls) > 4:
+        raise DraftValidationError(
+            f"body has {len(urls)} URLs — max 4 (2 project repos + portfolio + optional CueBolt demo_url)")
+    if not is_linkedin and len(urls) < 3:
+        raise DraftValidationError(
+            f"email body must contain 3-4 verified URLs (2 project repos + portfolio {PORTFOLIO_URL}, optional demo_url, "
+            f"found {len(urls)})")
+    if is_linkedin and len(urls) < 2:
+        raise DraftValidationError(
+            f"LinkedIn body must contain 2-4 verified URLs (project repo(s) + portfolio {PORTFOLIO_URL}, found {len(urls)})")
     lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
-    if not lines or lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
-        raise DraftValidationError("body must end strictly with 'Bhavesh' or 'Bhavesh Sabnani' on the last line (no title block)")
+    if len(lines) < 2 or lines[-1] != "Bhavesh Sabnani" or lines[-2] != "Thanks,":
+        raise DraftValidationError(
+            "body must end strictly with the two-line sign-off 'Thanks,' then 'Bhavesh Sabnani' "
+            "(bare 'Bhavesh' or missing 'Thanks,' is rejected)")
+    if attach_resume is False and not is_linkedin and RESUME_SHARE_LINE not in body:
+        raise DraftValidationError(
+            f"cold email without an attachment must include the resume-share line verbatim: {RESUME_SHARE_LINE!r}")
     track = str(parsed.get("resume_track", "")).strip().lower()
     if track not in VALID_RESUME_TRACKS:
         track = fit if fit in VALID_RESUME_TRACKS else "ai"  # legacy hw_ai or missing track -> ai
     parsed["resume_track"] = track
     return parsed
-
 
 def re_match_re(subject: str) -> bool:
     import re
@@ -593,7 +577,10 @@ def _render_audit_summary(audit, posting: dict, role_match: dict, lead, facts) -
     return "\n".join(lines)
 
 
-def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "") -> Lead:
+def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict, note: str = "", *,
+                    max_rewrites: int = 2, closer_history=(), closer_index: int | None = None,
+                    attach_override: bool | None = None, attachment_size_bytes: int | None = None,
+                    skip_docs_fetch: bool = False) -> Lead:
     from .prompts import is_linkedin_lead
     from . import question_parser, role_matcher
     from .autofill import qa_writer as qa_engine
@@ -605,45 +592,80 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
     posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
     is_application = bool(post_lane and not is_li and (
         app_info.get("is_email_apply") or questions or posted_subject or app_info.get("asks_resume")))
-    # shared posting parse + role match (pasted/URL posts). Required-reading URLs in the post
-    # (e.g. company homepage + docs site) are fetched ONCE here before drafting, same-site allowlist,
-    # <=10 s per page, so the model actually reads them and the shared linter sees the snapshot.
+    # shared posting parse + role match (pasted/URL posts). Required-reading URLs in the post are fetched ONCE
+    # here before drafting, same-site allowlist, <=10 s per page, so the model actually reads them.
+    # regenerate-drafts passes skip_docs_fetch=True to keep zero external discovery/scraping calls.
     posting = question_parser.parse_posting(
         lead.raw_text or "", role=lead.role or "", company=lead.company or "",
         apply_email=(lead.contact_email or ""),
         company_domain=lead.company_domain or lead.domain or "",
-        docs_fetcher=question_parser.default_docs_fetcher) if post_lane else {}
-    base_prompt = build_draft_prompt(lead, profile, posting=posting or None)
-    if note:
-        base_prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
+        docs_fetcher=None if skip_docs_fetch else question_parser.default_docs_fetcher) if post_lane else {}
     sub_questions = list(posting.get("sub_questions") or []) if is_application else []
     role_title = str(posting.get("role_title") or lead.role or "").strip() if post_lane else ""
+
+    # attachment decision (moved before drafting so the deterministic post-processor knows which tail to build)
+    is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
+    if attach_override is not None:
+        attach_resume = bool(attach_override)
+    else:
+        attach_resume = bool(is_li or is_application or is_gmail_alert)
+
+    # dynamic project ordering: Project #1 matches company problem, opening hook, JD and subject
+    try:
+        ranked = project_ranker.rank_projects(
+            profile=profile, company=lead.company or "", role=lead.role or "", subject=posted_subject or "",
+            jd_text=(lead.raw_text or ""), company_text=(getattr(lead, "site_text", "") or ""))
+    except Exception:  # noqa: BLE001
+        ranked = []
+
+    # recipient-role-aware rotated closer (cold emails only); task noun + intro follow the company's likely role
+    rkind = recipient_kind(str(lead.contact_role or ""))
+    role_kind = classify_role_kind(role_title or (lead.role or ""), lead.raw_text or "",
+                                   getattr(lead, "site_text", "") or "")
+    cidx = int(closer_index if closer_index is not None else (getattr(lead, "id", 0) or 0))
+    if not is_li and not is_application:
+        closer_key, closer_text = pick_closer(rkind, cidx, closer_history, str(lead.contact_role or ""),
+                                              role_kind=role_kind)
+    else:
+        closer_key, closer_text = "", ""
+
+    base_prompt = build_draft_prompt(lead, profile, posting=posting or None, ranked_projects=ranked,
+                                     closer_key=closer_key or None, closer=closer_text or None)
+    if note:
+        base_prompt += f"\nEXTRA INSTRUCTION FROM BHAVESH (must obey, never override truth rules): {note}\n"
+
     role_match = role_matcher.match_role(
         lead.raw_text or "", profile=profile, duration_hint=posting.get("duration") or "") if is_application else {}
-    facts = qa_engine.load_facts(profile) if is_application else None
+    if ranked:
+        rm_gh = dict(role_match.get("github_urls") or {})
+        for rp in ranked:
+            rm_gh.setdefault(rp.name, rp.github_url)
+        role_match = {**role_match, "github_urls": rm_gh,
+                      "featured_project": role_match.get("featured_project") or ranked[0].name,
+                      "secondary_project": role_match.get("secondary_project") or (ranked[1].name if len(ranked) > 1 else "")}
+    facts = qa_engine.load_facts(profile)
     shared_audit = None
+    last_pinfo: dict = {}
+    last_meta: dict = {}
 
     def _run(prompt_text: str):
-        nonlocal shared_audit
+        nonlocal shared_audit, last_pinfo, last_meta
         parsed = gemini.draft_email(prompt_text)
         if parsed is None:
             raise DraftValidationError("gemini returned unparseable JSON")
         body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
         body_clean = _clean_emdashes(body_clean)
         body_clean = _scrub_banned_fluff(body_clean)
-        body_clean = _ensure_required_links(body_clean)
-        first_name = (lead.contact_first or (lead.contact_name or "").split(" ")[0]).strip()
-        if first_name.lower() in ("?", "unknown", "team"):
-            first_name = ""
-        lines_b = body_clean.splitlines()
-        if lines_b and lines_b[0].strip().lower().startswith("hi "):
-            lines_b[0] = f"Hi {first_name}," if first_name else "Hi team,"
-            body_clean = "\n".join(lines_b)
+        body_clean, pinfo = postprocess_body(
+            body_clean, lead=lead, profile=profile, ranked=ranked, attach_resume=attach_resume,
+            is_linkedin=is_li, is_application=is_application, closer_idx=cidx,
+            closer_history=closer_history, role_title=role_title,
+            closer=(closer_text or None), closer_key=(closer_key or None),
+            company_text=(getattr(lead, "site_text", "") or ""), role_kind=role_kind)
         parsed["body"] = body_clean
-        parsed["subject"] = _clean_emdashes(parsed.get("subject", ""))
+        parsed["subject"] = normalize_copy(_clean_emdashes(parsed.get("subject", "")),
+                                           protect=[lead.company or ""])
         if posted_subject:
-            # The posting prescribes the exact subject line ("Subject line: Application: <role>"): use it verbatim,
-            # unless it drops part of the exact role title (e.g. "... Intern (India)" without "Full-stack & AI").
             subj_clean = _clean_emdashes(posted_subject).strip()
             if 6 <= len(subj_clean) <= 80:
                 parsed["subject"] = subj_clean
@@ -655,34 +677,25 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
                     parsed["subject"] = exact_subject
         cold_mode = "linkedin" if is_li else "cold"
         parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode, questions=questions,
-                                subject_max=80 if posted_subject else None)
+                                subject_max=80 if posted_subject else None, attach_resume=attach_resume)
         if questions:
             _validate_question_answers(parsed, questions)
+        if is_application:
+            _check_application_body(parsed["body"])
         lead.fit = parsed["fit"]
         lead.subject = parsed["subject"]
         lead.body = parsed["body"]
         lead.matched_project = str(parsed.get("matched_project", ""))[:200]
         lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
         lead.resume_track = parsed.get("resume_track", "ai")
-        post_asks_resume = False
-        is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
+        lead.attach_resume = bool(attach_resume)
         if is_li:
-            raw_l = (lead.raw_text or "").lower()
-            post_asks_resume = bool(app_info.get("asks_resume")) or bool(
-                re.search(r"(resume|\bcv\b)", raw_l) and re.search(r"(attach|send|share|email|mail|include|with)", raw_l))
-            # LinkedIn hiring posts always get the tailored CV attached and a body that says it is attached.
-            lead.attach_resume = True
             lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
             lead.linkedin_dm = _clean_emdashes(parsed.get("linkedin_dm", ""))[:1200]
             lead.linkedin_connect_note = _clean_emdashes(parsed.get("linkedin_connect_note", ""))[:290]
         else:
-            # Hiring/application posts (pasted job posts, Gmail job-alert applications) get the tailored CV attached
-            # and a body that says it is attached. Unsolicited cold outreach still sends no attachment.
-            post_asks_resume = bool(post_lane and app_info.get("asks_resume") and is_application)
-            lead.attach_resume = bool(post_asks_resume or is_application or is_gmail_alert)
             lead.linkedin_comment = lead.linkedin_dm = lead.linkedin_connect_note = ""
-        if lead.attach_resume:
-            # The CV/resume PDF really is attached: the body must say it is attached, never offer to send it on reply.
+        if attach_resume:
             attached_mention = re.search(
                 r"(?:attach(?:ed|ing)?|enclos(?:ed|ing)?)[^.\n]{0,40}\b(?:cv|resume|r[eé]sum[eé])\b"
                 r"|\b(?:cv|resume|r[eé]sum[eé])\b[^.\n]{0,25}\b(?:is|are)?\s*(?:attached|enclosed)\b",
@@ -691,8 +704,6 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
                 raise DraftValidationError(
                     "the tailored CV/resume PDF is attached to this email: the body must state that the CV/resume is attached "
                     "(for example 'My CV is attached'), not offer to send it on reply")
-        if is_application:
-            _check_application_body(parsed["body"])
         lead.personalization_evidence = str(parsed.get("personalization_evidence", ""))[:400]
         deadline = str(parsed.get("apply_deadline") or "").strip()
         if not deadline:
@@ -700,48 +711,58 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
             if m_dl:
                 deadline = f"Apply by {m_dl.group(1)}"
         lead.apply_deadline = deadline[:120]
-        if is_application and facts is not None:
-            answers_map = parsed.get("answers") if isinstance(parsed.get("answers"), dict) else None
-            email_meta = {
-                "kind": "application",
-                "role_title": role_title,
-                "greeting": (f"Hi {first_name}," if first_name else "Hi team,"),
-                "featured_project": str(role_match.get("featured_project") or ""),
-                "attach_resume": bool(lead.attach_resume),
-                "docs": posting.get("docs_snapshot") or {},
-            }
-            shared_audit = qa_engine.audit_text(
-                parsed["body"], facts=facts, mode="email", jd_excerpt=lead.raw_text or "",
-                question="\n".join(questions), job_title=role_title,
-                sub_questions=sub_questions or None, email_meta=email_meta, role_match=role_match,
-                docs=posting.get("docs_snapshot") or {}, company_text=(lead.raw_text or "") + "\n" + (lead.site_text or ""),
-                subject=parsed["subject"], attach_resume=bool(lead.attach_resume), answers_map=answers_map)
-        else:
-            shared_audit = None
+        answers_map = parsed.get("answers") if isinstance(parsed.get("answers"), dict) else None
+        needs_human_items = detect_human_review_items(lead.raw_text or "", role_title or (lead.role or ""))
+        email_meta = {
+            "kind": "linkedin" if is_li else ("application" if is_application else "cold"),
+            "role_title": role_title or (lead.role or ""),
+            "greeting": pinfo.get("greeting") or greeting_line(lead),
+            "featured_project": str((ranked[0].name if ranked else role_match.get("featured_project")) or ""),
+            "attach_resume": bool(attach_resume),
+            "docs": posting.get("docs_snapshot") or {},
+            "recipient_email": lead.contact_email or "",
+            "recipient_role": lead.contact_role or "",
+            "recipient_first": greeting_first_name(lead),
+            "company": lead.company or "",
+            "closer_history": list(closer_history or ()),
+            "attachment_size_bytes": attachment_size_bytes,
+            "needs_human_items": needs_human_items,
+        }
+        shared_audit = qa_engine.audit_text(
+            parsed["body"], facts=facts, mode="email", jd_excerpt=lead.raw_text or "",
+            question="\n".join(questions), job_title=role_title or (lead.role or ""),
+            sub_questions=sub_questions or None, email_meta=email_meta, role_match=role_match,
+            docs=posting.get("docs_snapshot") or {},
+            company_text=(((lead.raw_text or "") + "\n" + (lead.site_text or "")) if is_application
+                          else (getattr(lead, "site_text", "") or "")),
+            subject=parsed["subject"], attach_resume=bool(attach_resume), answers_map=answers_map)
+        last_pinfo = dict(pinfo)
+        last_meta = dict(email_meta)
         return parsed
 
     parsed = _run(base_prompt)
-    if is_application and shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors):
-        # ONE targeted rewrite listing the exact shared-linter codes; if the rewrite is rejected or hard
-        # errors survive, the original valid draft is kept as a review-blocked draft (never promoted).
-        for _rw_attempt in range(2):
-            if not (is_application and shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors)):
-                break
-            issues = [e for e in shared_audit.errors if e.severity in ("hard", "warn", "style")]
-            rw_block = "\n".join(f"- [{e.code}] {e.message}" for e in issues)
-            rw_prompt = (base_prompt
-                         + "\n=== SHARED LINTER VIOLATIONS — FIX EVERY ONE WITH THE SMALLEST POSSIBLE EDIT ===\n"
-                         + rw_block
-                         + "\nKeep the exact subject/greeting, the numbered sub-question format, the exact repo URL and the "
-                           "sign-off. Do not rewrite sentences that have no listed issue, and never introduce a new banned "
-                           "word, cliché or expanded acronym.\n")
-            try:
-                parsed = _run(rw_prompt)
-            except Exception as e:  # noqa: BLE001
-                log.info("application email targeted rewrite rejected (%s) — keeping review-blocked draft", e)
-                break
-    lead.review_blocked = bool(is_application and shared_audit is not None and shared_audit.hard_errors)
-    if is_application and shared_audit is not None and facts is not None:
+    attempts = 0
+    while shared_audit is not None and (shared_audit.hard_errors or shared_audit.soft_errors) and attempts < max_rewrites:
+        issues = [e for e in shared_audit.errors if e.severity in ("hard", "warn", "style")]
+        if not issues:
+            break
+        rw_block = "\n".join(f"- [{e.code}] {e.message}" for e in issues)
+        rw_prompt = (base_prompt
+                     + "\n=== SHARED LINTER VIOLATIONS — FIX EVERY ONE WITH THE SMALLEST POSSIBLE EDIT ===\n"
+                     + rw_block
+                     + "\nKeep the exact subject/greeting, the mandatory intro line, the project order, the numbered "
+                       "sub-question format, the exact repo URL and the 'Thanks,' / 'Bhavesh Sabnani' sign-off. Do not "
+                       "rewrite sentences that have no listed issue, and never introduce a new banned word, cliché or "
+                       "expanded acronym.\n")
+        try:
+            parsed = _run(rw_prompt)
+        except Exception as e:  # noqa: BLE001
+            log.info("email targeted rewrite rejected (%s) — keeping the previous valid draft", e)
+            break
+        attempts += 1
+
+    lead.review_blocked = bool(shared_audit is not None and shared_audit.hard_errors)
+    if shared_audit is not None:
         audit_payload = shared_audit.to_dict()
         audit_payload["posting"] = {
             "role_title": posting.get("role_title") or "",
@@ -762,6 +783,12 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
             "needs_human_review": bool(role_match.get("needs_human_review")),
             "unverified_assumptions": role_match.get("unverified_assumptions") or [],
         }
+        audit_payload["ranked_projects"] = [rp.name for rp in ranked]
+        audit_payload["needs_human_items"] = list(last_meta.get("needs_human_items") or [])
+        audit_payload["needs_human_review"] = bool(audit_payload["needs_human_items"]) or bool(lead.review_blocked)
+        audit_payload["attachment_size_bytes"] = attachment_size_bytes
+        audit_payload["recipient_kind"] = last_pinfo.get("recipient_kind") or rkind
+        audit_payload["closer_key"] = last_pinfo.get("closer_key") or closer_key
         lead.audit_json = json.dumps(audit_payload, ensure_ascii=False)[:8000]
         lead.audit_summary = _render_audit_summary(shared_audit, posting, role_match, lead, facts)[:2000]
     else:
@@ -772,18 +799,17 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         lead.drafted_at = utcnow()
     return lead
 
-
 def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict,
-                      note: str = "") -> Lead:
+                      note: str = "", **kwargs) -> Lead:
     try:
-        return _draft_for_lead(lead, settings, db, gemini, profile, note=note)
+        return _draft_for_lead(lead, settings, db, gemini, profile, note=note, **kwargs)
     except DraftValidationError as first_err:
         # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
         retry_note = (f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and "
                       "obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
         if note:
             retry_note = f"{note}\n{retry_note}"
-        return _draft_for_lead(lead, settings, db, gemini, profile, note=retry_note)
+        return _draft_for_lead(lead, settings, db, gemini, profile, note=retry_note, **kwargs)
 
 
 def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Database,
@@ -1035,20 +1061,55 @@ def lane_rotation_day(settings=None, *, now: datetime | None = None) -> tuple[in
     return day, ((not enabled) or (day % 2 == 1))
 
 
+# ----------------------- India + AI startup daily guarantee -----------------------
+_INDIAN_CITY_RX = re.compile(
+    r"\b(?:bengaluru|bangalore|hyderabad|mumbai|navi mumbai|pune|chennai|new delhi|delhi ncr|delhi|"
+    r"gurgaon|gurugram|noida|greater noida|ahmedabad|jaipur|chandigarh|mohali|panchkula|indore|kochi|"
+    r"kozhikode|kolkata|surat|vadodara|lucknow|nagpur|coimbatore|trivandrum|thiruvananthapuram|"
+    r"bhubaneswar|mysuru|mysore|goa|dehradun|bhopal|visakhapatnam|vijayawada|remote \(india\))\b", re.I)
+_INDIA_SOURCES = {"gullyhire", "hiredoor", "rss:inc42", "rss:entrackr", "rss:yourstory"}
+_AI_STARTUP_RX = re.compile(
+    r"\b(?:ai|artificial intelligence|machine learning|ml|llms?|gen ?ai|generative ai|rag|agentic|nlp|"
+    r"computer vision|deep learning|data science|ai/ml|ai agents?|ai platform|ai startup)\b", re.I)
+
+
+def is_indian_startup(lead: Lead) -> bool:
+    """True when the lead is an Indian startup (Indian boards/media, .in domain, or Indian city/location)."""
+    src = (getattr(lead, "source", "") or "").strip().lower()
+    if src in _INDIA_SOURCES:
+        return True
+    dom = (getattr(lead, "domain", "") or getattr(lead, "company_domain", "") or "").strip().lower()
+    if dom.endswith(".in") or dom.endswith(".co.in"):
+        return True
+    hay = " ".join(str(x or "") for x in (
+        getattr(lead, "raw_text", ""), getattr(lead, "site_text", ""), getattr(lead, "role", ""),
+        getattr(lead, "funding_summary", ""), getattr(lead, "company", "")))
+    return bool(_INDIAN_CITY_RX.search(hay))
+
+
+def is_ai_startup(lead: Lead) -> bool:
+    """True when the company/role is AI/ML/GenAI focused (AI startup or AI intern role)."""
+    hay = " ".join(str(x or "") for x in (
+        getattr(lead, "company", ""), getattr(lead, "role", ""), getattr(lead, "raw_text", ""),
+        getattr(lead, "site_text", ""), getattr(lead, "funding_summary", ""), getattr(lead, "stack_hits", "")))
+    return bool(_AI_STARTUP_RX.search(hay))
+
+
 def candidate_priority(lead: Lead, *, funding_first: bool = True) -> tuple:
     """Pre-classification priority (higher = processed first within MAX_CANDIDATES_PER_RUN).
 
-    Odd IST days (funding-first): fresh funding news first, then hiring posts, YC last.
-    Even IST days (YC/hiring-first): YC directory and hiring posts first, funding news after.
+    Indian AI startups first, then other Indian startups (so >=3 Indian companies incl. an AI startup are
+    drafted every day), then the lane rotation: odd IST days funding news first, even days YC/hiring first.
     """
     s = (lead.source or "").strip().lower()
     fresh_funding = 1 if (is_funding_rss(lead) and lead.funded) else 0
     hiring_post = 1 if (is_job_like(s) and not is_paste_like(s)) else 0
     pitch = 1 if is_startup_cold_pitch(lead) else 0
+    india_boost = 2 if (is_indian_startup(lead) and is_ai_startup(lead)) else (1 if is_indian_startup(lead) else 0)
     if funding_first:
-        return (1 if s != "yc" else 0, fresh_funding, hiring_post,
+        return (india_boost, 1 if s != "yc" else 0, fresh_funding, hiring_post,
                 pitch, int(lead.funded or 0), 1 if lead.intern else 0, 0)
-    return (1 if (s == "yc" or hiring_post) else 0, 1 if s == "yc" else 0, hiring_post,
+    return (india_boost, 1 if (s == "yc" or hiring_post) else 0, 1 if s == "yc" else 0, hiring_post,
             fresh_funding, pitch, int(lead.funded or 0), 1 if lead.intern else 0)
 
 
@@ -1157,13 +1218,38 @@ def plan_daily_selection(leads: list[Lead], settings, *, funding_first: bool = F
     hiring_pool = sorted([l for l in best.values() if lead_slot_lane(l) == "hiring"], key=_rank, reverse=True)
     funded_pool = sorted([l for l in best.values() if lead_slot_lane(l) == "funded"], key=_rank, reverse=True)
 
-    picked_h = hiring_pool[:hiring_quota]
-    picked_f = funded_pool[:funded_quota]
-    remaining_slots = max(0, max_companies - len(picked_h) - len(picked_f))
-    leftovers = sorted(hiring_pool[hiring_quota:] + funded_pool[funded_quota:], key=_rank, reverse=True)
+    # --- daily India + AI startup guarantee: >=3 Indian startup companies (incl. >=1 AI startup) every day ---
+    india_quota = min(max(0, int(getattr(settings, "india_daily_reserved_slots", 3) or 0)), max_companies)
+    india_ai_quota = min(max(0, int(getattr(settings, "india_ai_daily_reserved_slots", 1) or 0)), india_quota)
+    india_ai_pool = sorted([l for l in best.values() if is_indian_startup(l) and is_ai_startup(l)],
+                           key=_rank, reverse=True)
+    india_pool = sorted([l for l in best.values() if is_indian_startup(l)], key=_rank, reverse=True)
+    picked_india: list[Lead] = list(india_ai_pool[:india_ai_quota])
+    used_india = {id(l) for l in picked_india}
+    for l in india_pool:
+        if len(picked_india) >= india_quota:
+            break
+        if id(l) in used_india:
+            continue
+        picked_india.append(l)
+        used_india.add(id(l))
+    india_companies = len(picked_india)
+    india_ai_companies = sum(1 for l in picked_india if is_ai_startup(l))
+
+    hiring_pool = [l for l in hiring_pool if id(l) not in used_india]
+    funded_pool = [l for l in funded_pool if id(l) not in used_india]
+    remaining_after_india = max(0, max_companies - india_companies)
+    h_quota = min(hiring_quota, remaining_after_india)
+    f_quota = min(funded_quota, max(0, remaining_after_india - h_quota))
+    picked_h = hiring_pool[:h_quota]
+    picked_f = funded_pool[:f_quota]
+    remaining_slots = max(0, max_companies - india_companies - len(picked_h) - len(picked_f))
+    leftovers = sorted(hiring_pool[h_quota:] + funded_pool[f_quota:], key=_rank, reverse=True)
     spill = leftovers[:remaining_slots]
 
-    ordered = (picked_f + picked_h + spill) if funding_first else (picked_h + picked_f + spill)
+    # India/AI picks are placed first so they are drafted before the daily cap can be reached.
+    ordered = ((picked_india + picked_f + picked_h + spill) if funding_first
+               else (picked_india + picked_h + picked_f + spill))
 
     spill_h = sum(1 for l in spill if lead_slot_lane(l) == "hiring")
     spill_f = len(spill) - spill_h
@@ -1172,8 +1258,15 @@ def plan_daily_selection(leads: list[Lead], settings, *, funding_first: bool = F
     stats = {
         "hiring_companies": h_companies,
         "funded_companies": f_companies,
+        "india_companies": india_companies,
+        "india_ai_companies": india_ai_companies,
+        "india_quota": india_quota,
+        "india_ai_quota": india_ai_quota,
+        "india_pool_available": len(india_pool),
+        "india_ai_pool_available": len(india_ai_pool),
         "hiring_drafts": min(cap, h_companies * per_company),
         "funded_drafts": min(cap, f_companies * per_company),
+        "india_drafts": min(cap, india_companies * per_company),
         "spillover": len(spill),
         "spillover_hiring": spill_h,
         "spillover_funded": spill_f,
@@ -1189,7 +1282,8 @@ def plan_daily_selection(leads: list[Lead], settings, *, funding_first: bool = F
         f"selected hiring={h_companies} companies ({h_companies * per_company} drafts), "
         f"funded={f_companies} companies ({f_companies * per_company} drafts), "
         f"spillover={len(spill)}, "
-        f"dropped_below_threshold={{hiring: {below['hiring']}, funded: {below['funded']}}}"
+        f"dropped_below_threshold={{hiring: {below['hiring']}, funded: {below['funded']}}}, "
+        f"india={india_companies} (ai={india_ai_companies})"
     )
     return ordered, stats
 

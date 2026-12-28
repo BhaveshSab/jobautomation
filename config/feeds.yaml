@@ -34,6 +34,10 @@ rss_feeds:
     url: https://yourstory.com/feed
     kind: funding
     allow_ai_startup_news: true
+  - name: Analytics India Magazine
+    url: https://analyticsindiamag.com/feed/
+    kind: funding
+    allow_ai_startup_news: true
   - name: EU-Startups
     url: https://eu-startups.com/feed/
     kind: funding
@@ -191,11 +195,14 @@ gullyhire:
   limit: 20
   max_jobs: 40
   queries:
-    - "backend"
-    - "full stack"
     - "AI"
+    - "machine learning"
+    - "generative AI"
+    - "full stack"
+    - "backend"
     - "frontend"
     - "software"
+    - "data science"
 
 # Gmail digest lane (apply_manual ONLY — stored in manual_jobs, NEVER cold-emailed, 0 credits).
 # Filters Gmail label 'job-alerts' (falling back to 'Outreach/Alerts' then sender domains when label

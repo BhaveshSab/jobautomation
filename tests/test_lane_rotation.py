@@ -26,7 +26,7 @@ def test_lane_rotation_day_odd_even_and_disabled(settings):
 
 def test_candidate_priority_flips_between_odd_and_even_days():
     yc = _lead(source="yc", domain="ycco.ai", funded=True)
-    funding = _lead(source="rss:Entrackr", domain="fundedco.ai", funded=True,
+    funding = _lead(source="rss:TechCrunch", domain="fundedco.ai", funded=True,
                     funding_summary="FundedCo raises $5M seed")
     hiring = _lead(source="himalayas", domain="hiredco.ai")
     odd = sorted([yc, hiring, funding], key=lambda l: pl.candidate_priority(l, funding_first=True), reverse=True)
@@ -38,7 +38,7 @@ def test_candidate_priority_flips_between_odd_and_even_days():
 def test_enrichment_order_even_day_prefers_yc_and_hiring(settings):
     settings.funded_daily_reserved_slots = 3
     yc = _lead(company="YcCo", source="yc", domain="ycco.ai", funded=True, score=20)
-    funding = _lead(company="FundedCo", source="rss:Entrackr", domain="fundedco.ai",
+    funding = _lead(company="FundedCo", source="rss:TechCrunch", domain="fundedco.ai",
                     funded=True, funding_tier=3, score=65)
     hiring = _lead(company="HireCo", source="himalayas", domain="hireco.ai", score=55)
     even = pl.enrichment_order([funding, hiring, yc], settings, funding_first=False)

@@ -192,13 +192,18 @@ def extract_role_title(text: str) -> str:
     if m:
         cand = _clean_line(m.group(1))
         if cand:
-            return cand[:90]
+            return _strip_leading_article(cand)[:90]
     m = _HIRING_TITLE_RE.search(t)
     if m:
         cand = _clean_line(m.group(1))
         if 2 < len(cand) <= 70:
-            return cand[:90]
+            return _strip_leading_article(cand)[:90]
     return ""
+
+
+def _strip_leading_article(s: str) -> str:
+    """'a Full Stack Intern' (from 'We are hiring a Full Stack Intern') -> 'Full Stack Intern'."""
+    return re.sub(r"^(?:a|an|the)\s+", "", (s or "").strip(), flags=re.I).strip()
 
 
 def _segments(text: str) -> list[str]:

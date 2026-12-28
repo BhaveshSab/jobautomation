@@ -15,15 +15,17 @@ GOOD = {
     "fit": "backend",
     "subject": "Double-entry ledger + Stripe (backend)",
     "body": ("Hi Ada,\n\n"
-             "Your docs mention idempotent webhook settlement for Stripe payouts, which lines up closely with my recent work.\n"
+             "Your docs mention idempotent webhook settlement for Stripe payouts, which lines up closely with my recent work. "
+             "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship. "
              "In VendorBridge I built a row-locked append-only double-entry ledger on PostgreSQL and Prisma with signed Stripe "
-             "webhook settlement and 692 automated checks. Alongside it, AssetFlow covers NestJS, Postgres, and 451 tests "
+             "webhook settlement and 692 automated checks. Alongside it, AssetFlow covers NestJS, Postgres, and 451 automated checks "
              "with a 14 s row-verified S3 restore.\n"
-             "Happy to take a scoped webhook or reconciliation task off your plate as a remote intern. "
-             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab "
-             "| Portfolio: https://bhaveshsabnani.tech\n"
-             "I can send my resume PDF over if useful.\n"
-             "Bhavesh Sabnani"),
+             "Happy to take a small, well-scoped backend task off your plate as a remote intern.\n"
+             "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n"
+             "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+             "Portfolio: https://bhaveshsabnani.tech\n"
+             "Happy to send my resume PDF if you're open to a chat.\n"
+             "Thanks,\nBhavesh Sabnani"),
     "resume_track": "backend",
 }
 

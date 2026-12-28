@@ -3,9 +3,12 @@
 # Hard truth rules: GenAI (RAG, MCP, vector DBs, agentic workflows, n8n) ONLY.
 # Present projects purely as shipped engineering work; use only the clean URLs listed below.
 # ============================================================================
+# When true, regenerate-drafts warns loudly whenever the VendorBridge repo link appears in a link.
+# Keep false: the exact repo URL https://github.com/BhaveshSab/VendorBridge-kagnus is verified.
+omit_kagnus: false
 candidate:
   name: "Bhavesh Sabnani"
-  sign_off: "Bhavesh"
+  sign_off: "Bhavesh Sabnani"
   college: "3rd-year B.Tech Electrical Engineering, Punjab Engineering College (PEC), Chandigarh (UTC+05:30)"
   links:
     - "https://github.com/BhaveshSab"
@@ -85,7 +88,7 @@ resume_facts: |
     - Cost per non-error finding is $0.00169 for the single agent.
     - 17 prompt-injection cases (153 rows) tested with 0 wrong non-refusal verdicts.
     - 118 passing tests across 3 GitHub Actions CI jobs; React front end, Redis and Docker round out the stack.
-  - Cuebolt — https://github.com/BhaveshSab/cuebolt (demo video available here: https://bhaveshsab.github.io/Cuebolt/demo/)
+  - CueBolt — https://github.com/BhaveshSab/cuebolt (demo video available here: https://bhaveshsab.github.io/Cuebolt/demo/)
     (Best for: AI agents, LLM tool use, automation, agentic workflows.)
     - TypeScript computer-use AI agent with four concurrent async loops (observe, listen, infer, execute), latest-frame backpressure and intent/UI fencing.
     - Time to first command is 929 ms p95 concurrent and 974 ms p95 sequential; 19.0% lower mean final-intent-to-action latency over 30 paired trials.
@@ -105,40 +108,47 @@ resume_facts: |
   - Full-Stack (Frontend / Backend): VendorBridge (lead) + AssetFlow
   - Frontend / React / TS UI: VendorBridge (lead, 23-route React 19 SPA) + AssetFlow (17 React.lazy views, WAI-ARIA 1.2 combobox, 128 Testing Library tests)
   - Fintech / payments / billing / ledger / transactional data: VendorBridge (lead) + AssetFlow
-  - Full-Stack + AI (hybrid): AssetFlow (lead) + AuditLens (or Cuebolt when agentic)
-  - AI / GenAI / Agent roles: Cuebolt (lead) + AuditLens
+  - Full-Stack + AI (hybrid): AssetFlow (lead) + AuditLens (or CueBolt when agentic)
+  - AI / GenAI / Agent roles: CueBolt (lead) + AuditLens
   - IoT / hardware / energy: Smart Energy Monitor (lead) + AssetFlow
   - 1-project exception: only drop to 1 project when a role is so narrow a second project adds zero signal.
 
 templates: |
   --- TEMPLATE 1: Recently Funded Startup (funding lane) ---
   Cold lane mode: funded_startup. NEVER recite a press-release line or investor list.
-  - Open with ONE concrete product/docs/GitHub/founder detail from <target_data>; mention the round casually in 2-4 words ("after the seed round", "post-seed").
-  - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to engineering problem + 2 matched projects (lead 25-35 words + second 12-20 words), DROP the Week-1 task line completely. Body 80-115 words (ceiling 125).
-  - Default (product/docs detail available): 2 matched projects + grounded humble Week-1 line ("Happy to take something scoped like <task tied to their docs> off your plate as a remote intern."). Body 95-140 words (ceiling 150).
-  - Say "remote intern" once, never "paid" on the first cold email. Offer to send the resume PDF on reply (attach_resume=false). Include GitHub links PLUS the portfolio link https://bhaveshsabnani.tech in EVERY email (never live app links like *.vercel.app or bhaveshsabnani.tech/assetflow): 3-5 distinct verified URLs = matched project GitHub link(s) + GitHub profile https://github.com/BhaveshSab + portfolio https://bhaveshsabnani.tech (+ optional GitHub Pages demo link), and always include the exact phrase "Demo video available here" next to the project link (VendorBridge's project link is its exact repo https://github.com/BhaveshSab/VendorBridge-kagnus; never the bare profile URL as a project link).
+  - NEVER summarize or explain what the company sells, builds, or does. Open sentence 1 with EITHER the specific engineering problem/failure mode relevant to their stack, a specific public technical artifact/post/stack area you want to work near, OR the exact open role you're applying for.
+  - ALWAYS include the role-aware intro line verbatim right after sentence 1: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship." where {role} is the intern role this company is MOST LIKELY to hire for from its product/stack and the role (AI, frontend, full-stack, backend, software engineering, data, mobile, DevOps) — the prompt HARD FORMAT RULES give the exact sentence for this lead; never default to backend.
+  - Mention the round casually in 2-4 words ("after the seed round", "post-seed") only when relevant.
+  - If stealth (only funding article, no product/docs detail): one short casual funding line ("Saw <Company>'s seed news last week."), pivot straight to the engineering problem + the 2 ranked projects (lead 25-35 words + second 12-20 words), and use a concise rotated closer from the prompt's closer list. Body 80-115 words (ceiling 125).
+  - Default (product/docs detail available): 2 ranked projects + one concise rotated closer from the prompt's closer list. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once, never "paid" on the first cold email. attach_resume=false: include this exact line verbatim: "Happy to send my resume PDF if you're open to a chat." (never claim a PDF is attached).
+  - Link block: label links by exact project name on their own lines (AssetFlow:, AuditLens:, VendorBridge:, CueBolt:), 2 project repos + portfolio https://bhaveshsabnani.tech (max 3 URLs total; a demo_url may add one more on CueBolt). NEVER include the GitHub profile link https://github.com/BhaveshSab and never generic "Project:" / "Second project:" labels. Demo policy: if demo_url is set emit "demo: <demo_url>", else if has_readme_demo_video is true emit "(demo in README)", else omit any demo mention. Never write "(Demo video available here)" without a URL directly after it. Never live app links (*.vercel.app, bhaveshsabnani.tech/<project>).
+  - Sign-off: exactly two lines "Thanks," then "Bhavesh Sabnani".
 
   --- TEMPLATE 2: Product Hunt / Show HN Launch (launch lane) ---
-  Cold lane mode: product_launch. Open with a specific feature/stack detail from their launch/docs inside <target_data>.
-  - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), optional humble Week-1 line when grounded.
-  - Say "remote intern" once (no "paid"). 3-5 distinct verified URLs (project GitHub link(s) + GitHub profile https://github.com/BhaveshSab + portfolio https://bhaveshsabnani.tech, optional demo page) and the exact phrase "Demo video available here". Never live app links. attach_resume=false. Body 95-140 words (ceiling 150).
+  Cold lane mode: product_launch. Open sentence 1 with a specific feature/stack/problem detail from their launch/docs inside <target_data>; never summarize the company.
+  - ALWAYS include the role-aware intro line verbatim right after sentence 1: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship." where {role} is the intern role this company is MOST LIKELY to hire for (AI, frontend, full-stack, backend, software engineering, data, mobile, DevOps); never default to backend.
+  - Default 2 ranked projects (lead 25-35 words + second 12-20 words) + one rotated closer. Body 95-140 words (ceiling 150).
+  - Say "remote intern" once (no "paid"). attach_resume=false: include exactly "Happy to send my resume PDF if you're open to a chat." Link block: project-named labels, 2 repos + portfolio https://bhaveshsabnani.tech, no GitHub profile link, demo policy (demo_url -> "demo: <url>", else "(demo in README)"). Never live app links. Sign-off "Thanks," / "Bhavesh Sabnani".
 
   --- TEMPLATE 3: Open Remote Role (open_role lane: HN Who's Hiring, ATS, job boards, Gmail job alerts) ---
-  Cold lane mode: open_role. Reference exact stack/requirements from the role post in <target_data>.
+  Cold lane mode: open_role. Reference exact stack/requirements from the role post in <target_data>; never summarize the company.
   - Match verified requirements only; stay honest about missing bonus items (never claim OpenCV/OCR/ML).
-  - Default 2 role-paired projects (lead 25-35 words + second 12-20 words), 1 humble Week-1 line if grounded.
-  - Say "remote intern" once (no "paid" unless role is a LinkedIn post rule exception — cold open_role still avoids "paid"). 3-5 distinct verified URLs (project GitHub link(s) + GitHub profile https://github.com/BhaveshSab + portfolio https://bhaveshsabnani.tech, optional demo page) and the exact phrase "Demo video available here". Never live app links.
-  - Attachment: Gmail job-alert hiring mails ALWAYS attach the tailored CV/resume PDF (attach_resume=true, body says "My CV is attached."); other cold open_role emails keep attach_resume=false. Body 95-140 words (ceiling 150).
+  - ALWAYS include the role-aware intro line verbatim right after sentence 1: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship." where {role} is the intern role this company is MOST LIKELY to hire for (AI, frontend, full-stack, backend, software engineering, data, mobile, DevOps); never default to backend.
+  - Default 2 ranked projects (lead 25-35 words + second 12-20 words), 1 rotated closer. Say "remote intern" once (no "paid"). Body 95-140 words (ceiling 150).
+  - Link block: project-named labels, 2 repos + portfolio https://bhaveshsabnani.tech, no GitHub profile link, demo policy (demo_url -> "demo: <url>", else "(demo in README)"). Never live app links. Sign-off "Thanks," / "Bhavesh Sabnani".
+  - Attachment: Gmail job-alert hiring mails ALWAYS attach the tailored CV/resume PDF (attach_resume=true, body says "My CV is attached."); other cold open_role emails keep attach_resume=false and include "Happy to send my resume PDF if you're open to a chat."
 
   --- LINKEDIN POST REPLY (linkedin_post lane) ---
-  Write from scratch per the post (never reuse cold templates). Follow section 4 of the drafting system prompt: poster type (peer builder vs crisp HR), answer EVERY screening question concretely, obey attachment/GitHub asks, attach_resume=true ALWAYS on LinkedIn hiring posts (the tailored CV PDF is attached; say "My CV is attached."), include the portfolio link https://bhaveshsabnani.tech + matched project GitHub link(s) (2-4 verified URLs), <=50 char subject with zero em-dashes and no internal project names, 80-145 words (max 160 for screening question / HR stack), companion linkedin_comment, linkedin_dm (60-100 words with portfolio + GitHub URLs) and linkedin_connect_note (<=280 chars).
+  Write from scratch per the post (never reuse cold templates). Follow section 4 of the drafting system prompt: poster type (peer builder vs crisp HR), answer EVERY screening question concretely, obey attachment/GitHub asks, attach_resume=true ALWAYS on LinkedIn hiring posts (the tailored CV PDF is attached; say "My CV is attached."), include the portfolio link https://bhaveshsabnani.tech + matched project GitHub link(s) with project-named labels (2-4 verified URLs, no GitHub profile link), <=50 char subject with zero em-dashes and no internal project names, 80-145 words (max 160 for screening question / HR stack), companion linkedin_comment, linkedin_dm and linkedin_connect_note (<=280 chars). Sign-off "Thanks," / "Bhavesh Sabnani".
 
 followup_templates: |
-  Day-4 / Day-10 follow-ups (plain text reply, 30-50 words, casual, zero guilt-tripping, zero em-dashes, ends with Bhavesh):
+  Day-4 / Day-10 follow-ups (plain text reply, 30-50 words, casual, zero guilt-tripping, zero em-dashes, ends with "Thanks," then "Bhavesh Sabnani"):
   Hi <First>,
-  Quick follow-up on my note about <specific feature/role/problem from original email>. I would still love to help with <scoped task> as a remote intern. Happy to share my resume or a short project walkthrough if useful.
-  Bhavesh
-  (Day 10 close-the-loop variant: same 30-50 word budget, polite close, wish them luck with <specific product area>, zero guilt-tripping, sign off Bhavesh.)
+  Quick follow-up on my note about <specific feature/role/problem from original email>. I'd still love to help with <scoped task> as a remote intern. Happy to share my resume or a short project walkthrough if useful.
+  Thanks,
+  Bhavesh Sabnani
+  (Day 10 close-the-loop variant: same 30-50 word budget, polite close, wish them luck with <specific product area>, zero guilt-tripping, same two-line sign-off.)
 
 routing_rules: |
   1. resume_track must be one of ai, backend, devops, frontend (used for resume routing when a PDF is attached on LinkedIn posts):
@@ -147,20 +157,20 @@ routing_rules: |
      - "devops": DevOps / SRE / cloud / platform / infra / CI-CD roles
      - "frontend": frontend / React / TypeScript UI roles
   2. NEVER mention any prior internship employer or capstone labels. Present VendorBridge purely as a shipped engineering project.
-  3. Use ONLY the verified URLs below in outreach mail (never live app links such as *.vercel.app or bhaveshsabnani.tech/<project>). The portfolio link https://bhaveshsabnani.tech MUST appear in EVERY email body. Always write "Demo video available here" next to the project/GitHub link:
-     - https://github.com/BhaveshSab/VendorBridge-kagnus (VendorBridge)
-     - https://github.com/BhaveshSab (GitHub profile; all demo videos)
-     - https://bhaveshsabnani.tech (portfolio, mandatory in every email)
-     - https://github.com/BhaveshSab/assetflow (AssetFlow)
-     - https://github.com/BhaveshSab/auditlens (AuditLens)
-     - https://github.com/BhaveshSab/cuebolt (Cuebolt)
-     - https://bhaveshsab.github.io/assetflow/demo/ (AssetFlow demo video)
-     - https://bhaveshsab.github.io/auditlens/demo/ (AuditLens demo video)
-     - https://bhaveshsab.github.io/Cuebolt/demo/ (Cuebolt demo video)
+  3. Clean link block (project-named labels, own lines, max 3 URLs total: 2 project repos + portfolio; a CueBolt demo_url may add one more). NEVER include the GitHub profile link https://github.com/BhaveshSab and never generic "Project:" / "Second project:" labels. Never live app links (*.vercel.app, bhaveshsabnani.tech/<project>):
+     - VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)
+     - AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)
+     - AuditLens: https://github.com/BhaveshSab/auditlens (demo in README)
+     - CueBolt: https://github.com/BhaveshSab/cuebolt demo: https://bhaveshsab.github.io/Cuebolt/demo/
+     - Portfolio: https://bhaveshsabnani.tech
+     Demo policy: if demo_url is set emit "demo: <demo_url>", else if has_readme_demo_video is true emit "(demo in README)", else omit any demo mention. Never write "(Demo video available here)" without a URL directly after it.
   4. Subjects: capital first letter (sentence case or Title Case, NEVER all-lowercase), no em-dashes, no exclamation marks, no fake Re:/Fwd:, no "Quick question", no "opportunity", no press-release funding amounts/investor names, and never internal project names (VendorBridge, AssetFlow, AuditLens, CueBolt, ERP) in the subject.
   5. Zero em-dashes (—) anywhere in subject or body. Plain text only (no **bold**, no HTML). No placeholders ([Insert...], {{...}}, TBD). Never mention UTC offsets. Never use banned AI filler phrases (see system prompt list). Do not use the word "LinkedIn" in cold lanes (only in linkedin_post lane).
-  6. Sign-off: end strictly with "Bhavesh" or "Bhavesh Sabnani". Greeting: "Hi <First>," when contact/poster first name is known, else "Hi team,".
-  7. Output fit="skip" (with empty subject/body) if the post/company fails the scam / paid-program / unpaid / non-software legitimacy check.
+  6. Sign-off: end strictly with "Thanks," then "Bhavesh Sabnani". Greeting: "Hi <First>," when the recipient email is not a role inbox (info@, hrd@, careers@, jobs@, team@, hello@, support@, admin@, contact@) and a first name is known; "Hi team," only for role inboxes or when no name is known.
+  7. Never summarize what the company sells, builds, or does; open with the engineering problem, a public technical artifact/stack area, or the open role. Always include the role-aware intro line verbatim: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship." with {role} chosen from what the company actually hires/builds (AI, frontend, full-stack, backend, software engineering, data, mobile, DevOps); never hard-code backend.
+  8. Closers: rotate across the 4-5 concise engineering closers; never repeat the same closer across drafts. Disable "off your plate" for non-engineering recipients (strategic accounts, sales, partnerships, marketing, HR/recruiting, legal, finance) -> ask politely for routing/forwarding; broad exec/leadership inboxes -> brief scoped pitch + "If that sits with another team, pointing me there works too."
+  9. Cold emails without an attachment include verbatim: "Happy to send my resume PDF if you're open to a chat." Never claim a PDF is attached when none is attached.
+  10. Output fit="skip" (with empty subject/body) if the post/company fails the scam / paid-program / unpaid / non-software legitimacy check.
 
 # ============================================================================
 # AUTOFILL (jobauto fill) — VERIFIED facts only. Anything not listed here is
@@ -253,7 +263,7 @@ autofill:
         - "recall@5 0.796 and $0.00169 cost per non-error finding (single-agent)"
         - "17 prompt-injection cases (153 rows) with 0 wrong non-refusal verdicts; 118 passing tests and 3 CI jobs"
       links: ["https://github.com/BhaveshSab/auditlens"]
-    - name: "Cuebolt"
+    - name: "CueBolt"
       role: "Concurrent Computer-Use Agent"
       timeline: "Dec 2026 - Present"
       stack: ["TypeScript", "Node.js", "React 19", "WebRTC", "DeepSeek", "Deepgram", ".NET 8 UI Automation"]
@@ -506,6 +516,7 @@ autofill:
       name: "CueBolt"
       url: "https://github.com/BhaveshSab/cuebolt"
       github_url: "https://github.com/BhaveshSab/cuebolt"
+      demo_url: "https://bhaveshsab.github.io/Cuebolt/demo/"
       live_url: "https://bhaveshsab.github.io/Cuebolt/demo/"
       live_url_requires_login: false
       public_overview_url: "https://bhaveshsab.github.io/Cuebolt/demo/"

@@ -133,9 +133,9 @@ SUPERO_QUESTION_ANSWERS = [
 SUPERO_GOOD_SUBJECT = "Application: Software Engineering Intern, Full-stack & AI"
 SUPERO_GOOD_BODY = (
     "Hi team,\n\n"
+    "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship.\n\n"
     "1a. What I like about Supero is that it treats the backend as the product: sign-in, tenants, roles, workflows "
-    "and deploys come ready, so the part AI writes can stay small. I also like that this role sits on the MCP "
-    "surface, which is where I already spend my time.\n\n"
+    "and deploys come ready, so the part AI writes can stay small.\n\n"
     "1b. I'm applying because the role asks for the two things I practise most: building on AI coding agents and "
     "writing tests that try to break them. The posting also says the platform is live, so the bugs I find would "
     "matter to real users.\n\n"
@@ -148,12 +148,12 @@ SUPERO_GOOD_BODY = (
     "4a. I'd bring a habit of testing the unhappy path. I'm a 3rd-year Electrical Engineering student at Punjab "
     "Engineering College, not a final-year CS or IT student, so I don't meet that requirement as written. I'm "
     "available full-time for 6 months, remote, in India time.\n\n"
-    "4b. In VendorBridge, I built a Node.js and Express 5 ERP on PostgreSQL and Prisma with a row-locked append-only "
-    "double-entry ledger, signed Stripe webhook settlement and 692 automated checks. Other projects are on my "
-    "GitHub profile: https://github.com/BhaveshSab.\n\n"
-    "4c. VendorBridge taught me to snapshot what was reviewed. Approval stores a versioned quotation snapshot, and "
-    "the PO and invoice steps re-validate live rows against it, so pricing changed after review fails with a 409.\n\n"
-    "VendorBridge repo and demo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here)\n\n"
+    "4b. In AssetFlow, I built a NestJS and PostgreSQL ERP deployed with Terraform on AWS EC2, backed by 451 "
+    "automated checks and a 14 s row-verified S3 restore. Other projects are on my portfolio.\n\n"
+    "4c. AssetFlow taught me to verify a restore row by row: the check reads every restored row back from S3 and "
+    "compares it with the database, so a partial restore fails loudly instead of passing silently.\n\n"
+    "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n\n"
+    "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n\n"
     "Portfolio: https://bhaveshsabnani.tech\n\n"
     "My CV is attached.\n\n"
     "Thanks,\nBhavesh Sabnani"
@@ -175,11 +175,10 @@ SUPERO_GOOD_ANSWERS = [
                "break under real users, and each gap becomes the team's to find and fix. A shared platform gets "
                "them right once."},
     {"question": EXPECTED_QUESTIONS[3],
-     "answer": "I'd bring a habit of testing the unhappy path. In VendorBridge, I built a Node.js and Express 5 ERP "
-               "on PostgreSQL and Prisma with a row-locked append-only double-entry ledger, signed Stripe webhook "
-               "settlement and 692 automated checks. VendorBridge taught me that a ledger invariant belongs in the "
-               "database: two managers could approve the same request at once, so the decision is a row lock plus a "
-               "status-guarded update."},
+     "answer": "I'd bring a habit of testing the unhappy path. In AssetFlow, I built a NestJS and PostgreSQL ERP "
+               "deployed with Terraform on AWS EC2, backed by 451 automated checks and a 14 s row-verified S3 "
+               "restore. AssetFlow taught me to verify a restore row by row: the check reads every restored row "
+               "back from S3 and compares it with the database, so a partial restore fails loudly."},
 ]
 
 
@@ -376,7 +375,9 @@ def test_draft_rejects_too_short_question_answer(settings, db):
     assert "too short" in str(ei.value) and "question 1" in str(ei.value)
 
 
-def test_draft_rejects_cold_pitch_phrases_on_application(settings, db):
+def test_draft_strips_cold_pitch_phrases_on_application(settings, db):
+    """Cold-pitch lines the model slips into an application are rewritten out deterministically, and the
+    canonical 'My CV is attached.' line replaces them (the drafter no longer crashes on them)."""
     from jobautomation import pipeline as pl
 
     lead = _supero_lead()
@@ -384,21 +385,26 @@ def test_draft_rejects_cold_pitch_phrases_on_application(settings, db):
                    "I can send over my resume PDF if you are open to a chat."):
         body = SUPERO_ANSWER_BODY.replace("I would welcome the chance to build reference apps on Supero and write "
                                           "adversarial integration tests for it.", phrase)
-        with pytest.raises(pl.DraftValidationError) as ei:
-            pl._draft_for_lead(lead, settings, db, _FakeQuestionGemini(body=body),
-                               {"resume_facts": "", "templates": "", "routing_rules": ""})
-        assert "direct application" in str(ei.value)
+        out = pl._draft_for_lead(lead, settings, db, _FakeQuestionGemini(body=body),
+                                 {"resume_facts": "", "templates": "", "routing_rules": ""})
+        assert out.attach_resume is True
+        assert "off your plate" not in out.body
+        assert "open to a chat" not in out.body
+        assert "My CV is attached." in out.body
+        assert out.body.rstrip().endswith("Thanks,\nBhavesh Sabnani")
+        # the legacy unnumbered body still stays behind the review gate (hard shared-linter errors)
+        assert out.review_blocked is True
 
 
 def test_validate_draft_allows_longer_body_when_questions_are_posted():
     from jobautomation import pipeline as pl
 
-    words = len(SUPERO_ANSWER_BODY.split())
+    words = len(SUPERO_GOOD_BODY.split())
     assert 200 <= words <= 340
-    parsed = {"fit": "backend", "subject": "Application: Software Engineering Intern (India)", "body": SUPERO_ANSWER_BODY,
+    parsed = {"fit": "backend", "subject": SUPERO_GOOD_SUBJECT, "body": SUPERO_GOOD_BODY,
               "resume_track": "backend"}
     out = pl.validate_draft(dict(parsed), questions=EXPECTED_QUESTIONS, subject_max=80)
-    assert out["subject"] == "Application: Software Engineering Intern (India)"
+    assert out["subject"] == SUPERO_GOOD_SUBJECT
     with pytest.raises(pl.DraftValidationError):
         pl.validate_draft(dict(parsed))  # without the question allowance the same body exceeds 160 words
 

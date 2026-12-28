@@ -7,13 +7,15 @@ GOOD = {
     "fit": "backend",
     "subject": "Remote Backend Intern | pg ledger",
     "body": ("Hi Ada,\n\n"
-             "Your changelog mentions idempotent ledger retries for billing events, which is close to what I have built.\n"
+             "Duplicate webhook retries on billing events can double-credit an invoice, which is close to what I have built. "
+             "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship. "
              "In VendorBridge I built an append-only double-entry AP ledger on PostgreSQL and Prisma with row locks, "
-             "signed Stripe webhooks, and 692 automated checks. I also built AssetFlow in NestJS with a 14 s row-verified S3 restore. "
-             "AssetFlow: https://github.com/BhaveshSab/assetflow (Demo video available here) | GitHub: https://github.com/BhaveshSab "
-             "| Portfolio: https://bhaveshsabnani.tech\n\n"
-             "Happy to take a scoped ledger or migration task off your plate as a remote intern. "
-             "Want me to send my resume PDF over?\n\nBhavesh"),
+             "signed Stripe webhooks, and 692 automated checks. I also built AssetFlow in NestJS with a 14 s row-verified S3 restore.\n\n"
+             "Happy to send my resume PDF if you're open to a chat.\n\n"
+             "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+             "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n"
+             "Portfolio: https://bhaveshsabnani.tech\n\n"
+             "Thanks,\nBhavesh Sabnani"),
     "matched_project": "VendorBridge",
     "resume_track": "backend",
     "one_line_hook": "ledger",
@@ -41,12 +43,11 @@ def test_placeholder_detection():
 
 
 def test_vendor_bridge_repo_url_is_allowed_but_kagnus_elsewhere_is_banned():
-    body = GOOD["body"].replace("AssetFlow: https://github.com/BhaveshSab/assetflow",
-                                "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus")
+    body = GOOD["body"]
     assert "https://github.com/BhaveshSab/VendorBridge-kagnus" in body
     assert contains_banned_phrase(body) is None
     out = validate_draft(dict(GOOD, body=body))
-    assert out["body"].endswith("Bhavesh")
+    assert out["body"].endswith("Bhavesh Sabnani")
     # the company word anywhere outside the exact repo URL is still rejected
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=body + "\nI interned at Kagnus."))
@@ -81,9 +82,10 @@ def test_validate_rejects_filler():
 
 
 def test_validate_rejects_missing_signoff():
-    bad = dict(GOOD, body=GOOD["body"].replace("Bhavesh", "B."))
     with pytest.raises(DraftValidationError):
-        validate_draft(bad)
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("Thanks,\nBhavesh Sabnani", "Bhavesh")))
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("Thanks,\nBhavesh Sabnani", "Bhavesh Sabnani")))
 
 
 def test_validate_draft_supports_all_four_tracks():
@@ -158,7 +160,7 @@ def test_validate_draft_accepts_clean_filled_body():
     body = GOOD["body"]
     out = validate_draft({"fit": "backend", "subject": "Backend intern: Postgres ledger", "body": body,
                           "resume_track": "backend", "matched_project": "VendorBridge"})
-    assert out["resume_track"] == "backend" and out["body"].endswith("Bhavesh")
+    assert out["resume_track"] == "backend" and out["body"].endswith("Bhavesh Sabnani")
 
 
 def test_profile_and_prompt_never_mention_kagnus():
@@ -171,6 +173,7 @@ def test_profile_and_prompt_never_mention_kagnus():
     repo = "https://github.com/BhaveshSab/VendorBridge-kagnus"
     assert repo in prof_text
     masked = re.sub(r"https?://(?:www\.)?github\.com/BhaveshSab/VendorBridge-kagnus/?", " ", prof_text, flags=re.I)
+    masked = masked.replace("omit_kagnus", "omit_vendor_repo")  # config flag name required by the spec
     assert "kagnus" not in masked.lower()
     assert "internship capstone" not in masked.lower()
     assert "vendor-bridge-kagnus.vercel.app" not in masked.lower()
@@ -187,39 +190,54 @@ def test_validate_rejects_kagnus_emdash_and_bad_urls():
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://a.com")))
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | GitHub: https://github.com/BhaveshSab", "")))  # only 2 URLs
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)\n", "")))  # only 2 URLs
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://github.com/BhaveshSab")))  # duplicate URL
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://github.com/BhaveshSab/VendorBridge-kagnus")))  # duplicate URL
     with pytest.raises(DraftValidationError):
         validate_draft(dict(GOOD, body=GOOD["body"].replace("https://github.com/BhaveshSab/assetflow", "https://bhaveshsabnani.tech/assetflow")))  # live app subpage banned
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(GOOD, body=GOOD["body"].replace("(Demo video available here)", "")))  # missing demo-video phrase
+        validate_draft(dict(GOOD, body=GOOD["body"] + "\nGitHub: https://github.com/BhaveshSab"))  # GitHub profile link dropped
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship. ", "")))  # missing intro line
+    with pytest.raises(DraftValidationError):
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("Happy to send my resume PDF if you're open to a chat.", "")), attach_resume=False)  # cold resume-share line required
 
+def test_postprocess_body_builds_clean_project_named_link_block():
+    from jobautomation.draft_rules import postprocess_body, RESUME_SHARE_LINE, has_valid_intro, intro_line
+    from jobautomation.models import Lead
+    from jobautomation.profile import load_profile
+    from jobautomation.project_ranker import rank_projects
 
-def test_ensure_required_links_adds_missing_portfolio_and_profile_without_duplicates():
-    from jobautomation.pipeline import _ensure_required_links
-
-    body = ("Hi team,\n\n"
-            "In VendorBridge I built an Express 5 and PostgreSQL ledger with 692 automated checks.\n"
-            "Repo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here)\n\n"
-            "My CV is attached.\n\n"
-            "Thanks,\nBhavesh Sabnani")
-    out = _ensure_required_links(body)
+    prof = load_profile()
+    ranked = rank_projects(profile=prof, company="Goldbelly", role="Order state + payment webhooks (intern)",
+                           subject="Order state + payment webhooks (intern)", jd_text="payments webhooks order state")
+    assert [r.name for r in ranked] == ["VendorBridge", "AssetFlow"]
+    lead = Lead(company="Goldbelly", domain="goldbelly.com", role="Order state + payment webhooks (intern)",
+                contact_name="Joe Ariel", contact_first="Joe", contact_role="CEO", contact_email="joe@goldbelly.com")
+    raw = ("Hi Joe,\n\n"
+           "Goldbelly sells gift cards, monthly subscriptions and limited drops. "
+           "In AssetFlow I built a NestJS ERP with 451 automated checks. "
+           "Second, VendorBridge: I built a ledger with 692 automated checks.\n"
+           "Project: https://github.com/BhaveshSab/assetflow (Demo video available here)\n"
+           "GitHub: https://github.com/BhaveshSab\n"
+           "Portfolio: https://bhaveshsabnani.tech\n\n"
+           "Happy to take something scoped like webhooks off your plate as a remote intern.\n\n"
+           "Bhavesh")
+    out, info = postprocess_body(raw, lead=lead, profile=prof, ranked=ranked, attach_resume=False,
+                                 is_linkedin=False, is_application=False, closer_idx=0, closer_history=())
+    assert "Goldbelly sells gift cards" not in out
+    assert has_valid_intro(out)
+    # no backend/AI signal on this lead -> neutral software engineering intro (never hard-coded backend)
+    assert intro_line("software") in out
+    assert "https://github.com/BhaveshSab\n" not in out and "GitHub: https://github.com/BhaveshSab" not in out
+    assert "Project:" not in out and "Second," not in out
+    assert "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)" in out
+    assert "AssetFlow: https://github.com/BhaveshSab/assetflow (demo in README)" in out
     assert "Portfolio: https://bhaveshsabnani.tech" in out
-    assert "GitHub: https://github.com/BhaveshSab" in out
-    assert out.count("https://github.com/BhaveshSab\n") == 1          # profile line added once
-    assert out.count("https://bhaveshsabnani.tech") == 1
+    assert RESUME_SHARE_LINE in out
+    assert "off your plate" not in out  # CEO (broad exec) gets routing CTA
+    assert "pointing me there works too" in out
     assert out.endswith("Thanks,\nBhavesh Sabnani")
-    assert out.index("Portfolio: https://bhaveshsabnani.tech") < out.index("My CV is attached.")
-    # a body that already has both mandatory links is untouched
-    assert _ensure_required_links(out) == out
-    # a body with the GitHub Pages demo link already counts as a GitHub link (only the portfolio line is added)
-    body2 = body.replace("https://github.com/BhaveshSab/VendorBridge-kagnus",
-                         "https://bhaveshsab.github.io/assetflow/demo/")
-    out2 = _ensure_required_links(body2)
-    assert "GitHub: https://github.com/BhaveshSab" not in out2
-    assert "Portfolio: https://bhaveshsabnani.tech" in out2
-
 
 def test_scrub_banned_fluff_neutralizes_shared_fluff_phrases():
     from jobautomation.pipeline import _scrub_banned_fluff
@@ -237,7 +255,7 @@ def test_scrub_banned_fluff_neutralizes_shared_fluff_phrases():
 
 def test_validate_draft_requires_portfolio_link_in_every_email():
     with pytest.raises(DraftValidationError) as ei:
-        validate_draft(dict(GOOD, body=GOOD["body"].replace(" | Portfolio: https://bhaveshsabnani.tech", "")))
+        validate_draft(dict(GOOD, body=GOOD["body"].replace("\nPortfolio: https://bhaveshsabnani.tech", "")))
     assert "portfolio" in str(ei.value).lower()
     # the canonical portfolio link is accepted (3 verified URLs: repo + GitHub profile + portfolio)
     out = validate_draft(dict(GOOD))
@@ -249,14 +267,15 @@ def test_validate_draft_requires_portfolio_link_in_every_email():
 
 def test_validate_draft_linkedin_requires_portfolio_link():
     body = ("Hi Krish,\n\n"
-            "Your post about a backend intern who can own Node.js and PostgreSQL services caught my attention.\n"
+            "Your post about a backend intern who can own Node.js and PostgreSQL services caught my attention. "
             "In VendorBridge I built an Express 5 and PostgreSQL accounts-payable ERP with a row-locked append-only "
-            "double-entry ledger, signed Stripe webhook settlement and 692 automated checks.\n"
-            "In AssetFlow I built a NestJS and PostgreSQL asset ERP with 451 automated checks and a 14 s row-verified S3 restore.\n"
-            "Repo: https://github.com/BhaveshSab/VendorBridge-kagnus (Demo video available here) | "
-            "Portfolio: https://bhaveshsabnani.tech\n"
-            "My CV is attached.\n\nBhavesh Sabnani")
+            "double-entry ledger, signed Stripe webhook settlement and 692 automated checks. "
+            "In AssetFlow I built a NestJS and PostgreSQL asset ERP with 451 automated checks and a 14 s row-verified S3 restore.\n\n"
+            "My CV is attached.\n\n"
+            "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)\n"
+            "Portfolio: https://bhaveshsabnani.tech\n\n"
+            "Thanks,\nBhavesh Sabnani")
     p = {"fit": "backend", "subject": "Backend Intern | Node, Postgres (Bhavesh)", "body": body, "resume_track": "backend"}
     assert validate_draft(dict(p), is_linkedin=True)["resume_track"] == "backend"
     with pytest.raises(DraftValidationError):
-        validate_draft(dict(p, body=body.replace("Portfolio: https://bhaveshsabnani.tech", "")), is_linkedin=True)  # 1 URL + no portfolio
+        validate_draft(dict(p, body=body.replace("Portfolio: https://bhaveshsabnani.tech\n", "")), is_linkedin=True)  # 1 URL + no portfolio

@@ -10,6 +10,7 @@ Setup (one-time, ~5 min, you do it in your browser):
 from __future__ import annotations
 
 import base64
+import email
 import json
 import logging
 import mimetypes
@@ -260,6 +261,188 @@ def delete_draft(settings, draft_id: str) -> bool:
     if r.status_code == 404:
         return False
     raise RuntimeError(f"Gmail draft delete failed HTTP {r.status_code}: {r.text[:200]}")
+
+
+class DraftNotFound(RuntimeError):
+    """Raised when Gmail returns 404 for a saved draft id (caller creates a replacement draft)."""
+
+
+def _decode_raw(raw_b64: str) -> bytes:
+    pad = "=" * (-len(raw_b64 or "") % 4)
+    return base64.urlsafe_b64decode((raw_b64 or "") + pad)
+
+
+def get_draft(settings, draft_id: str) -> dict | None:
+    """Fetch a Gmail draft (full format). Returns None on 404."""
+    did = (draft_id or "").strip()
+    if not did:
+        return None
+    token = _access_token(settings)
+    import requests
+    r = requests.get(f"{API}/drafts/{did}", headers={"Authorization": f"Bearer {token}"},
+                     params={"format": "full"}, timeout=30)
+    if r.status_code == 404:
+        return None
+    if r.status_code != 200:
+        raise RuntimeError(f"Gmail draft fetch failed HTTP {r.status_code}: {r.text[:200]}")
+    return r.json() or {}
+
+
+def extract_attachments(draft_obj: dict | None) -> list[dict]:
+    """Attachment list [{filename, size, mimeType, attachmentId}] from a drafts.get payload (or a simplified mock)."""
+    if not draft_obj:
+        return []
+    if isinstance(draft_obj.get("attachments"), list):
+        out = []
+        for a in draft_obj["attachments"]:
+            if not isinstance(a, dict):
+                continue
+            out.append({"filename": str(a.get("filename") or a.get("name") or "attachment.pdf"),
+                        "size": int(a.get("size") or 0),
+                        "mimeType": str(a.get("mimeType") or a.get("mime_type") or "application/pdf"),
+                        "attachmentId": str(a.get("attachmentId") or "")})
+        return out
+    msg = draft_obj.get("message") or {}
+    payload = msg.get("payload") or {}
+    out: list[dict] = []
+
+    def walk(part: dict) -> None:
+        if not isinstance(part, dict):
+            return
+        fn = str(part.get("filename") or "")
+        body = part.get("body") or {}
+        if fn:
+            size = body.get("size")
+            out.append({"filename": fn, "size": int(size or 0),
+                        "mimeType": str(part.get("mimeType") or "application/pdf"),
+                        "attachmentId": str(body.get("attachmentId") or "")})
+        for sub in part.get("parts") or []:
+            walk(sub)
+
+    walk(payload)
+    return out
+
+
+def draft_attachments(settings, draft_id: str) -> list[dict]:
+    """Attachment list for a saved Gmail draft ([] when the draft is missing)."""
+    try:
+        return extract_attachments(get_draft(settings, draft_id))
+    except DraftNotFound:
+        return []
+
+
+def create_draft(settings, *, to_addr: str, subject: str, body: str, attachment_path: str | None = None,
+                 thread_id: str = "") -> dict:
+    """Create a Gmail draft unconditionally (never sends, regardless of SEND_MODE)."""
+    if not (to_addr or "").strip():
+        raise ValueError("refusing to create a Gmail draft without a recipient (To:) address")
+    token = _access_token(settings)
+    sender_email = _own_email(token) if getattr(settings, "sender_display_name", "") else ""
+    msg = _build_mime(to_addr, subject, body, attachment_path, sender_email=sender_email,
+                      display_name=getattr(settings, "sender_display_name", ""))
+    message_obj: dict = {"raw": _raw(msg)}
+    if thread_id:
+        message_obj["threadId"] = thread_id
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    import requests
+    r = requests.post(f"{API}/drafts", headers=headers, json={"message": message_obj}, timeout=30)
+    if r.status_code == 404 and thread_id:
+        # stale/deleted thread id: create a fresh standalone draft instead of failing
+        message_obj = {"raw": _raw(msg)}
+        r = requests.post(f"{API}/drafts", headers=headers, json={"message": message_obj}, timeout=30)
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Gmail draft create failed HTTP {r.status_code}: {r.text[:200]}")
+    data = r.json() or {}
+    return {"mode": "draft", "id": data.get("id"),
+            "message_id": (data.get("message") or {}).get("id"),
+            "threadId": (data.get("message") or {}).get("threadId")}
+
+
+def update_draft(settings, draft_id: str, *, subject: str, body: str, to_addr: str = "",
+                 attachment_path: str | None = None) -> dict:
+    """Update an existing Gmail draft IN PLACE via users.drafts.update, preserving its attachments.
+
+    The existing raw MIME message is fetched and its attachment parts are copied byte-for-byte into the rebuilt
+    message, so updating the body/subject never wipes an attached PDF. Raises DraftNotFound on 404.
+    """
+    did = (draft_id or "").strip()
+    if not did:
+        raise DraftNotFound("empty draft id")
+    token = _access_token(settings)
+    headers = {"Authorization": f"Bearer {token}"}
+    import requests
+    r = requests.get(f"{API}/drafts/{did}", headers=headers, params={"format": "full"}, timeout=30)
+    if r.status_code == 404:
+        raise DraftNotFound(f"Gmail draft {did} not found")
+    if r.status_code != 200:
+        raise RuntimeError(f"Gmail draft fetch failed HTTP {r.status_code}: {r.text[:200]}")
+    draft_obj = r.json() or {}
+    msg_meta = draft_obj.get("message") or {}
+    mid = str(msg_meta.get("id") or "")
+    thread_id = str(msg_meta.get("threadId") or "")
+    attachments: list[tuple[bytes, str, str, str]] = []  # (payload, maintype, subtype, filename)
+    orig_from = orig_to = ""
+    if mid:
+        mr = requests.get(f"{API}/messages/{mid}", headers=headers, params={"format": "raw"}, timeout=30)
+        if mr.status_code != 200:
+            raise RuntimeError(f"Gmail message raw fetch failed HTTP {mr.status_code}: {mr.text[:200]}")
+        raw = str((mr.json() or {}).get("raw") or "")
+        if not raw:
+            raise RuntimeError("Gmail message raw payload was empty — cannot preserve attachments safely")
+        orig = email.message_from_bytes(_decode_raw(raw))
+        orig_from = str(orig.get("From") or "")
+        orig_to = str(orig.get("To") or "")
+        for part in orig.walk():
+            if part.is_multipart():
+                continue
+            fn = part.get_filename()
+            disp = (part.get_content_disposition() or "").lower()
+            if fn and (disp == "attachment" or disp == "inline" or part.get_content_maintype() != "text"):
+                payload = part.get_payload(decode=True)
+                if payload is None:
+                    continue
+                ctype = part.get_content_type() or "application/octet-stream"
+                maintype, _, subtype = ctype.partition("/")
+                attachments.append((payload, maintype or "application", subtype or "octet-stream", fn))
+    elif attachment_path:
+        p = _expand(attachment_path)
+        if p.exists():
+            ctype, _ = mimetypes.guess_type(p.name)
+            maintype, subtype = (ctype.split("/", 1) if ctype else ("application", "octet-stream"))
+            attachments.append((p.read_bytes(), maintype, subtype, p.name))
+
+    new_msg = MIMEMultipart()
+    if orig_from:
+        new_msg["From"] = orig_from
+    elif getattr(settings, "sender_display_name", ""):
+        own = _own_email(token)
+        if own:
+            new_msg["From"] = formataddr((settings.sender_display_name.strip(), own))
+    recipient = (to_addr or orig_to or "").strip()
+    if recipient:
+        new_msg["To"] = recipient
+    new_msg["Subject"] = subject
+    new_msg.attach(MIMEText(body, "plain", "utf-8"))
+    for payload, maintype, subtype, fn in attachments:
+        part = MIMEBase(maintype, subtype)
+        part.set_payload(payload)
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", "attachment", filename=fn)
+        new_msg.attach(part)
+    message_obj: dict = {"raw": _raw(new_msg)}
+    if thread_id:
+        message_obj["threadId"] = thread_id
+    ur = requests.put(f"{API}/drafts/{did}", headers={**headers, "Content-Type": "application/json"},
+                      json={"message": message_obj}, timeout=30)
+    if ur.status_code == 404:
+        raise DraftNotFound(f"Gmail draft {did} not found on update")
+    if ur.status_code not in (200, 201):
+        raise RuntimeError(f"Gmail draft update failed HTTP {ur.status_code}: {ur.text[:200]}")
+    data = ur.json() or {}
+    return {"mode": "draft", "id": data.get("id") or did,
+            "message_id": (data.get("message") or {}).get("id") or mid,
+            "threadId": (data.get("message") or {}).get("threadId") or thread_id,
+            "attachments": [{"filename": fn, "size": len(payload)} for payload, _mt, _st, fn in attachments]}
 
 
 def _headers_dict(payload: dict) -> dict[str, str]:

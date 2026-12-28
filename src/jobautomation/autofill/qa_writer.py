@@ -31,7 +31,11 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from .. import question_parser, role_matcher
+from .. import question_parser, role_matcher, project_ranker
+from ..draft_rules import (
+    INTRO_TEMPLATE, INTRO_RX, RESUME_SHARE_LINE, has_valid_intro, is_role_inbox, recipient_kind,
+    is_company_summary_opener, extract_closer, first_name_from_email,
+)
 
 log = logging.getLogger("jobauto.autofill.qa_writer")
 
@@ -876,12 +880,21 @@ def email_envelope_block(*, role_title: str = "", greeting: str = "", company: s
     if eligibility_note:
         lines.append(f"- Eligibility flag (state plainly, verbatim): {eligibility_note}")
     if featured_project and github_url:
-        lines.append(f'- Link line: "{featured_project} repo and demo: {github_url}" (the exact repo URL; never the bare profile URL).')
-    lines.append('- Portfolio line: include the portfolio link https://bhaveshsabnani.tech in the body (mandatory in every email).')
+        lines.append(
+            f'- Link block (own lines, project-named labels, NO GitHub profile link): "{featured_project}: {github_url}"'
+            ' (append " demo: <demo_url>" only when profile.yaml sets demo_url, else " (demo in README)" when '
+            'has_readme_demo_video is true, else no demo mention).')
+    lines.append(f'- Portfolio line: "Portfolio: https://bhaveshsabnani.tech" on its own short line (max 3 URLs total: '
+                 '2 project repos + portfolio; a demo_url may add one more on CueBolt).')
+    lines.append('- Opening: never summarize what the company sells/builds/does. After sentence 1 include the role-aware '
+                 'intro line verbatim: "' + INTRO_TEMPLATE + '" where {role} is the intern role this company is MOST '
+                 'LIKELY to hire for from its product/stack and the role (AI, frontend, full-stack, backend, software '
+                 'engineering, data, mobile, DevOps) — never default to backend.')
     if attach_resume is True:
         lines.append('- CV line: include exactly "My CV is attached." (the CV really is attached to this email).')
     elif attach_resume is False:
-        lines.append('- Do NOT claim any CV/resume is attached (none is attached); offer it on reply instead.')
+        lines.append('- Do NOT claim any CV/resume is attached (none is attached); include exactly '
+                     f'"{RESUME_SHARE_LINE}"')
     if docs_warning:
         lines.append(f"- Docs check: {docs_warning}")
     lines.append("- Sign-off: end the email with exactly:\nThanks,\nBhavesh Sabnani")
@@ -902,6 +915,10 @@ NEW_SHARED_CODES = {
     "CROSS_PROJECT_LINK_MISMATCH", "MISSING_SIGN_OFF", "SUBJECT_TITLE_TRUNCATED",
     "MISSED_JD_ADVANTAGE", "HOMEPAGE_PARAPHRASE", "ELIGIBILITY_GAP_UNADDRESSED",
     "FALSE_ATTACHMENT_CLAIM", "MISSING_ATTACHMENT_CLAIM", "DOCS_NOT_READ_NOTICE",
+    "COMPANY_SUMMARY_OPENER", "MISSING_INTRO_LINE", "SUBJECT_PROJECT_ORDER_MISMATCH",
+    "DANGLING_DEMO_TEXT", "REDUNDANT_PROFILE_LINK", "GENERIC_GREETING_WHEN_NAMED",
+    "WRONG_RECIPIENT_CTA", "REPEATED_CLOSER", "SUSPECT_ATTACHMENT_PDF",
+    "NEEDS_HUMAN_REVIEW", "MISSING_RESUME_OFFER", "ORPHAN_ORDINAL_LABEL",
 }
 
 
@@ -1179,8 +1196,27 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
             f"spelled-out number {item['phrase']!r} — use digits ({item['value']})")
 
     # ---- 3. AI clichés (stem/inflection aware) ----
+    company_name = str((email_meta or {}).get("company") or "").strip()
+    company_spans: list[tuple[int, int]] = []
+    if company_name and len(company_name) >= 3:
+        company_spans = [(cm.start(), cm.end()) for cm in re.finditer(re.escape(company_name), t, re.I)]
+
+    def _in_proper_noun(m: "re.Match") -> bool:
+        """Skip cliché words that are part of a proper name, e.g. 'Dynamic' in 'Nixon Dynamic Solutions'."""
+        if any(a <= m.start() and m.end() <= b for a, b in company_spans):
+            return True
+        if not m.group(0)[:1].isupper():
+            return False
+        before = t[:m.start()].rstrip()
+        after = t[m.end():].lstrip()
+        mb = re.search(r"([A-Z][\w&.'-]*)\s+$", before)
+        ma = re.match(r"([A-Z][\w&.'-]*)\b", after)
+        return bool(mb and ma)
+
     for word, rx in _CLICHE_PATTERNS:
         for m in rx.finditer(t):
+            if _in_proper_noun(m):
+                continue
             add("AI_CLICHE", "hard", m.span(), f"banned AI cliché: {m.group(0)!r} ({word})")
 
     # ---- 4. manifesto & throat-clearing openers ----
@@ -1277,6 +1313,8 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 sent_projects = _projects_in_text(_sent_at(m.start()), facts)
                 if sent_projects and pname not in sent_projects:
                     continue  # this sentence is about another project
+                if not sent_projects and _tok(fc) in jd_tech_tokens:
+                    continue  # the employer's own stack mentioned as context, not a claim about a candidate project
                 if sent_projects and any(
                         not any(fc.lower() == f2.strip().lower() for f2 in facts.forbidden(q))
                         for q in sent_projects if q != pname):
@@ -1439,17 +1477,137 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 f"link {u!r} belongs to {proj}, but the text is about {', '.join(referenced)}")
 
     # email envelope: subject must keep the exact role title; body must end with the sign-off
+    email_kind = str((email_meta or {}).get("kind") or "") if email_meta is not None else ""
+    body_lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     if mode == "email":
         role_title = str((email_meta or {}).get("role_title") or "")
-        if subject and role_title:
+        role_is_placeholder = bool(re.search(r"\((?:post|role|job|linkedin)\)\s*$", role_title, re.I)
+                                    or re.search(r"hiring now|cold internship pitch|remote internship \(post\)",
+                                                 role_title, re.I))
+        # exact-role-title subject rule applies to posted-role application emails only (cold subjects carry the hook)
+        if subject and role_title and not role_is_placeholder and (
+                email_kind == "application" or re.match(r"(?i)^\s*application\s*:", subject)):
             subj_core = re.sub(r"(?i)^\s*application\s*:\s*", "", subject).strip()
             if re.sub(r"\s+", " ", role_title).strip().lower() not in re.sub(r"\s+", " ", subj_core).lower():
                 add("SUBJECT_TITLE_TRUNCATED", "hard", (0, len(t)),
                     f"subject {subject!r} does not contain the exact role title {role_title!r} — use 'Application: {role_title}'")
-        body_lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-        if not body_lines or body_lines[-1] not in ("Bhavesh", "Bhavesh Sabnani"):
+        if len(body_lines) < 2 or body_lines[-1] != "Bhavesh Sabnani" or body_lines[-2] != "Thanks,":
             add("MISSING_SIGN_OFF", "hard", (0, len(t)),
-                "email must end with the sign-off 'Thanks,' then 'Bhavesh Sabnani' on the last line")
+                "email must end with the exact two-line sign-off 'Thanks,' then 'Bhavesh Sabnani' on the last line "
+                "(bare 'Bhavesh' or missing 'Thanks,' is rejected)")
+
+        # ---- new opening / intro rules (cold + application emails; LinkedIn post replies keep their own rules) ----
+        if email_kind != "linkedin":
+            if not has_valid_intro(t):
+                add("MISSING_INTRO_LINE", "hard", (0, len(t)),
+                    f"missing mandatory role-aware intro line verbatim: {INTRO_TEMPLATE!r} (e.g. remote AI / frontend / "
+                    f"full-stack / backend / software engineering internship)")
+            no_intro = INTRO_RX.sub(" ", t)
+            cand_lines = [ln.strip() for ln in no_intro.splitlines() if ln.strip()]
+            if cand_lines and re.match(r"^(hi|hello|dear|hey|greetings)\b", cand_lines[0], re.I):
+                cand_lines = cand_lines[1:]
+            first_content = ""
+            for ln in cand_lines:
+                if re.match(r"^\s*\d{1,2}[a-z]?[.)]\s", ln):
+                    continue
+                first_content = _first_sentence(ln)
+                break
+            if first_content and is_company_summary_opener(
+                    first_content, company=str((email_meta or {}).get("company") or ""),
+                    company_text=company_text or ""):
+                pos = max(0, t.find(first_content))
+                add("COMPANY_SUMMARY_OPENER", "hard", (pos, pos + len(first_content)),
+                    f"opening sentence summarizes what the company sells/builds/does ({first_content[:90]!r}) — open with "
+                    "the engineering problem, a public technical artifact, or the open role instead")
+            if attach_resume is False and RESUME_SHARE_LINE not in t:
+                add("MISSING_RESUME_OFFER", "warn", (0, len(t)),
+                    f"cold email should include the resume-share line verbatim: {RESUME_SHARE_LINE!r}")
+
+        # ---- orphan "Second, <Project>:" without "First," ----
+        if not re.search(r"(?i)\bFirst\s*[,:]", t):
+            for m in re.finditer(r"(?i)\bSecond,\s*(?:AssetFlow|VendorBridge|AuditLens|CueBolt)\b", t):
+                add("ORPHAN_ORDINAL_LABEL", "style", m.span(),
+                    "orphan 'Second, <Project>:' without a matching 'First,' — use two plain bullets or short paragraphs")
+
+        # ---- dangling demo text ----
+        for m in re.finditer(r"demo video available here\b", t, re.I):
+            tail = t[m.end():m.end() + 140].lstrip()
+            if not re.match(r"^[:\-]?\s*\)?\s*\(?\s*https?://", tail):
+                add("DANGLING_DEMO_TEXT", "hard", m.span(),
+                    "demo text without a URL directly after it — emit 'demo: <demo_url>' or '(demo in README)' or omit it")
+
+        # ---- clean project-named link block: no GitHub profile link, no generic Project: labels ----
+        for m in re.finditer(r"(?im)^\s*(?:[-*\u2022]\s*)?(?:\*\*)?(?:project|second project|first project)\s*(?:\*\*)?\s*:", t):
+            add("REDUNDANT_PROFILE_LINK", "hard", m.span(),
+                "generic 'Project:' / 'Second project:' label — label links by exact project name "
+                "(AssetFlow:, AuditLens:, VendorBridge:, CueBolt:)")
+        for m in re.finditer(r"https?://(?:www\.)?github\.com/BhaveshSab(?![A-Za-z0-9/_\-])", t, re.I):
+            add("REDUNDANT_PROFILE_LINK", "hard", m.span(),
+                "drop the GitHub profile link (https://github.com/BhaveshSab) — the specific project repo URLs are enough")
+
+        # ---- greeting when a named recipient is in a non-role inbox ----
+        recipient_email = str((email_meta or {}).get("recipient_email") or "")
+        if recipient_email and not is_role_inbox(recipient_email) and body_lines:
+            expected = str((email_meta or {}).get("recipient_first") or "") or first_name_from_email(recipient_email)
+            first_line = body_lines[0]
+            m_gen = re.match(r"^\s*(?:hi|hello|dear|hey)\s+(team|there|all|hiring(?:\s+team|\s+manager)?|"
+                             r"recruiting(?:\s+team)?)\b", first_line, re.I)
+            if m_gen and expected:
+                add("GENERIC_GREETING_WHEN_NAMED", "hard", (0, len(first_line)),
+                    f"greeting {first_line!r} is generic for named recipient {recipient_email} — greet by first name")
+            elif not m_gen and expected:
+                m_hi = re.match(r"^\s*(?:hi|hello|dear|hey)\s+([A-Za-z][\w'\-]*)", first_line, re.I)
+                if m_hi and m_hi.group(1).lower() != expected.lower():
+                    add("GENERIC_GREETING_WHEN_NAMED", "hard", (0, len(first_line)),
+                        f"greeting {first_line!r} does not use the recipient's first name {expected!r}")
+
+        # ---- recipient-role-aware CTA ----
+        rk = recipient_kind(str((email_meta or {}).get("recipient_role") or ""))
+        if rk in ("non_engineering", "exec"):
+            m_off = re.search(r"off your plate", t, re.I)
+            if m_off:
+                add("WRONG_RECIPIENT_CTA", "hard", m_off.span(),
+                    f"'off your plate' is disabled for a {rk.replace('_', '-')} recipient — "
+                    "use a routing/forwarding CTA instead")
+            elif rk == "non_engineering" and not re.search(
+                    r"point me|point you|forward my resume|who owns|right person|right team|put me in touch|route", t, re.I):
+                add("WRONG_RECIPIENT_CTA", "warn", (0, len(t)),
+                    "non-engineering recipient: ask politely for routing/forwarding to the backend/infra engineering owner")
+
+        # ---- repeated closer across the batch ----
+        hist = set(str(x) for x in ((email_meta or {}).get("closer_history") or []))
+        if hist:
+            ck = extract_closer(t)
+            if ck and ck in hist:
+                add("REPEATED_CLOSER", "style", (0, len(t)),
+                    f"closer {ck!r} was already used on an earlier draft — rotate to another closer")
+
+        # ---- subject / project order alignment ----
+        try:
+            exp = project_ranker.expected_order(
+                bank=facts.project_bank if facts is not None else None,
+                company=str((email_meta or {}).get("company") or ""),
+                role=str((email_meta or {}).get("role_title") or job_title or ""),
+                subject=subject or "", jd_text=jd_excerpt or "", company_text=company_text or "")
+        except Exception:  # noqa: BLE001
+            exp = []
+        if len(exp) >= 2:
+            prose = _strip_urls(t)
+            pos0 = re.search(r"\b" + re.escape(exp[0].lower()) + r"\b", prose.lower())
+            pos1 = re.search(r"\b" + re.escape(exp[1].lower()) + r"\b", prose.lower())
+            if pos0 and pos1 and pos1.start() < pos0.start():
+                add("SUBJECT_PROJECT_ORDER_MISMATCH", "warn", (pos1.start(), pos1.start() + len(exp[1])),
+                    f"Project #1 should be {exp[0]} (before {exp[1]}) to match the subject/JD")
+            if project_ranker.is_teaching_role(str((email_meta or {}).get("role_title") or job_title or ""), subject or "") \
+                    and "teaching" not in (subject or "").lower():
+                add("SUBJECT_PROJECT_ORDER_MISMATCH", "warn", (0, len(t)),
+                    "Teaching role: keep 'Teaching' in the subject line")
+
+        # ---- job-post asks the bot cannot fabricate ----
+        nh = list((email_meta or {}).get("needs_human_items") or [])
+        if nh:
+            add("NEEDS_HUMAN_REVIEW", "review", (0, len(t)),
+                "manual review needed — " + "; ".join(str(x) for x in nh[:4]))
 
     # attachment claims must match the real attachment flag
     if attach_resume is False:
@@ -1461,6 +1619,18 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
         if not _ATTACHMENT_CLAIM_RX.search(t):
             add("MISSING_ATTACHMENT_CLAIM", "hard", (0, len(t)),
                 "the tailored CV/resume PDF is attached to this email but the body never says so — add 'My CV is attached.'")
+        att_size = (email_meta or {}).get("attachment_size_bytes") if email_meta is not None else None
+        if att_size is not None:
+            try:
+                att_int = int(att_size)
+            except (TypeError, ValueError):
+                att_int = None
+            if att_int is not None and 0 < att_int < 20 * 1024:
+                add("SUSPECT_ATTACHMENT_PDF", "warn", (0, len(t)),
+                    f"attached PDF is only {att_int / 1024:.1f} KB (< 20 KB) — likely a broken export [SUSPECT_SMALL_PDF]")
+            elif att_int == 0 and _ATTACHMENT_CLAIM_RX.search(t):
+                add("FALSE_ATTACHMENT_CLAIM", "hard", (0, len(t)),
+                    "no valid PDF attachment found — never claim the CV/resume is attached")
 
     # honest eligibility gaps
     gaps = list((role_match or {}).get("eligibility_gaps") or [])

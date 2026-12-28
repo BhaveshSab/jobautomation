@@ -240,6 +240,10 @@ class Settings:
     # with spillover when one lane has fewer qualified companies.
     hiring_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("HIRING_DAILY_RESERVED_SLOTS", 6)))
     funded_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("FUNDED_DAILY_RESERVED_SLOTS", 4)))
+    # Daily India + AI startup guarantee (counted in COMPANIES): at least 3 Indian startups every day,
+    # including at least 1 AI startup (Indian AI startup preferred first, then any Indian startup).
+    india_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_DAILY_RESERVED_SLOTS", 3)))
+    india_ai_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_AI_DAILY_RESERVED_SLOTS", 1)))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
     # Resolve missing company website from funding-news headlines / job boards via web search

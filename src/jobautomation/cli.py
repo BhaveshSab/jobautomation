@@ -324,6 +324,66 @@ def cmd_auto_drafts(args):
     return 0
 
 
+def cmd_dm_review(args):
+    """Local DM review dashboard: http://127.0.0.1:8765/dm-review (open pre-filled chat tabs in batches)."""
+    settings = load_settings()
+    db = _db(settings)
+    from .dm_review import serve
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1")
+    port = int(getattr(args, "port", 8765) or 8765)
+    if getattr(args, "open", False):
+        import webbrowser
+        webbrowser.open(f"http://{host}:{port}/dm-review")
+    serve(db.path, host=host, port=port)
+    return 0
+
+
+def cmd_linkedin_referral(args):
+    """LinkedIn referral outreach for a job link (dry-run unless --apply)."""
+    settings = load_settings()
+    db = _db(settings)
+    from .linkedin_outreach import format_summary, run_outreach, sync_accepted_dms
+    url = str(getattr(args, "url", "") or "").strip()
+    apply = bool(getattr(args, "apply", False))
+    if getattr(args, "sync", False):
+        res = sync_accepted_dms(url, dm=int(getattr(args, "dm", 5)), apply=apply, db=db, notify=print)
+    else:
+        if not url:
+            print("job URL required (e.g. jobauto linkedin-referral https://atoz.amazon/jobs/job/10627794)")
+            return 2
+        res = run_outreach(url, connect=int(getattr(args, "connect", 25)), dm=int(getattr(args, "dm", 5)),
+                           apply=apply, db=db, company_hint=str(getattr(args, "company", "") or ""),
+                           role_hint=str(getattr(args, "role", "") or ""), notify=print,
+                           delay_scale=float(getattr(args, "delay", 1.0) or 1.0),
+                           activity_check=not bool(getattr(args, "no_activity_check", False)))
+    print(format_summary(res))
+    return 0 if res.get("status") in ("ok", "login_required") else 1
+
+
+def cmd_regenerate_drafts(args):
+    """Regenerate existing unsent drafts in place (zero discovery / email lookup / sends)."""
+    settings = load_settings()
+    db = _db(settings)
+    from .regenerate import regenerate_drafts
+    ids = None
+    raw_ids = str(getattr(args, "ids", "") or "").strip()
+    if raw_ids:
+        try:
+            ids = [int(x.strip()) for x in raw_ids.split(",") if x.strip()]
+        except ValueError:
+            print("--ids must be a comma-separated list of integers, e.g. --ids 276,277")
+            return 2
+    dry_run = bool(getattr(args, "dry_run", False))
+    apply = bool(getattr(args, "apply", False))
+    if dry_run and apply:
+        print("choose either --dry-run or --apply, not both")
+        return 2
+    if not dry_run and not apply:
+        dry_run = True
+    regenerate_drafts(settings, db, dry_run=dry_run, apply=apply, ids=ids, limit=getattr(args, "limit", None))
+    return 0
+
+
 def cmd_draft_pending(args):
     settings = load_settings()
     db = _db(settings)
@@ -1187,6 +1247,33 @@ def main(argv=None):
     p.add_argument("--no-telegram", action="store_true", help="do not send Telegram notifications for this batch")
     p.add_argument("--limit", type=int, default=None, help="max cold candidates to process this run (default MAX_CANDIDATES_PER_RUN)")
     p.set_defaults(func=cmd_auto_drafts)
+
+    p = sub.add_parser("dm-review", help="local DM review dashboard (http://127.0.0.1:8765/dm-review): review all drafted DMs and open pre-filled LinkedIn chat tabs in small batches (nothing is sent)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--open", action="store_true", help="open the dashboard in your default browser")
+    p.set_defaults(func=cmd_dm_review)
+
+    p = sub.add_parser("linkedin-referral", help="LinkedIn referral outreach for a job link: connect to people CURRENTLY at that company (senior first), draft DMs to existing 1st-degree connections (dry-run unless --apply)")
+    p.add_argument("url", nargs="?", default="", help="job posting URL (e.g. https://atoz.amazon/jobs/job/10627794)")
+    p.add_argument("--connect", type=int, default=25, help="max connection requests to send one by one (default 25)")
+    p.add_argument("--dm", type=int, default=5, help="max DMs to draft for existing 1st-degree connections (default 5)")
+    p.add_argument("--apply", action="store_true", help="actually send connection requests / type DMs (default: dry-run listing only)")
+    p.add_argument("--company", default="", help="override company name if the job page cannot be resolved")
+    p.add_argument("--role", default="", help="override role title used in the DM text")
+    p.add_argument("--sync", action="store_true", help="skip connects; only draft DMs to existing 1st-degree connections for the last job (or the given URL)")
+    p.add_argument("--delay", type=float, default=1.0, help="scale the pause between connection requests (1.0 = 4-9 s, 0.15 = ~0.6-1.4 s for a fast run)")
+    p.add_argument("--no-activity-check", action="store_true", help="skip the recent-activity check (default: require a public post/comment/repost within 60 days; warm PEC/mutual candidates exempt)")
+    p.set_defaults(func=cmd_linkedin_referral)
+
+    p = sub.add_parser("regenerate-drafts",
+                       help="rewrite existing unsent drafts in SQLite/Gmail in place with the new rules "
+                            "(zero discovery / email lookup / sends)")
+    p.add_argument("--dry-run", action="store_true", help="print compact before/after diffs only (default)")
+    p.add_argument("--apply", action="store_true", help="write SQLite + update Gmail drafts in place")
+    p.add_argument("--ids", default="", help="comma-separated lead ids (e.g. 276,277)")
+    p.add_argument("--limit", type=int, default=None, help="max unsent drafts to regenerate")
+    p.set_defaults(func=cmd_regenerate_drafts)
 
     p = sub.add_parser("draft-pending", help="draft any verified leads parked without a draft (e.g. missing key earlier)")
     p.add_argument("--limit", type=int, default=None)

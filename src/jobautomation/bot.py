@@ -37,7 +37,13 @@ HELP_TEXT = (
     "• /run — start today's daily draft batch right now (10 startups × 2 people = up to 20 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
     "• /today — today's list: which companies I wrote to and the one-line reason I picked each.\n"
     "• /list — show your recent Gmail drafts.\n"
-    "• /fill <application-url> — I open the form in a visible browser, fill everything I know, and STOP before submit. You review and submit yourself. (Takes a minute; I'll message progress.)\n\n"
+    "• /fill <application-url> — I open the form in a visible browser, fill everything I know, and STOP before submit. You review and submit yourself. (Takes a minute; I'll message progress.)\n"
+    "• /refer <job-url> [count] — LinkedIn referral outreach (dry-run): finds engineers CURRENTLY working at that job's company, senior engineers first.\n"
+    "• /refer go <job-url> [count] — sends up to 25 connection requests ONE BY ONE to engineers only (senior engineers first, human pauses), then saves DM drafts for up to 5 existing 1st-degree connections. Review all DMs at http://127.0.0.1:8765/dm-review and open pre-filled chat tabs in small batches (nothing is sent from there). Needs you logged into LinkedIn in the Chrome window opened by start-jobauto-chrome.bat.\n"
+    "• /referal <count> <career-page-link> (or /referral) — sends <count> connection requests ONE BY ONE for that job posting (e.g. /referal 10 https://atoz.amazon/en-us/jobs/job/10627794). Same LinkedIn rules as /refer go, no DM step.\n"
+    "• /dashboard — opens your DM review dashboard (http://127.0.0.1:8765/dm-review): Ready to Message + Sent Requests, with Draft / Copy & Open LinkedIn buttons.\n"
+    "• /hr <recruiter-profile-url or pasted profile text> — cold-email style outreach for a recruiter: reads their LinkedIn profile + latest post and company website, finds their email with the same finder waterfall, writes a personalized COLD EMAIL (same rules as every cold email) and saves it to Gmail Drafts (never sent).\n"
+    "• /ref-sync [count] — draft DMs (saved to the dashboard, not sent) for up to 5 (or count) existing 1st-degree connections at the last job's company.\n\n"
     "Telegram only gets one-line receipts like 'Sent to the - [company, founder, website link]' — never the full email text.\n"
     "Initial emails are NEVER auto-sent: review in Gmail → Drafts at night and hit Send yourself.\n"
     "Follow-ups (Day 4 and Day 10 after the real send, configurable via FOLLOWUP_DAY_1 / FOLLOWUP_DAY_2) ARE sent automatically "
@@ -286,6 +292,152 @@ def draft_from_web_url(url: str, extra_note: str, settings, db, bot: TelegramBot
     return _report_draft_result(getattr(lead, "id", None), status, lead.source_url or final_url, settings, db, bot)
 
 
+def _parse_refer_args(rest: str, default_connect: int = 25, default_dm: int = 5) -> tuple[str, int, int, bool]:
+    """Parse `/refer [go] <url> [count] [dm=N]` tokens -> (url, connect, dm, apply)."""
+    url, connect, dm, apply = "", default_connect, default_dm, False
+    for tok in (rest or "").split():
+        tl = tok.lower()
+        if tl in ("go", "send", "apply", "--apply"):
+            apply = True
+        elif tl.startswith(("http://", "https://")):
+            url = tok.rstrip(".,;:!?)]}>")
+        elif tl.startswith("dm="):
+            try:
+                dm = max(0, int(tl[3:]))
+            except ValueError:
+                pass
+        elif tl.isdigit():
+            connect = max(0, int(tl))
+    return url, connect, dm, apply
+
+
+def _handle_refer(low: str, rest: str, db, bot: TelegramBot, settings=None) -> str:
+    from .linkedin_outreach import DM_REVIEW_URL, format_summary, run_outreach, sync_accepted_dms
+    if low in ("/ref-sync",):
+        url, connect, dm, _ = _parse_refer_args(rest, default_connect=0, default_dm=5)
+        send_msg(bot, "💬 Scanning for 1st-degree connections at that company and drafting DMs (typed, never sent)…")
+        try:
+            res = sync_accepted_dms(url, dm=dm, apply=True, db=db, notify=send_msg_fn(bot))
+        except Exception as e:  # noqa: BLE001
+            log.exception("/ref-sync failed")
+            send_msg(bot, f"❌ LinkedIn DM drafting hit an error ({type(e).__name__}): {e}")
+            return "ref-sync"
+        send_msg(bot, format_summary(res))
+        if res.get("status") == "login_required":
+            send_msg(bot, "👉 Open the Chrome window started by start-jobauto-chrome.bat, sign in to LinkedIn, then resend the command.")
+        return "ref-sync"
+
+    is_referal = low in ("/referal", "/referral")
+    if is_referal:
+        # /referal <count> <career-page-link> -> live run: send <count> connection requests one by one, no DM step
+        url, connect, dm, _apply = _parse_refer_args(rest, default_connect=10, default_dm=0)
+        apply = True
+        cmd = "referal"
+    else:
+        url, connect, dm, apply = _parse_refer_args(rest)
+        cmd = "refer"
+    if low == "/refer-send":
+        apply = True
+    if not url:
+        if is_referal:
+            send_msg(bot, "Usage: /referal <count> <career-page-link>\n"
+                          "Example: /referal 10 https://atoz.amazon/en-us/jobs/job/10627794\n"
+                          "Sends <count> connection requests one by one to engineers at that job's company (no DM step).")
+        else:
+            send_msg(bot, "Usage:\n"
+                          "• /refer <job-url> [count] — dry-run: lists people CURRENTLY at that company, senior posts first.\n"
+                          "• /refer go <job-url> [count] — sends up to 25 connection requests one by one, then drafts DMs to up to 5 existing 1st-degree connections.\n"
+                          "• /referal <count> <career-page-link> — sends <count> connection requests one by one for that job posting.\n"
+                          "• /ref-sync [count] — draft DMs to existing connections for the last job.\n"
+                          "Example: /referal 10 https://atoz.amazon/en-us/jobs/job/10627794")
+        return cmd
+    mode = "APPLY — sending requests one by one" if apply else "dry-run — nothing will be sent"
+    send_msg(bot, f"🔎 LinkedIn referral outreach for {url}\nMode: {mode}\nLooking up people currently at that company (senior first)…")
+    try:
+        res = run_outreach(url, connect=connect, dm=dm, apply=apply, db=db, notify=send_msg_fn(bot))
+    except Exception as e:  # noqa: BLE001
+        log.exception("/refer failed")
+        send_msg(bot, f"❌ LinkedIn outreach hit an error ({type(e).__name__}): {e}")
+        return cmd
+    send_msg(bot, format_summary(res))
+    if res.get("status") == "login_required":
+        send_msg(bot, "👉 Open the Chrome window started by start-jobauto-chrome.bat, sign in to LinkedIn, then resend the command.")
+    if is_referal and res.get("apply") and (res.get("dm_drafted") or 0) > 0:
+        send_msg(bot, f"📝 DMs saved to {DM_REVIEW_URL}")
+    return cmd
+
+
+def _handle_dashboard(bot: TelegramBot, open_url_fn=None) -> str:
+    from .linkedin_outreach import DM_REVIEW_URL
+    opened = False
+    if open_url_fn is not None:
+        try:
+            open_url_fn(DM_REVIEW_URL)
+            opened = True
+        except Exception:  # noqa: BLE001
+            opened = False
+    else:
+        try:
+            import webbrowser
+            opened = bool(webbrowser.open(DM_REVIEW_URL))
+        except Exception:  # noqa: BLE001
+            opened = False
+    send_msg(bot, f"🖥 DM review dashboard: {DM_REVIEW_URL}\n"
+                  + ("Opened it in your browser — Ready to Message is on top, Sent Requests (Cannot DM Yet) below."
+                     if opened else "Open it in your browser (the bot daemon serves it on port 8765)."))
+    return "dashboard"
+
+
+def _handle_hr(arg: str, settings, db, bot: TelegramBot, **deps) -> str:
+    from .linkedin_outreach import hr_outreach
+    if not arg.strip():
+        send_msg(bot, "Usage: /hr <recruiter LinkedIn profile URL or pasted profile text>\n"
+                      "Example: /hr https://www.linkedin.com/in/some-recruiter/\n"
+                      "I read their profile + latest post + company website, find their email like the cold-email lane, "
+                      "write a personalized COLD EMAIL (same rules as every cold email) and save it to Gmail Drafts "
+                      "(never sent).")
+        return "hr"
+    send_msg(bot, "🔎 Reading the recruiter profile, their latest post and the company website — finding their email "
+                  "and writing a personalized cold email…")
+    try:
+        res = hr_outreach(arg, db=db, settings=settings, notify=send_msg_fn(bot),
+                          page=deps.get("page"), session=deps.get("session"),
+                          role_hint=deps.get("role_hint") or "", dry_run=bool(deps.get("dry_run")),
+                          open_browser=deps.get("open_browser", True))
+    except Exception as e:  # noqa: BLE001
+        log.exception("/hr failed")
+        send_msg(bot, f"❌ /hr hit an error ({type(e).__name__}): {e}")
+        return "hr"
+    if res.get("status") != "ok":
+        lines = res.get("lines") or ["Could not process that recruiter profile."]
+        send_msg(bot, "\n".join(lines))
+        return "hr"
+    lines = [f"👤 {res.get('name') or 'Recruiter'}" + (f" — {res.get('headline')}" if res.get("headline") else "")]
+    comp = res.get("company") or ""
+    if comp or res.get("domain"):
+        lines.append(f"🏢 {comp or res.get('domain')}" + (f" ({res.get('domain')})" if res.get("domain") else ""))
+    if res.get("email"):
+        lines.append(f"📧 Email: {res['email']} ({res.get('email_status') or 'unverified'}"
+                     + (f", {res['email_provider']}" if res.get("email_provider") else "") + ")")
+    else:
+        lines.append("📧 Email: not found (checked profile, company site and the finder waterfall) — draft kept, "
+                     "not saved as a Gmail draft because there is no To: address.")
+    if res.get("role"):
+        lines.append(f"🎯 Role chosen: {res['role']} (role kind: {res.get('role_kind')})")
+    lines.append("")
+    if res.get("subject"):
+        lines.append(f"Subject: {res['subject']}")
+    lines.append("")
+    lines.append(res.get("body") or "")
+    lines.append("")
+    if res.get("gmail_draft"):
+        lines.append(f"✅ Saved to Gmail → Drafts (lead #{res.get('lead_id')}) — review and hit Send yourself.")
+    elif res.get("body"):
+        lines.append(f"📝 Draft kept in the approval queue (lead #{res.get('lead_id') or '?'}) — not saved as a Gmail draft.")
+    send_msg(bot, "\n".join(lines))
+    return "hr"
+
+
 def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> str:
     t = (text or "").strip()
     if not t:
@@ -327,6 +479,20 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
             log.exception("/fill failed")
             send_msg(bot, f"❌ Autofill hit an error ({type(e).__name__}). Browser may still be open — take a look.")
         return "fill"
+
+    if low == "/dashboard":
+        return _handle_dashboard(bot, open_url_fn=deps.get("open_url_fn"))
+
+    if low == "/hr" or low.startswith("/hr "):
+        parts = t.split(maxsplit=1)
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        return _handle_hr(rest, settings, db, bot, **deps)
+
+    if low in ("/refer", "/refer-send", "/ref-sync", "/referal", "/referral") or low.startswith(
+            ("/refer ", "/refer-send ", "/ref-sync ", "/referal ", "/referral ")):
+        parts = t.split(maxsplit=1)
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        return _handle_refer(low, rest, db, bot, settings=settings)
 
     url = extract_linkedin_url(t)
     if url:
@@ -470,6 +636,15 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
 
     log.info("jobauto bot daemon started (offset=%s, daily batch time=%s, allowed chat=%s)",
              offset, settings.auto_draft_time, settings.telegram_chat_id)
+    # Local DM review dashboard (http://127.0.0.1:8765/dm-review) runs alongside the bot (best effort).
+    try:
+        import threading
+        from .dm_review import make_server
+        srv = make_server(getattr(db, "path", "") or "", port=8765)
+        threading.Thread(target=srv.serve_forever, name="dm-review", daemon=True).start()
+        log.info("DM review dashboard on http://127.0.0.1:8765/dm-review")
+    except Exception as e:  # noqa: BLE001
+        log.info("DM review dashboard not started (%s) — run: jobauto dm-review", e)
     # One short startup confirmation per calendar day
     from datetime import date
     today_s = date.today().isoformat()

@@ -415,10 +415,13 @@ def close_session(sess: BrowserSession) -> None:
         _RETAINED.remove(sess)
     except ValueError:
         pass
-    try:
-        sess.context.close()
-    except Exception:
-        pass
+    # A CDP-attached session is the user's own long-lived Chrome (logged into LinkedIn/Google/Workday):
+    # only disconnect Playwright, never close its context/window.
+    if getattr(sess, "mode", "") != "cdp":
+        try:
+            sess.context.close()
+        except Exception:
+            pass
     try:
         sess.playwright.stop()
     except Exception:
