@@ -506,6 +506,14 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
             continue
         for upd in updates or []:
             offset = int(upd["update_id"]) + 1
+            # Persist the offset BEFORE handling. `/run` blocks the loop for the whole daily batch
+            # (tens of minutes); if the daemon is restarted mid-batch, an offset saved only afterwards
+            # would replay the same `/run` update and start the batch again (the "Starting your daily
+            # draft batch now" message sent three times). Advancing first makes every update processed once.
+            try:
+                db.kv_set("telegram_bot:offset", str(offset))
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 if "callback_query" in upd:
                     cq = upd["callback_query"]
@@ -533,7 +541,7 @@ def run_bot(settings, db, *, bot: TelegramBot | None = None, poll_timeout: int =
                 except Exception:  # noqa: BLE001
                     pass
             finally:
-                # Persist offset AFTER processing so a crash mid-draft never silently drops the user's link
+                # Kept as a safety net (offset was already persisted before handling above).
                 try:
                     db.kv_set("telegram_bot:offset", str(offset))
                 except Exception:  # noqa: BLE001

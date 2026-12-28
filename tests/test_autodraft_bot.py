@@ -322,6 +322,54 @@ def test_bot_ignores_other_chats_and_persists_offset(settings, db):
     assert b.sent == []  # never replied to a stranger's chat
 
 
+def test_bot_persists_offset_before_handling_so_run_is_not_replayed(settings, db, monkeypatch):
+    """A restart while /run blocks in the daily batch must not replay the same /run update."""
+    from datetime import date
+    settings.telegram_chat_id = "999"
+    settings.auto_draft_time = "23:59"
+    db.kv_set("bot:last_start_ping", date.today().isoformat())
+    b = FakeBot()
+    b.updates_batch = [{"update_id": 20, "message": {"chat": {"id": 999}, "text": "/run"}}]
+    seen = {}
+
+    def slow_handler(text, s, d, bot):
+        seen["offset_during_handler"] = d.kv_get("telegram_bot:offset", "")
+        raise RuntimeError("daemon restarted mid-batch")
+
+    monkeypatch.setattr(bot_mod, "handle_text_message", slow_handler)
+    bot_mod.run_bot(settings, db, bot=b, poll_timeout=0, max_cycles=1)
+    assert seen["offset_during_handler"] == "21"      # offset saved BEFORE the long handler ran
+    assert db.kv_get("telegram_bot:offset", "") == "21"
+
+
+def test_run_auto_draft_batch_saves_interrupted_drafted_rows(settings, db, monkeypatch, tmp_path):
+    """Drafts left in `drafted` by a killed earlier batch are saved to Gmail Drafts on the next batch start."""
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    settings.gmail_alert_auto_draft = False
+    pdf = tmp_path / "backend-resume.pdf"
+    pdf.write_bytes(b"%PDF-fake")
+    settings.backend_resume_path = str(pdf)
+    lid = db.insert_lead(Lead(company="InterruptedCo", domain="interrupted.co", source="yc",
+                              role="Backend Intern", contact_email="hr@interrupted.co", verify_status="valid",
+                              subject="Backend intern", body="Hi,\nTest\nBhavesh Sabnani",
+                              status="drafted", resume_track="backend", drafted_at=utcnow()))
+    calls = []
+
+    def fake_sd(s, *, to_addr, subject, body, attachment_path, **kw):
+        calls.append((to_addr, attachment_path))
+        return {"mode": "draft", "id": "draftINT", "threadId": "t1"}
+
+    monkeypatch.setattr(review.gmail, "send_or_draft", fake_sd)
+    monkeypatch.setattr(review, "recover_recipientless_drafts",
+                        lambda *a, **k: {"checked": 0, "recreated": 0, "discarded": 0, "details": []})
+    out = autodraft.run_auto_draft_batch(settings, db, run_cold=False, send_notifications=False)
+    assert out["drafted_sweep"] == 1
+    assert calls == [("hr@interrupted.co", str(pdf))]
+    row = db.get_lead(lid)
+    assert row["status"] == "gmail_draft" and row["gmail_draft_id"] == "draftINT"
+
+
 def test_bot_linkedin_url_drafts_and_saves_gmail_draft(settings, db, monkeypatch):
     settings.send_mode = "draft"
     settings.auto_gmail_drafts = True

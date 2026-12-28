@@ -1726,6 +1726,8 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
     # Stage 8 & 9: enrich from top of sorted queue down, stop at DAILY_DRAFT_CAP / caps
     drafted_this_run = 0
     summary["daily_cap"] = 0
+    summary["gmail_drafts_created"] = 0
+    gmail_auto = settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True)
     for idx, lead in enumerate(ordered_leads):
         if db.drafts_made_today() >= settings.daily_draft_cap:
             # Leave remaining queue untouched (no credits spent, retrievable next run)
@@ -1784,6 +1786,16 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
             summary[STATUS_DRAFTED] += 1
             summary["companies_drafted"] += 1
             drafted_this_run += 1
+            # Save this draft to Gmail right away (not only in the end-of-run sweep): if the daemon or
+            # machine stops mid-batch, every draft already written is still in Gmail Drafts.
+            if lid and gmail_auto:
+                try:
+                    from .review import ensure_gmail_draft
+                    ok, _msg = ensure_gmail_draft(lid, settings, db, gemini=gemini, enricher=enricher)
+                    if ok:
+                        summary["gmail_drafts_created"] += 1
+                except Exception as e:  # noqa: BLE001
+                    log.warning("gmail draft save failed for %s: %s", lead.company, type(e).__name__)
             # 2nd verified contact at the same company -> its own email draft (2 people per company)
             if lid and gemini.available and not is_paste_like(lead.source):
                 try:
@@ -1795,6 +1807,15 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
                     summary[STATUS_DRAFTED] += len(extra_ids)
                     drafted_this_run += len(extra_ids)
                     summary["extra_contacts_drafted"] += len(extra_ids)
+                    if gmail_auto:
+                        try:
+                            from .review import ensure_gmail_draft
+                            for eid in extra_ids:
+                                ok, _msg = ensure_gmail_draft(eid, settings, db, gemini=gemini, enricher=enricher)
+                                if ok:
+                                    summary["gmail_drafts_created"] += 1
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("gmail draft save failed for extra contacts of %s: %s", lead.company, type(e).__name__)
             if notify_fn:
                 try:
                     notify_fn(f"📬 Draft ready for approval #{lid}: {lead.company} → {lead.contact_email} (provider={lead.email_provider}, status={lead.email_verification_status}) — subject: {lead.subject}. Run `jobauto review`.")
@@ -1816,10 +1837,11 @@ def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool
         except Exception as e:  # noqa: BLE001
             log.info("backlog drafting skipped: %s", type(e).__name__)
 
-    # Auto-save ready drafts into Gmail Drafts (with role-matched PDF attached, NEVER sent) for night review.
+    # Auto-save any ready drafts still in `drafted` into Gmail Drafts (with role-matched PDF attached, NEVER sent)
+    # for night review. Normally already done per-lead above; this sweeps backlog/extra rows.
     # A recipient email is mandatory: drafts without one are discarded (all sources/APIs are checked first).
-    summary["gmail_drafts_created"] = 0
-    if settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True):
+    summary.setdefault("gmail_drafts_created", 0)
+    if gmail_auto:
         from .review import ensure_gmail_draft
         for row in db.list_leads(status=STATUS_DRAFTED, limit=max(20, settings.daily_draft_cap * 3)):
             ok, _msg = ensure_gmail_draft(row["id"], settings, db, gemini=gemini, enricher=enricher)

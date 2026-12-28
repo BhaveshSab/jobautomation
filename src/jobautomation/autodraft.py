@@ -454,6 +454,20 @@ def run_auto_draft_batch(settings, db: Database, *, run_cold: bool = True,
         log.info("recipientless draft cleanup skipped: %s", type(e).__name__)
         out["recipientless_cleanup"] = {}
 
+    # Recover drafts left in `drafted` by an interrupted earlier run (daemon/machine stopped mid-batch
+    # before the Gmail-save step): save them to Gmail Drafts now instead of leaving them unsaved.
+    try:
+        from .review import ensure_gmail_draft
+        swept = 0
+        for row in db.list_leads(status="drafted", limit=max(20, settings.daily_draft_cap * 3)):
+            ok, _msg = ensure_gmail_draft(row["id"], settings, db)
+            if ok:
+                swept += 1
+        out["drafted_sweep"] = swept
+    except Exception as e:  # noqa: BLE001
+        log.info("pending drafted sweep skipped: %s", type(e).__name__)
+        out["drafted_sweep"] = 0
+
     if run_cold:
         from .pipeline import run_daily
         try:
