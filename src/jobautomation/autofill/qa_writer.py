@@ -755,6 +755,26 @@ def load_facts(profile: dict) -> Facts:
     return facts
 
 
+def facts_allow_urls(facts: Facts, urls: list[str]) -> Facts:
+    """Return a shallow copy of facts with the given user-provided URLs allowlisted.
+
+    Referral DMs/emails legitimately quote the posting URL the user asked about;
+    that URL is context (like jd_excerpt), not a fabricated claim, so it must not
+    trip the unverified-URL gate.
+    """
+    if not urls:
+        return facts
+    import copy
+    out = copy.copy(facts)
+    verified = dict(facts.verified_urls or {})
+    for raw in urls:
+        key = _norm_url(raw)
+        if key and key not in verified:
+            verified[key] = {"kind": "context", "project": "", "requires_login": False, "raw": (raw or "").strip()}
+    out.verified_urls = verified
+    return out
+
+
 # ---------------------------------------------------------------------------
 # length tiers
 # ---------------------------------------------------------------------------

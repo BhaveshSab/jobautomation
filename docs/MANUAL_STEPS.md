@@ -183,3 +183,29 @@ Universal form autofiller for job-application pages. Opens a **visible** browser
 8. The browser is always left OPEN for your review. Resuming after a login/2FA/CAPTCHA pause: complete it in the window, then re-run the same `jobauto fill <url>` command (the persistent profile keeps you signed in).
 9. Safety model: never auto-submits; never types passwords/OTPs; never solves CAPTCHAs; never accepts terms/NDAs; never invents facts/metrics (missing facts → blank + flagged); page content is treated as untrusted data (prompt-injection safe); browser-use fallback is disabled unless you opt in with `AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true` and `--agent`.
 10. Tests: `pytest tests/test_autofill_unit.py` (no browser needed) and `pytest tests/test_autofill_browser.py` (needs Chrome/Chromium — integration fixtures, local HTML only, never a real submission).
+## 14. Referral finder (`jobauto refer`) — optional, ~10 min
+
+PEC-first referral discovery on LinkedIn. **Human-in-the-loop only**: the tool finds and ranks prospects, drafts connection notes / DMs / emails, and opens the LinkedIn Connect/Message flow for you — it NEVER clicks Send/Connect on your behalf. Sending is always your click (or a Gmail draft you review).
+
+1. No new API keys are required for the core flow. Optional: keep your existing Hunter/Gmail keys (see steps 2, 3, 7) — `ref-email` does exactly ONE Hunter-family lookup and creates ONE Gmail **draft** (with your resume attached), never a send.
+2. Make sure your `.env` has the `REFERRAL_*` block (see `.env.example`). Conservative defaults are pre-filled: `REFERRAL_QUEUE_SIZE=25`, `REFERRAL_DAILY_CONNECT_CAP=12` (per IST day, across all campaigns), `REFERRAL_MIN_ACTION_DELAY_SECONDS=45`, `REFERRAL_MAX_SEARCH_PAGES=4`, `REFERRAL_REVIEW_PORT=8765`.
+3. Make sure `config/profile.yaml` has a `referrals:` section (it does — `primary_alumni_schools` lists PEC / PEC Chandigarh / PEC University of Technology). Edit `preferred_departments`, `target_role_keywords`, `avoid_role_keywords` to taste. The ranker is pure/deterministic — no LLM is ever called; nothing it scores is invented.
+4. First run signs you into LinkedIn **manually** in a visible Chrome window using the persistent profile at `data/browser_profile/` (shared with autofill). The tool never types your password and never headless-drives it.
+5. Typical flow:
+   ```bash
+   jobauto refer "<job-url>" --company "Acme Corp" --role "Backend Engineer, Platform"   # creates campaign + 60-search page budget
+   jobauto ref-more [--campaign <id>]   # get the next batch (up to 25, PEC-first)
+   jobauto ref-queue [--all]            # see the ranked queue (PEC-first) for the latest campaign
+   jobauto ref-email <prospect-id>      # ONE finder lookup + ONE Gmail draft (resume attached; never sent)
+   jobauto ref-sync [--deep]            # detect which requested prospects accepted (offline + deep check)
+   jobauto ref-review                   # local dashboard on 127.0.0.1:8765 to edit drafts & Mark Sent
+   jobauto ref-status                   # funnel: found → queued → requested → accepted → drafted → sent → referred
+   ```
+   Telegram equivalents: `/refer <url> [--company X] [--role Y]`, `/ref-sync`, `/ref-review`, `/ref-status`.
+6. Safety rails (non-negotiable, enforced in code):
+   - **No auto-send anywhere**: a code-level guard blocks clicks/Enter on LinkedIn "Send"/"Send invitation"/"Send message" buttons and blocks Enter inside message composers. Gmail referral mail uses `draft_only=True`, which cannot call the send endpoint even with `SEND_MODE=send`.
+   - **Circuit breaker**: if LinkedIn shows a login wall, checkpoint, weekly invitation limit, CAPTCHA or restriction, the campaign PAUSES automatically and saves its cursor. It resumes only when YOU run `jobauto ref-resume`. It never releases itself.
+   - **Daily Connect cap**: at most `REFERRAL_DAILY_CONNECT_CAP` connects per IST day across all campaigns; actual sends are recorded only by your explicit "Mark Sent" action.
+   - **Throttling**: every browser action waits ≥ `REFERRAL_MIN_ACTION_DELAY_SECONDS` (45s default) with jitter. Don't lower it.
+   - `ref-import` can ingest your own CSV of prospects (columns: `name,linkedin_url,headline,school,graduation_year`); avoid-role keywords are excluded by default (the ranker is pure and deterministic).
+7. Tests (all offline, zero live LinkedIn/Gmail): `pytest tests/test_referrals.py`.

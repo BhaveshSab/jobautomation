@@ -215,7 +215,12 @@ def _raw(msg: MIMEMultipart) -> str:
 
 def send_or_draft(settings, *, to_addr: str, subject: str, body: str, attachment_path: str | None,
                   thread_id: str = "", in_reply_to: str = "", references: str = "",
-                  force_send: bool = False) -> dict:
+                  force_send: bool = False, draft_only: bool = False) -> dict:
+    """Send (only when send_mode=='send') or park a draft.
+
+    draft_only=True guarantees a draft is created and NOTHING is ever sent, even if
+    SEND_MODE=send — referral emails rely on this hard guarantee.
+    """
     if not (to_addr or "").strip():
         # A draft/message without a To: address can never be sent — never create one.
         raise ValueError("refusing to create/send a Gmail message without a recipient (To:) address")
@@ -226,7 +231,7 @@ def send_or_draft(settings, *, to_addr: str, subject: str, body: str, attachment
                       display_name=getattr(settings, "sender_display_name", ""))
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     import requests
-    if settings.send_mode == "send" or force_send:
+    if not draft_only and (settings.send_mode == "send" or force_send):
         payload: dict = {"raw": _raw(msg)}
         if thread_id:
             payload["threadId"] = thread_id

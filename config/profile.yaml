@@ -565,3 +565,43 @@ autofill:
       - "No AI clichés (full lint list in code: passionate, leverage, delve, tapestry, cutting-edge, seamless, robust, fast-paced, hit the ground running...)."
       - "Word tiers: compact box 35-75w, standard 75-130w, cover letter 130-190w (hard cap ~200)."
       - "Rotate lead projects across open-ended boxes on the same form; never reuse an opening sentence."
+
+# ============================================================================
+# REFERRALS (jobauto refer) — LinkedIn referral finder. Human-in-the-loop only.
+# Tier 1 = PEC Chandigarh alumni at the target company (ALL qualify first),
+# Tier 2 = other strong engineering-college prospects, Tier 3 = relevant peers.
+# 0_connected_* = 1st-degree connections at the company (fast-tracked DM path).
+# ============================================================================
+referrals:
+  primary_alumni_schools:
+    - "Punjab Engineering College"
+    - "PEC Chandigarh"
+    - "PEC University of Technology"
+  preferred_departments:
+    - "Electrical Engineering"
+    - "Computer Science"
+    - "ECE"
+    - "Software"
+  secondary_tier_schools: []   # optionally list comparable engineering colleges
+  target_role_keywords:
+    - "Software Engineer"
+    - "SDE"
+    - "Backend"
+    - "Full Stack"
+    - "AI Engineer"
+    - "Applied AI"
+    - "GenAI"
+    - "Engineering Manager"
+  avoid_role_keywords:
+    - "Sales"
+    - "Marketing"
+    - "HR"
+    - "Recruiting"
+    - "Legal"
+    - "Finance"
+    - "CEO"
+    - "VP"
+    - "Account Executive"
+  portfolio_url: "https://bhaveshsabnani.tech"
+  # Keep every employer's name out of referral copy; only the verified project repo link may appear.
+  omit_former_employer: true

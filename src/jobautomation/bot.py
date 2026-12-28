@@ -18,6 +18,7 @@ from .models import DRAFT_PENDING_STATUSES
 from .sources import collect_paste_text
 from .sources import paste as paste_mod
 from .telegram import TelegramBot
+from .referrals import telegram_flow
 
 log = logging.getLogger("jobauto.bot")
 
@@ -41,7 +42,11 @@ HELP_TEXT = (
     "Telegram only gets one-line receipts like 'Sent to the - [company, founder, website link]' — never the full email text.\n"
     "Initial emails are NEVER auto-sent: review in Gmail → Drafts at night and hit Send yourself.\n"
     "Follow-ups (Day 4 and Day 10 after the real send, configurable via FOLLOWUP_DAY_1 / FOLLOWUP_DAY_2) ARE sent automatically "
-    "in-thread (30-50 words, after checking for replies/bounces/OOO). You get a one-line Telegram receipt for each."
+    "in-thread (30-50 words, after checking for replies/bounces/OOO). You get a one-line Telegram receipt for each.\n"
+    "• /refer <job-url> — LinkedIn referral finder: opens your visible Chrome, fast-tracks 1st-degree connections at that company and queues PEC-first prospects (PEC alumni first). NOTHING is ever sent automatically — you click every Send.\n"
+    "• /ref-sync — detect newly accepted referral connections and draft their DMs (you review, then send).\n"
+    "• /ref-review — start the DM review dashboard on http://127.0.0.1:8765/dm-review (editable drafts, lint badges).\n"
+    "• /ref-status — referral funnel + today's Connect count/cap (12/day, IST)."
 )
 
 
@@ -311,6 +316,22 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")
         return "run"
 
+    if low == "/refer" or low.startswith("/refer "):
+        parts = t.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if not arg:
+            send_msg(bot, "Usage: /refer <job-url> [--company X] [--role Y] [--job-id Z] — e.g. /refer https://boards.greenhouse.io/acme/jobs/5123456")
+            return "refer_usage"
+        return telegram_flow.refer_from_telegram(arg, settings, db, bot, **deps)
+    if low == "/ref-sync":
+        send_msg(bot, "⏳ Checking recent connections for new acceptances…")
+        return telegram_flow.handle_ref_callback({"id": "sync", "data": "ref:sync:0"}, settings, db, bot)
+    if low == "/ref-review":
+        return telegram_flow.handle_ref_callback({"id": "review", "data": "ref:review:0"}, settings, db, bot)
+    if low == "/ref-status":
+        send_msg(bot, telegram_flow.ref_status_text(db, settings))
+        return "ref_status"
+
     if low == "/fill" or low.startswith("/fill "):
         parts = t.split(maxsplit=1)
         url = parts[1].strip() if len(parts) > 1 else ""
@@ -379,6 +400,8 @@ def handle_callback_query(cq: dict, settings, db, bot: TelegramBot, msg_id=None)
     except Exception:
         bot.answer(cq.get("id", ""), "unrecognized button")
         return "ignored"
+    if kind == "ref":
+        return telegram_flow.handle_ref_callback(cq, settings, db, bot, msg_id)
     if kind != "ja":
         bot.answer(cq.get("id", ""), "unrecognized button")
         return "ignored"
