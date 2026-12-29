@@ -4,6 +4,8 @@ Personal, **$0/month**, **human-approved** cold-outreach automation. Finds recen
 
 No cloud bills, no SaaS subscriptions, no scraping logged-in sites, no auto-send. Everything runs locally.
 
+**▶ Demo video (42 s):** [demo/jobauto-demo.mp4](demo/jobauto-demo.mp4) — source in [demo/demo-reel.html](demo/demo-reel.html), re-render with `python demo/record_demo.py`.
+
 ## Pipeline order (credit-first, global priority)
 
 ```
