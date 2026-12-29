@@ -411,6 +411,10 @@ class GeminiClient:
             log.warning("%s key/credits rejected HTTP %s — disabling that key for 10 min and switching key",
                         provider, r.status_code)
             return "bad_key", str(r.status_code)
+        if r.status_code == 413:
+            log.warning("%s %s HTTP 413 (request too large for the TPM limit) — trying next model/provider",
+                        provider, model)
+            return "next_model", "413"
         if r.status_code == 429:
             log.warning("%s %s HTTP 429 (rate limit) — cooling down that key+model for 30s", provider, model)
             return "rate_limited", "429"
@@ -446,12 +450,18 @@ class GeminiClient:
             else:
                 base_timeout = self.groq_timeout
             timeout = max(base_timeout, self.draft_timeout_seconds) if task == "draft" else base_timeout
+            max_tokens = max_output_tokens
+            if provider == "groq" and task == "draft":
+                # Groq's free tier counts prompt + completion against the per-minute token limit (8k TPM on the
+                # gpt-oss models, 7k ITPM on qwen): a 3.2k completion budget would starve the ~5k-token prompt and
+                # the request is rejected with HTTP 413. A draft JSON needs ~350-900 tokens, so cap it.
+                max_tokens = min(int(max_output_tokens or 0) or 1500, 1500)
             for key in active:
                 if self._backup_model_cooldown.get((provider, key, model), 0.0) > time.monotonic():
                     continue
                 status, detail = self._post_chat_completion(
                     provider, model, key, prompt, temperature=temperature,
-                    max_tokens=max_output_tokens, timeout=timeout)
+                    max_tokens=max_tokens, timeout=timeout)
                 if status == "ok":
                     parsed = parse_json_loose(detail)
                     if parsed is not None:
