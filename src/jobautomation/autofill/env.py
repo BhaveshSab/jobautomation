@@ -40,9 +40,10 @@ class AutofillConfig:
         def _rp(value: str) -> str:
             if not value:
                 return ""
-            p = resolve_path(value)
+            p = resolve_path(value)          # str, already resolved against REPO_ROOT (never CWD)
             try:
-                return str(p if p.is_absolute() else (root / p).resolve())
+                pp = Path(p)
+                return str(pp if pp.is_absolute() else (root / pp).resolve())
             except Exception:
                 return value
 

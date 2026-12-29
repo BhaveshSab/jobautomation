@@ -1885,6 +1885,7 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
     prof: dict = {}
     own_session = False
     pw = None
+    fetch_error = ""
 
     if profile_url and open_browser:
         try:
@@ -1902,12 +1903,15 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
             res["lines"].append(str(e))
             return res
         except Exception as e:  # noqa: BLE001
-            log.info("recruiter profile fetch failed (%s)", type(e).__name__)
-            res["lines"].append(f"Could not open the LinkedIn profile ({type(e).__name__}); using any pasted text instead.")
+            fetch_error = f"{type(e).__name__}: {str(e).splitlines()[0][:200]}" if str(e) else type(e).__name__
+            log.warning("recruiter profile fetch failed (%s)", fetch_error)
     if not prof or not (prof.get("name") or prof.get("headline")):
         # Pasted profile text (no URL, or browser unavailable)
         pasted = _LI_PROFILE_RX.sub(" ", text_in).strip()
         if pasted:
+            if fetch_error:
+                res["lines"].append(
+                    f"Could not open the LinkedIn profile ({fetch_error.split(':', 1)[0]}); using any pasted text instead.")
             prof = parse_profile_details({"text": pasted})
             prof.setdefault("latest_post", "")
     try:
@@ -1924,8 +1928,16 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
         hr_contact_role = "recruiter" if _hr_headline else (headline[:80] if headline else "recruiter")
         if not name and not headline and not company:
             res["status"] = "no_profile"
-            res["lines"].append("Could not read a recruiter profile from that message — send a linkedin.com/in/... URL "
-                                "or paste the profile text (name, headline, company).")
+            if profile_url and fetch_error:
+                res["lines"].append(
+                    "Could not open the LinkedIn profile in Chrome"
+                    + (f" ({fetch_error})" if fetch_error else "")
+                    + ". Make sure Google Chrome is installed and LinkedIn is signed in "
+                      "(run start-jobauto-chrome.bat once to sign in), then send the /hr link again — "
+                      "or paste the profile text (name, headline, company).")
+            else:
+                res["lines"].append("Could not read a recruiter profile from that message — send a linkedin.com/in/... URL "
+                                    "or paste the profile text (name, headline, company).")
             return res
 
         # ---- company domain + website text (same enrichment the cold-email lane reads) ----

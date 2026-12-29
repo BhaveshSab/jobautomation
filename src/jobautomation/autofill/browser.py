@@ -295,11 +295,98 @@ def launch_session(cfg: AutofillConfig) -> BrowserSession:
     return sess
 
 
-def attach_cdp(cfg: AutofillConfig) -> BrowserSession:
-    """Attach to an already-running Chrome started with --remote-debugging-port=9222."""
-    if not cfg.cdp_url:
-        raise RuntimeError("AUTOFILL_CDP_URL is empty")
-    sync_playwright = _import_playwright()
+def _cdp_endpoint(cdp_url: str) -> tuple[str, int]:
+    """host + port of a CDP URL like http://127.0.0.1:9222 (defaults 127.0.0.1:9222)."""
+    import urllib.parse
+    raw = (cdp_url or "").strip()
+    if raw and "//" not in raw:
+        raw = "//" + raw
+    u = urllib.parse.urlparse(raw)
+    return (u.hostname or "127.0.0.1"), int(u.port or 9222)
+
+
+def cdp_reachable(cdp_url: str, timeout: float = 1.5) -> bool:
+    """True when something is serving the Chrome DevTools JSON endpoint at cdp_url."""
+    import urllib.request
+    if not cdp_url:
+        return False
+    try:
+        with urllib.request.urlopen(cdp_url.rstrip("/") + "/json/version", timeout=timeout) as r:
+            return 200 <= int(getattr(r, "status", 0) or 0) < 300
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def find_chrome_binary() -> str:
+    """Path to a local Chrome/Chromium binary (AUTOFILL_CHROME_PATH override, then standard install locations)."""
+    import shutil
+    env_exe = (os.environ.get("AUTOFILL_CHROME_PATH") or "").strip()
+    if env_exe and Path(env_exe).exists():
+        return env_exe
+    candidates: list[str] = []
+    if os.name == "nt":
+        for base in (os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                     os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                     os.environ.get("LOCALAPPDATA", "")):
+            if base:
+                candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+        candidates.append(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+    elif sys.platform == "darwin":
+        candidates.append("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    else:
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    for c in candidates:
+        if c and Path(c).exists():
+            return c
+    return ""
+
+
+def _launch_cdp_chrome(cfg: AutofillConfig, port: int) -> subprocess.Popen | None:
+    """Start the dedicated jobautomation Chrome with the remote-debugging port (same profile as
+    start-jobauto-chrome.bat, so every LinkedIn / Google / Workday login is reused)."""
+    exe = find_chrome_binary()
+    if not exe:
+        return None
+    # Chrome ignores a relative --user-data-dir (falls back to the personal profile and never opens the
+    # debug port), so always hand it an absolute path.
+    profile_dir = Path(cfg.profile_dir).expanduser()
+    if not profile_dir.is_absolute():
+        profile_dir = (Path.cwd() / profile_dir).resolve()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    args = [
+        exe,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    kwargs: dict = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        close_fds=True)
+    if os.name == "nt":
+        kwargs["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                                   | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        return subprocess.Popen(args, **kwargs)
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not start Chrome for CDP: %s", e)
+        return None
+
+
+def _wait_for_cdp(cdp_url: str, timeout: float = 25.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cdp_reachable(cdp_url, timeout=1.5):
+            return True
+        time.sleep(0.5)
+    return cdp_reachable(cdp_url, timeout=1.5)
+
+
+def _attach_cdp_once(cfg: AutofillConfig, sync_playwright) -> BrowserSession:
     with _clean_driver_env():
         pw = sync_playwright().start()
     try:
@@ -320,6 +407,44 @@ def attach_cdp(cfg: AutofillConfig) -> BrowserSession:
                           profile_dir="(attached)", channel="cdp")
     sess.set_guard("landing")
     return sess
+
+
+def attach_cdp(cfg: AutofillConfig) -> BrowserSession:
+    """Attach to Chrome started with --remote-debugging-port=9222.
+
+    If the debug port is not open (Chrome was closed, the machine restarted, or the user never ran
+    start-jobauto-chrome.bat), start the dedicated jobautomation Chrome on the configured profile
+    ourselves and attach — so /hr, /refer and /fill work without a manual browser launch.
+    """
+    if not cfg.cdp_url:
+        raise RuntimeError("AUTOFILL_CDP_URL is empty")
+    sync_playwright = _import_playwright()
+    if cdp_reachable(cfg.cdp_url):
+        return _attach_cdp_once(cfg, sync_playwright)
+    _host, port = _cdp_endpoint(cfg.cdp_url)
+    log.warning("CDP endpoint %s is not reachable - starting the jobautomation Chrome (port %d, profile %s)",
+                cfg.cdp_url, port, cfg.profile_dir)
+    proc = _launch_cdp_chrome(cfg, port)
+    if proc is None:
+        raise RuntimeError(
+            f"Chrome with remote debugging is not running at {cfg.cdp_url} and no Chrome binary was found "
+            f"to start it. Install Google Chrome or run start-jobauto-chrome.bat, then try again."
+        )
+    if not _wait_for_cdp(cfg.cdp_url, timeout=25.0):
+        # A leftover Chrome holding our dedicated profile WITHOUT the debug port blocks the new launch
+        # ("Opening in existing browser session"): close only those processes and retry once.
+        closed = _close_profile_holders(str(cfg.profile_dir))
+        if closed:
+            log.warning("closed %d leftover Chrome process(es) on the jobautomation profile and relaunched", closed)
+            _launch_cdp_chrome(cfg, port)
+            _wait_for_cdp(cfg.cdp_url, timeout=25.0)
+    if not cdp_reachable(cfg.cdp_url):
+        raise RuntimeError(
+            f"Started Chrome but the remote-debugging endpoint {cfg.cdp_url} did not come up. "
+            f"Close any Chrome window using the jobautomation profile and run start-jobauto-chrome.bat."
+        )
+    log.info("attached to Chrome CDP at %s", cfg.cdp_url)
+    return _attach_cdp_once(cfg, sync_playwright)
 
 
 # Sessions kept alive after a run so the human can review the filled form and click the
