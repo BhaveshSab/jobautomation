@@ -136,6 +136,14 @@ function copyText(id) {
   if (navigator.clipboard) navigator.clipboard.writeText(ta.value);
   toast('Copied — paste into the LinkedIn chat');
 }
+async function copyAndOpen(id) {
+  const ta = document.getElementById('dm-' + id);
+  ta.select(); document.execCommand('copy');
+  if (navigator.clipboard) navigator.clipboard.writeText(ta.value);
+  const res = await post('/api/open-chat', {id});
+  toast(res.ok ? 'Copied + opening LinkedIn chat — review and Send yourself'
+               : ('Copied; open failed: ' + (res.error || res.status)));
+}
 async function refMore() { const res = await post('/api/ref-more', {}); toast(res.message || (res.queued + ' queued (batch ' + res.batch_number + ')')); if (res.ok && !res.demo) setTimeout(() => location.reload(), 1200); }
 async function openTabs() { const res = await post('/api/open-tabs', {}); toast(res.message || ('Opened ' + (res.opened || 0) + ' chat tab(s) — review and Send each yourself')); }
 function countWords(id) { const ta = document.getElementById('dm-' + id); document.getElementById('words-' + id).textContent = (ta.value.trim().match(/\\S+/g) || []).length + ' words (target 65-110)'; }
@@ -181,6 +189,7 @@ def _card(row: dict, *, demo: bool) -> str:
   <div class="lint" id="lint-{pid}">{_esc(row.get('lint_note', ''))}</div>
   <div class="row"{confirm}>
     <button class="subtle" onclick="copyText({pid})">Copy DM</button>
+    <button class="subtle" onclick="copyAndOpen({pid})">Copy &amp; Open</button>
     <button onclick="saveDraft({pid})">Save Edit</button>
     <button class="primary" onclick="openChat({pid})">Open LinkedIn Chat &amp; Pre-fill</button>
     <button class="good" onclick="markSent({pid})">Mark DM Sent</button>
