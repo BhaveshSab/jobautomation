@@ -209,9 +209,35 @@ def _combobox_score(nt: str, norm_want: str) -> int:
     return 0
 
 
+def _combo_match_score(txt: str, want: str) -> int:
+    """Exact option wins; otherwise containment MUST align with word boundaries
+    ("India" must never match "British Indian Ocean Territory")."""
+    score = _combobox_score(_option_norm(txt), _option_norm(want))
+    if 0 < score < 100:
+        w_low = (want or "").strip().lower()
+        if w_low and not re.search(r"(?<![a-z0-9])" + re.escape(w_low) + r"(?![a-z0-9])", (txt or "").lower()):
+            return 0
+    return score
+
+
+def _combo_search_queries(want: str) -> list[str]:
+    """Search texts for a filterable combobox, from most specific to simplest.
+    "+91 India" must also try "India" and "+91" because some dropdowns (Eightfold)
+    filter on the raw typed string and show nothing for a combined dial-code label."""
+    want = (want or "").strip()
+    out: list[str] = []
+    words = " ".join(re.findall(r"[A-Za-z]+", want)).strip()
+    dial = re.search(r"\+?\d{1,4}", want)
+    for q in (want, words, dial.group(0) if dial else "",
+              dial.group(0).lstrip("+") if dial else ""):
+        q = (q or "").strip()
+        if q and q.lower() not in {x.lower() for x in out}:
+            out.append(q)
+    return out[:4]
+
+
 def _find_combobox_option(page, want: str):
     """Best visible option matching `want` across every frame/portal, or None."""
-    norm_want = _option_norm(want)
     for f in page.frames:
         try:
             opts = f.locator(_OPTION_SEL)
@@ -228,7 +254,7 @@ def _find_combobox_option(page, want: str):
                 txt = (o.inner_text() or "").strip()
                 if not txt:
                     continue
-                score = _combobox_score(_option_norm(txt), norm_want)
+                score = _combo_match_score(txt, want)
                 if score > best_score:
                     best_score = score
                     best = o
@@ -326,9 +352,27 @@ def act_combobox(page, a, report: dict) -> bool:
         try:
             if (loc.evaluate("e => e.tagName") or "") == "INPUT" or loc.locator("input").count() > 0:
                 target = loc if (loc.evaluate("e => e.tagName") or "") == "INPUT" else loc.locator("input").first
-                target.fill(want, timeout=1500)
-                page.wait_for_timeout(600)
-                option_loc = _find_combobox_option(page, want)
+                try:
+                    target.fill("", timeout=1000)
+                except Exception:
+                    pass
+                for q in _combo_search_queries(want):
+                    try:
+                        target.fill("", timeout=1000)
+                        try:
+                            target.type(q, delay=25, timeout=2000)
+                        except Exception:
+                            target.fill(q, timeout=1500)
+                    except Exception:
+                        continue
+                    page.wait_for_timeout(700)
+                    option_loc = _find_combobox_option(page, want)
+                    if option_loc is None:
+                        # wider list: some virtualized dropdowns need the full text then a short settle
+                        page.wait_for_timeout(700)
+                        option_loc = _find_combobox_option(page, want)
+                    if option_loc is not None:
+                        break
         except Exception:
             pass
     if option_loc is None:

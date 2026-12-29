@@ -53,6 +53,8 @@ class Lead:
     source: str = ""                # yc | hn-whohiring | remotive | jobicy | remoteok | arbeitnow | himalayas | rss:<name> | launch:... | show-hn | ats:... | linkedin | wellfound | paste
     source_url: str = ""
     role: str = ""
+    requested_role: str = ""      # explicit role Bhavesh typed in Telegram (post link or /hr), not persisted to DB
+    intern_mode: str = ""        # explicit work type from Telegram: remote_only | summer_only | both
     remote: bool = False
     stipend_signal: bool = False    # paid/stipend signal present (local)
     unpaid_signal: bool = False

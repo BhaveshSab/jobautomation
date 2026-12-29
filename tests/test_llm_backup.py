@@ -191,6 +191,12 @@ def test_no_keys_returns_none_without_network(settings, monkeypatch):
         raise AssertionError("no network expected")
 
     monkeypatch.setattr(g.http, "post", boom)
+    # A populated local .env must not leak real keys into this "no keys configured" test.
+    for attr in ("gemini_api_key", "gemini_api_key2", "gemini_api_key3", "gemini_api_key4",
+                 "openrouter_api_key", "openrouter_api_key2",
+                 "groq_api_key", "groq_api_key2", "groq_api_key3", "nvidia_api_key",
+                 "kitani_api_key", "tokenharbor_api_key", "inferaft_api_key", "deepseek_api_key"):
+        setattr(settings, attr, "")
     client = g.GeminiClient(settings)
     assert client.available is False
     assert client.generate_json("hi") is None
@@ -290,7 +296,7 @@ def test_default_backup_order_prefers_strongest_live_model(monkeypatch):
     monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-key")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
     s = Settings()
-    assert s.llm_backup_order == "groq,nvidia,openrouter"
+    assert s.llm_backup_order == "groq,nvidia,openrouter,deepseek"
     assert s.llm_backup_after_failures == 3
     client = g.GeminiClient(s)
     cands = client._backup_candidates("draft")
@@ -360,3 +366,71 @@ def test_backup_uses_nvidia_when_groq_fails(settings, monkeypatch):
     assert calls[0] == (g.GROQ_URL, "openai/gpt-oss-120b")
     assert calls[-1] == (g.NVIDIA_URL, "qwen/qwen4-35b-a3b")
     assert client.last_used_model == "nvidia:qwen/qwen4-35b-a3b"
+
+
+def test_kitani_provider_is_used_with_free_model(settings, monkeypatch):
+    s = _backup_settings(monkeypatch, KITANI_API_KEY="sk_kitani-test",
+                         LLM_BACKUP_ORDER="kitani",
+                         KITANI_MODEL="qwen/qwen4-35b-a3b",
+                         KITANI_MODEL_FALLBACKS="qwen/qwen3.8-27b-uncensored")
+    s.openrouter_api_key = ""
+    s.groq_api_key = s.groq_api_key2 = s.groq_api_key3 = ""
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        calls.append((url, json.get("model"), headers.get("Authorization")))
+        return _ok('{"ok": "kitani"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    assert client.generate_json("hi") == {"ok": "kitani"}
+    assert calls[0] == (g.KITANI_URL, "qwen/qwen4-35b-a3b", "Bearer sk_kitani-test")
+    assert client.last_used_model == "kitani:qwen/qwen4-35b-a3b"
+
+
+def test_tokenharbor_free_model_used_and_paid_402_moves_to_next_model(settings, monkeypatch):
+    s = _backup_settings(monkeypatch, TOKENHARBOR_API_KEY="thk_live_test",
+                         LLM_BACKUP_ORDER="tokenharbor",
+                         TOKENHARBOR_MODEL="deepseek-v4.1-flash:free",
+                         TOKENHARBOR_MODEL_FALLBACKS="deepseek-v4-flash:free")
+    s.openrouter_api_key = ""
+    s.groq_api_key = s.groq_api_key2 = s.groq_api_key3 = ""
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        calls.append((url, json.get("model")))
+        if json.get("model") == "deepseek-v4.1-flash:free":
+            return FakeResp(402, {"error": {"type": "balance_zero", "code": "balance_zero"}})
+        return _ok('{"ok": "tokenharbor"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    assert client.generate_json("hi") == {"ok": "tokenharbor"}
+    assert calls[0][0] == g.TOKENHARBOR_URL
+    assert calls[1] == (g.TOKENHARBOR_URL, "deepseek-v4-flash:free")
+    assert client.last_used_model == "tokenharbor:deepseek-v4-flash:free"
+
+
+def test_inferaft_provider_used_with_free_deepseek(settings, monkeypatch):
+    s = _backup_settings(monkeypatch, INFERAFT_API_KEY="rl_test", LLM_BACKUP_ORDER="inferaft",
+                         INFERAFT_MODEL="deepseek-v4.1-flash")
+    s.openrouter_api_key = ""
+    s.groq_api_key = s.groq_api_key2 = s.groq_api_key3 = ""
+    calls = []
+
+    def fake_post(url, *, json=None, headers=None, timeout=None, **kw):
+        calls.append((url, json.get("model"), headers.get("Authorization")))
+        return _ok('{"ok": "inferaft"}')
+
+    monkeypatch.setattr(g.http, "post", fake_post)
+    client = g.GeminiClient(s)
+    assert client.generate_json("hi") == {"ok": "inferaft"}
+    assert calls[0] == (g.INFERAFT_URL, "deepseek-v4.1-flash", "Bearer rl_test")
+
+
+def test_available_with_only_new_provider_keys(settings):
+    settings.openrouter_api_key = ""
+    settings.groq_api_key = ""
+    settings.nvidia_api_key = ""
+    settings.kitani_api_key = "sk_kitani-test"
+    assert g.GeminiClient(settings).available is True

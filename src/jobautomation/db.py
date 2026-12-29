@@ -769,6 +769,17 @@ class Database:
     def tomba_daily_spend(self, n: int = 1) -> int:
         return int(self.kv_incr(f"tomba_{ist_today()}", int(n)))
 
+    # Daily Tomba circuit breaker: after the first 429/cap hit, stay off until next IST day.
+    def tomba_breaker_active(self) -> bool:
+        return self.kv_get("tomba_breaker_day", "") == ist_today()
+
+    def tomba_breaker_trip(self, reason: str = "") -> None:
+        self.kv_set("tomba_breaker_day", ist_today())
+        self.kv_set("tomba_breaker_reason", str(reason or "http_429")[:80])
+
+    def tomba_breaker_reason(self) -> str:
+        return self.kv_get("tomba_breaker_reason", "") or "http_429"
+
     # ---- SalesQL MCP / Reoon daily ledgers (IST date rollover; SalesQL enrich + verify are separate pools) ----
     def salesql_daily_used(self) -> int:
         try:

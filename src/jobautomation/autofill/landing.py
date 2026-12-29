@@ -302,7 +302,7 @@ def _auth_wall_note(page, blocker: str, where: str) -> str:
         path = ""
     if any(k in path for k in _AUTH_PATH_HINTS):
         return ("sign-in required — the portal opened its account login/registration page. "
-                "Log in (or register) in this browser window, then re-run /fill — "
+                "Sign in (or register) in this browser window, then send 'fill' in Telegram to continue — "
                 "I never type passwords or 2FA codes")
     return base
 
@@ -318,6 +318,16 @@ def _terminal_note(page) -> str:
     if _CLOSED_RX.search(txt):
         return "applications are closed for this posting — nothing to fill"
     return ""
+
+
+def _in_main_container(el) -> bool:
+    try:
+        return bool(el.evaluate(
+            "e => !!e.closest('main, article, [role=main], #job-description, .job-description, "
+            "[data-automation-id*=jobPosting], form, dialog, [role=dialog]')"
+        ))
+    except Exception:
+        return False
 
 
 def _tag_and_click(page, el) -> bool:
@@ -514,6 +524,11 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
             log.warning("candidate scan failed: %s", e)
 
         threshold = 100 if tokens else 15
+        if tokens and best is not None and best_score < threshold and _in_main_container(best):
+            # A single Apply button inside the job's main content (e.g. Amazon A to Z "Apply now"):
+            # no candidate carried the job id, so accept this main-content trigger when no other
+            # apply candidate exists outside it (similar cards were already filtered out).
+            threshold = 15
         if one_click is not None and best_score < threshold:
             # Instant-apply button: clicking would submit the saved profile with no form and no
             # review step. Never click — hand it to the human with the button in view.
@@ -541,12 +556,19 @@ def _run_landing_core(page, cfg, jd_excerpt_out: list | None = None) -> LandingR
                     page.wait_for_timeout(500)
                 except Exception:
                     break
-                if not domain_allowed(page.url or "", initial_domain):
-                    return LandingResult("failed", rnd,
-                                         f"stopped: the page left the application domain ({domain_of(page.url or '')})", jd, job_id)
                 blocker = detect_blocker(page)
                 if blocker:
                     return LandingResult("paused_human", rnd, _auth_wall_note(page, blocker, "after Apply click"), jd, job_id)
+                try:
+                    _click_path = urllib.parse.urlsplit(page.url or "").path.lower()
+                except Exception:
+                    _click_path = ""
+                if any(k in _click_path for k in _AUTH_PATH_HINTS):
+                    return LandingResult("paused_human", rnd,
+                                         _auth_wall_note(page, "login", "after Apply click"), jd, job_id)
+                if not domain_allowed(page.url or "", initial_domain):
+                    return LandingResult("failed", rnd,
+                                         f"stopped: the page left the application domain ({domain_of(page.url or '')})", jd, job_id)
                 if _form_present(page):
                     return LandingResult("form", rnd, f"landing click -> form (round {rnd})", jd, job_id)
             try:

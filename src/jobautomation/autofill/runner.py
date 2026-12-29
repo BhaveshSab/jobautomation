@@ -148,6 +148,20 @@ def _page_signature(page) -> str:
         return ""
 
 
+def _field_signature(page) -> str:
+    """Fingerprint of ONLY the form controls (ignores validation/help text changes)."""
+    try:
+        return page.evaluate(
+            """() => Array.from(document.querySelectorAll('input:not([type=hidden]), textarea, select'))
+              .map(el => [el.tagName || '', el.id || '', el.getAttribute('name') || '', el.getAttribute('type') || '',
+                          el.getAttribute('aria-label') || '', (el.labels && el.labels[0] ? el.labels[0].innerText : ''),
+                          (el.offsetParent !== null || el.getClientRects().length > 0) ? '1' : '0']
+                         .join('|')).join('~')"""
+        ) or ""
+    except Exception:
+        return ""
+
+
 def _find_safe_nav(page):
     """Locate a visible safe wizard-navigation button (never a final submit)."""
     import re as _re
@@ -229,7 +243,8 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
              client=None, db=None, notify=None, dry_run: bool = False,
              resume_path: str = "", wait_human: bool = True,
              screenshot: bool = False, max_steps: int | None = None,
-             run_id: int | None = None, close_browser: bool = False) -> RunResult:
+             run_id: int | None = None, close_browser: bool = False,
+             resume_run: bool = False) -> RunResult:
     cfg = cfg or AutofillConfig.from_env()
     ok, why = _valid_url(url)
     domain = _domain(url)
@@ -268,7 +283,14 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
 
     from . import browser
     try:
-        sess = browser.open_session(cfg)
+        if resume_run:
+            sess = browser.find_retained_session(cfg)
+            if sess is None and cfg.cdp_url:
+                sess = browser.attach_cdp(cfg)
+            if sess is None:
+                sess = browser.open_session(cfg)
+        else:
+            sess = browser.open_session(cfg)
     except Exception as e:  # noqa: BLE001
         _db_update(db, run_id, status="failed", error=str(e)[:300])
         if notify:
@@ -284,9 +306,20 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
 
     try:
         if notify:
-            notify(f"🌐 Opened {domain} — scanning for the apply flow…")
-        page = sess.page
-        page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            if resume_run:
+                notify(f"▶️ Continuing {domain} from the current browser page…")
+            else:
+                notify(f"🌐 Opened {domain} — scanning for the apply flow…")
+        page = browser.session_page(sess)
+        sess.page = page
+        if resume_run and (page.url or "").startswith("http"):
+            # Human signed in / completed the step in this tab: stay on the page, never navigate away.
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+        else:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
         _wait_for_dom_ready(page, timeout_ms=25000)
     except Exception as e:  # noqa: BLE001
         _db_update(db, run_id, status="failed", error=str(e)[:300])
@@ -318,10 +351,10 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             pass
         if wait_human:
             # Interactive CLI only: the human completes the step in the open browser, then presses
-            # Enter here. In bot/daemon mode (wait_human=False) the single "Paused for you" notice
-            # below is sent instead — no terminal prompt exists there.
+            # Enter here. In bot/daemon mode (wait_human=False) the "Paused" notice below asks the
+            # user to send 'fill' in Telegram instead.
             if notify:
-                notify(f"⏸️ Bhavesh, I paused on {domain}: {landing_res.note} — complete it in the browser window, then press Enter in the terminal. I never type credentials.")
+                notify(f"⏸️ Bhavesh, I paused on {domain}: {landing_res.note} — finish it in the browser window, then send 'fill' in Telegram to continue. I never type credentials.")
             _wait_human("\n>>> Complete the sign-in / challenge in the browser window, then press Enter to continue…")
             # re-scan after resume (guard re-armed while the automation drives again)
             try:
@@ -343,7 +376,14 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
             sess.set_guard("released")      # window stays open for the human to take over
         except Exception:
             pass
-        msg = (f"⏸️ Paused for you on {domain}: {landing_res.note} (browser is open — take it from here)"
+        if status == "paused_human":
+            try:
+                if db is not None and run_id is not None:
+                    db.kv_set("autofill:last_run", str(run_id))
+                    db.kv_set("autofill:last_url", url)
+            except Exception:
+                pass
+        msg = (f"⏸️ Paused for you on {domain}: {landing_res.note}\nSign in or finish the step in the open browser window, then send 'fill' in Telegram to continue filling. Nothing was submitted."
                if status == "paused_human" else f"⚠️ Autofill stopped on {domain}: {landing_res.note}")
         if notify:
             notify(msg)
@@ -379,6 +419,9 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
         nonlocal page
         total = 0
         attention: list[dict] = []
+        att_keys: set[str] = set()
+        filled_keys: set[tuple[str, str]] = set()
+        reveal_rescans = 0
         page_errors: list[str] = []
         blocker_labels: list[str] = []
         status = "ready_for_review"
@@ -407,47 +450,74 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
                 return {"status": "dry_run", "filled": 0, "attention": [], "page_errors": [],
                         "blocker_labels": [], "actions": [a.to_dict() for a in actions]}
 
+            sig_before_actions = _field_signature(page)
+            unmarked_before = verifier.count_unmarked_visible(page)
             results = actor.perform_actions(page, actions)
             verifier.tag_results(page, results)
             ver = verifier.verify_actions(page, perception.fields, actions, results)
-            total += int(ver.get("filled") or 0)
-            attention.extend(ver.get("attention") or [])
+            new_ids = ver.get("new_filled_ids")
+            if new_ids is not None:
+                for jid in new_ids:
+                    f = field_index.get(jid)
+                    key = (f.label or f.name or f.placeholder or jid) if f else jid
+                    filled_keys.add((page.url or "", key))
+                total = len(filled_keys)
+            else:
+                total += int(ver.get("new_filled", ver.get("filled") or 0) or 0)
+            for a in ver.get("attention") or []:      # dedupe across passes / pages
+                akey = (a.get("label") or a.get("ja_id") or "").strip().lower()
+                if akey and akey not in att_keys:
+                    att_keys.add(akey)
+                    attention.append(a)
             page_errors.extend(ver.get("page_errors") or [])
+            sig_changed = _field_signature(page) != sig_before_actions
+            log.debug("form step %s: actions=%s new_filled=%s new_visible=%s sig_changed=%s url=%s",
+                      _step, len(actions), ver.get("new_filled"), ver.get("new_visible_fields"),
+                      sig_changed, page.url)
 
+            # Only re-scan when our actions actually REVEALED additional controls (unmarked count
+            # grew vs before actions) and the field signature changed. Persistent unmarked widgets
+            # (recaptcha wrappers, react-select internals) must not loop the runner, and rescans are capped.
+            if (reveal_rescans < 4 and sig_changed
+                    and int(ver.get("new_visible_fields") or 0) > int(unmarked_before)):
+                reveal_rescans += 1
+                continue   # conditional reveal / lazy-loaded fields — re-scan before stopping
             if _has_final_submit_visible(page):
                 return {"status": "ready_for_review", "filled": total, "attention": attention,
                         "page_errors": page_errors, "blocker_labels": []}
             blockers = _required_blockers(perception, results)
             blocker_labels = _labels_for(blockers, field_index)
+            # Multi-page forms: advance to the next page even when some fields are left for the human,
+            # so every page gets filled. Never click a final submit (checked above). A validation
+            # block (same page + same fields) stops the loop instead of clicking in circles.
             advanced = False
-            if not blockers and not ver.get("attention") and ver.get("new_visible_fields", 0) == 0:
-                nav_el, nav_label = _find_safe_nav(page)
-                if nav_el is not None:
-                    try:
-                        before_sig = _page_signature(page)
-                        nav_el.scroll_into_view_if_needed(timeout=1500)
-                        nav_el.click(timeout=3000)
-                        # Multi-page wizards (Tally / Google Forms / Workday steps): wait for the
-                        # next page's fields to paint before re-perceiving. If nothing changes the
-                        # click was rejected (e.g. validation) — stop instead of clicking in circles.
-                        changed = False
-                        for _w in range(16):
-                            page.wait_for_timeout(400)
-                            if _page_signature(page) != before_sig:
-                                changed = True
-                                break
-                        if changed:
-                            page.wait_for_timeout(500)
-                            advanced = True
-                            log.info("advanced wizard via %r", nav_label)
-                        else:
-                            log.info("safe-nav click on %r did not change the page — stopping here", nav_label)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("safe-nav click failed: %s", e)
+            nav_el, nav_label = _find_safe_nav(page)
+            if nav_el is not None:
+                try:
+                    before_url = page.url or ""
+                    before_sig = _page_signature(page)
+                    before_fields = _field_signature(page)
+                    nav_el.scroll_into_view_if_needed(timeout=1500)
+                    nav_el.click(timeout=3000)
+                    changed = False
+                    for _w in range(16):
+                        page.wait_for_timeout(400)
+                        if page.url != before_url:
+                            changed = True
+                            break
+                        if _page_signature(page) != before_sig and _field_signature(page) != before_fields:
+                            changed = True
+                            break
+                    if changed:
+                        page.wait_for_timeout(500)
+                        advanced = True
+                        log.info("advanced wizard via %r", nav_label)
+                    else:
+                        log.info("safe-nav click on %r did not change the page — stopping here", nav_label)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("safe-nav click failed: %s", e)
             if advanced:
                 continue
-            if ver.get("new_visible_fields", 0) > 0:
-                continue   # conditional reveal — re-scan
             return {"status": "ready_for_review" if not blocker_labels else "paused_human",
                     "filled": total, "attention": attention, "page_errors": page_errors,
                     "blocker_labels": blocker_labels}
@@ -512,8 +582,14 @@ def run_fill(url: str, *, cfg: AutofillConfig | None = None, profile: dict | Non
     needs_review = len(all_attention)
     if status == "paused_human":
         note = f"paused — {phase_note or ('required field(s): ' + ', '.join(blocker_labels) if blocker_labels else 'a human step is required')}"
+        try:
+            if db is not None and run_id is not None:
+                db.kv_set("autofill:last_run", str(run_id))
+                db.kv_set("autofill:last_url", url)
+        except Exception:
+            pass
         if notify:
-            notify(f"⏸️ Paused on {domain} — browser is open. {note}")
+            notify(f"⏸️ Paused on {domain} — browser is open. {note}\nFinish the step or sign in there, then send 'fill' in Telegram to continue filling. Nothing was submitted.")
         _db_update(db, run_id, status="paused_human", filled_count=total_filled,
                    needs_review_count=needs_review, job_id=job_id,
                    qa_lint_warnings=json.dumps(qa_warnings[:30])[:2000],

@@ -78,17 +78,19 @@ def _pick_technical_page_url(homepage_html: str, base_url: str) -> str:
         if re.search(r"/(docs|documentation)(/|$)", path_l):
             score = 100
         elif re.search(r"/changelog(/|$)", path_l):
+            score = 95
+        elif re.search(r"/(engineering|research)(/|$)", path_l):
             score = 90
         elif scheme_host == "github.com":
             parts = [p for p in sp.path.split("/") if p]
             if len(parts) == 2 and parts[0].lower() not in ("features", "topics", "collections", "marketplace", "login"):
                 score = 85
+            elif len(parts) >= 4 and parts[2].lower() in ("issues", "pull", "releases", "blob"):
+                score = 80
         elif re.search(r"/(api|reference)(/|$)", path_l):
             score = 75
         elif scheme_host == base_host and re.search(r"/blog(/|$)", path_l):
-            score = 40
-        elif scheme_host == base_host and re.search(r"/careers(/|$)", path_l):
-            score = 30
+            score = 60
         if score and all(c[1] != clean for c in candidates):
             candidates.append((score, clean))
     if not candidates:
@@ -1375,15 +1377,37 @@ class TombaClient:
         self._rate_limit_giveups = 0
         self.cap = max(0, int(getattr(settings, "tomba_daily_cap", 2) if getattr(settings, "tomba_daily_cap", 2) is not None else 2))
         self.timeout = max(180, int(getattr(settings, "tomba_timeout_seconds", 180) or 180))
+        try:
+            self.min_interval = max(0.0, float(getattr(settings, "tomba_min_interval_seconds", 2.0) or 0.0))
+        except (TypeError, ValueError):
+            self.min_interval = 2.0
+        self._last_call = 0.0
         self.last_error = ""
+
+    def _breaker_active(self) -> bool:
+        try:
+            if self.db is not None and self.db.tomba_breaker_active():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return self.rate_limited
+
+    def _trip_breaker(self, reason: str = "http_429"):
+        self.rate_limited = True
+        self.last_error = reason
+        try:
+            if self.db is not None:
+                self.db.tomba_breaker_trip(reason)
+        except Exception:  # noqa: BLE001
+            pass
 
     def skip_reason(self) -> str:
         if not (self.key and self.secret):
             return "no_key"
         if self.disabled:
             return "disabled"
-        if self.rate_limited:
-            return "throttled_429"
+        if self._breaker_active():
+            return "daily_breaker"
         if self.cap_reached():
             return "daily_cap"
         return ""
@@ -1394,10 +1418,28 @@ class TombaClient:
 
     @property
     def available(self) -> bool:
-        return bool(self.key and self.secret) and not self.disabled and not self.rate_limited and not self.cap_reached()
+        return (bool(self.key and self.secret) and not self.disabled
+                and not self._breaker_active() and not self.cap_reached())
 
     def cap_reached(self) -> bool:
         return self.db.tomba_daily_used() >= self.cap
+
+    @staticmethod
+    def _valid_domain(domain: str) -> bool:
+        d = normalize_domain(domain or "")
+        if not d or "." not in d or d.startswith("-") or d.endswith("-"):
+            return False
+        if is_blocked_domain(d) or is_freemail(d):
+            return False
+        return True
+
+    def _pace(self):
+        now = time.monotonic()
+        if self._last_call and self.min_interval > 0:
+            wait = self.min_interval - (now - self._last_call)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_call = time.monotonic()
 
     @staticmethod
     def _retry_after(r, default: float = 5.0) -> float:
@@ -1429,10 +1471,18 @@ class TombaClient:
         return "api_key_expired" in str(getattr(r, "text", "") or "").lower()
 
     def _get(self, path: str, params: dict):
-        """GET with 429 Retry-After backoff + api_key_expired circuit breaker. Returns response or None."""
+        """GET with daily 429/cap breaker + api_key_expired circuit breaker. Returns response or None.
+
+        After the first 429 the breaker trips for the rest of the IST day (persisted in SQLite),
+        so later leads/runs skip Tomba without any HTTP call until tomorrow.
+        """
+        if self._breaker_active():
+            self.last_error = "daily_breaker"
+            return None
         url = f"{self.BASE}/{path.lstrip('/')}"
         self.last_error = ""
-        for attempt in range(3):
+        for attempt in range(1):
+            self._pace()
             try:
                 r = http.get(url, params=params, headers=self.headers, timeout=self.timeout)
             except Exception as e:  # noqa: BLE001
@@ -1440,19 +1490,8 @@ class TombaClient:
                 log.warning("Tomba request failed (%s): %s", path, redact_secrets(type(e).__name__))
                 return None
             if r.status_code == 429:
-                self.last_error = "http_429"
-                delay = self._retry_after(r)
-                log.info("Tomba HTTP 429 on %s — honoring Retry-After %.1fs (attempt %d/3)", path, delay, attempt + 1)
-                if attempt < 2:
-                    time.sleep(delay)
-                    continue
-                log.warning("Tomba still rate-limited after retries — skipping for this lead")
-                self._rate_limit_giveups += 1
-                if self._rate_limit_giveups >= 2:
-                    # Persistent 429: stop paying 3x Retry-After sleeps on every later lead this run
-                    self.rate_limited = True
-                    log.warning("Tomba persistently rate-limited (HTTP 429) — skipping Tomba for the rest of this run "
-                                "(failing through to the next finder)")
+                self._trip_breaker("http_429")
+                log.warning("Tomba HTTP 429 on %s — daily circuit breaker OPEN; Tomba skipped until next IST day", path)
                 return None
             if self._is_expired_key(r):
                 self.disabled = True
@@ -1520,11 +1559,14 @@ class TombaClient:
     def _spend_lookup(self):
         if self.db.tomba_daily_used() < self.cap:
             self.db.tomba_daily_spend(1)
+        if self.cap_reached():
+            self._trip_breaker("daily_cap")
+            log.warning("Tomba daily cap reached — Tomba skipped until next IST day")
 
     def find_email(self, first: str, last: str, domain: str) -> dict | None:
         """GET /v1/email-finder?domain=&first_name=&last_name="""
         domain = normalize_domain(domain)
-        if not self.available or not domain:
+        if not self.available or not self._valid_domain(domain):
             return None
         first, last = (first or "").strip(), (last or "").strip()
         if not first and not last:
@@ -1555,7 +1597,7 @@ class TombaClient:
     def domain_search(self, domain: str, limit: int = 5) -> list[dict]:
         """GET /v1/domain-search — ONLY used when no named founder exists."""
         domain = normalize_domain(domain)
-        if not self.available or not domain:
+        if not self.available or not self._valid_domain(domain):
             return []
         lim = max(1, int(limit or 1))
         r = self._get("domain-search", {"domain": domain, "limit": lim})
@@ -1833,7 +1875,13 @@ class SalesQLMCPClient:
 
     def __init__(self, settings, db):
         self.url = (getattr(settings, "salesql_mcp_url", "") or "https://mcp.salesql.com/mcp").strip()
-        self.key = (getattr(settings, "salesql_mcp_key", "") or "").strip()
+        self.keys = []
+        for k in (getattr(settings, "salesql_mcp_key", ""), getattr(settings, "salesql_backup_mcp_key", "")):
+            k = (k or "").strip()
+            if k and k not in self.keys:
+                self.keys.append(k)
+        self._key_idx = 0
+        self.key = self.keys[0] if self.keys else ""
         self.settings = settings
         self.db = db
         self.disabled = False              # run-level circuit breaker
@@ -1890,7 +1938,28 @@ class SalesQLMCPClient:
             return "daily_cap"
         return ""
 
+    def _switch_key(self, reason: str) -> bool:
+        """Rotate to the backup SalesQL MCP key (if any) after auth/credits/scope failure."""
+        if len(self.keys) <= 1 or self._key_idx + 1 >= len(self.keys):
+            return False
+        self._key_idx += 1
+        self.key = self.keys[self._key_idx]
+        self.disabled = False
+        self.breaker_reason = ""
+        self.enrichment_disabled = False
+        self.verification_disabled = False
+        self._initialized = False
+        self._session_id = ""
+        self._tools = {}
+        self._status_loaded = False
+        self.account = {}
+        self.last_error = ""
+        log.warning("SalesQL MCP switching to backup key #%d after %s", self._key_idx + 1, reason)
+        return True
+
     def _breaker(self, reason: str):
+        if self._switch_key(reason):
+            return
         self.disabled = True
         self.breaker_reason = reason
         self.last_error = reason
@@ -1946,6 +2015,8 @@ class SalesQLMCPClient:
         return "unknown"
 
     def _disable_credits(self, tool: str = ""):
+        if self._switch_key("insufficient_credits"):
+            return
         t = (tool or "").lower()
         if t.startswith("verify"):
             self.verification_disabled = True
@@ -2177,19 +2248,56 @@ class SalesQLMCPClient:
             return None, self._classify_error(err_text, "", tool=name)
         return payload, ""
 
+    PARAM_ALIASES = {
+        "enrich_person": {"name": "full_name", "domain": "organization_domain",
+                         "companydomain": "organization_domain", "company": "organization_name",
+                         "organization": "organization_name"},
+        "search_organizations": {"company": "name", "names": "name", "query": "name",
+                                "companyname": "name"},
+        "search_people": {"company": "organization_name", "organization": "organization_name"},
+    }
+
+    @staticmethod
+    def _norm_key(k) -> str:
+        return str(k).lower().replace("_", "")
+
     def _tool_args(self, name: str, wanted: dict) -> dict:
-        """Use the tool's inputSchema parameter names (from tools/list) when building arguments."""
+        """Build tool arguments from the live inputSchema.
+
+        The real SalesQL MCP schema wraps every tool argument in a top-level `params` object
+        (required=["params"]) and uses names like `organization_domain` / `organization_uuids`.
+        Older/flat test schemas are still supported unchanged.
+        """
         schema = (self._tools.get(name) or {}).get("inputSchema") or {}
         props = schema.get("properties") if isinstance(schema, dict) else None
         if not isinstance(props, dict) or not props:
-            return {k: v for k, v in wanted.items() if v not in (None, "")}
-        norm = {str(k).lower().replace("_", ""): k for k in props}
-        out: dict = {}
+            return {k: v for k, v in wanted.items() if v not in (None, "", [], {})}
+        aliases = self.PARAM_ALIASES.get(name, {})
+        # Nested `params` wrapper (current SalesQL MCP schema)
+        params_schema = props.get("params")
+        if isinstance(params_schema, dict) and isinstance(params_schema.get("properties"), dict):
+            inner = params_schema["properties"]
+            norm = {self._norm_key(k): k for k in inner}
+            out: dict = {}
+            for k, v in wanted.items():
+                if v in (None, "", [], {}):
+                    continue
+                nk = aliases.get(self._norm_key(k), self._norm_key(k))
+                actual = inner_key = norm.get(nk)
+                if not actual:
+                    actual = k if k in inner else None
+                if actual and actual not in out:
+                    out[actual] = v
+            return {"params": out}
+        # Flat schema fallback
+        norm = {self._norm_key(k): k for k in props}
+        out = {}
         for k, v in wanted.items():
-            if v in (None, ""):
+            if v in (None, "", [], {}):
                 continue
-            actual = k if k in props else norm.get(str(k).lower().replace("_", ""))
-            if actual:
+            nk = aliases.get(self._norm_key(k), self._norm_key(k))
+            actual = norm.get(nk) or (k if k in props else None)
+            if actual and actual not in out:
                 out[actual] = v
         return out
 
@@ -2260,16 +2368,20 @@ class SalesQLMCPClient:
 
     # ---- tool wrappers ----
     def search_organizations(self, domain: str, company: str = ""):
+        q = company or domain
         return self.call_tool("search_organizations", {
-            "domain": domain, "company_domain": domain, "company": company or domain,
-            "name": company or domain, "query": company or domain, "limit": 5,
+            "name": [q] if q else [], "company_domain": domain, "company_name": q,
+            "query": q, "limit": 5, "page_size": 20,
         })
 
-    def search_people(self, domain: str, company: str = "", organization: str = ""):
+    def search_people(self, domain: str, company: str = "", organization: str = "",
+                      organization_uuids: list[str] | None = None,
+                      full_names: list[str] | None = None):
         return self.call_tool("search_people", {
-            "domain": domain, "company_domain": domain, "company": company or domain,
-            "organization": organization, "organization_name": organization or company or domain,
-            "limit": 10,
+            "company_domain": domain, "organization_name": organization or company or domain,
+            "organization_uuids": list(organization_uuids) if organization_uuids else None,
+            "full_names": list(full_names) if full_names else None,
+            "limit": 10, "page_size": 20,
         })
 
     def enrich_person(self, *, linkedin_url: str = "", name: str = "", first_name: str = "",
@@ -2338,11 +2450,34 @@ class SalesQLMCPClient:
         if not payload:
             return ""
         for d in _iter_dicts(payload):
-            for k in ("name", "organization_name", "company_name", "organization", "company", "id"):
+            for k in ("uuid", "organization_uuid", "name", "organization_name", "company_name", "organization", "company", "id"):
                 v = d.get(k)
                 if isinstance(v, str) and v.strip():
                     return v.strip()
         return ""
+
+    @staticmethod
+    def pick_organization_match(payload, domain: str = "", company: str = "") -> dict:
+        """Pick the best matching organization result -> {'uuid': ..., 'name': ...}."""
+        best = None
+        want_domain = normalize_domain(domain or "")
+        want_name = (company or "").strip().lower()
+        for d in _iter_dicts(payload or {}):
+            uuid = str(d.get("uuid") or d.get("organization_uuid") or d.get("id") or "").strip()
+            name = str(d.get("name") or d.get("organization_name") or d.get("company_name") or "").strip()
+            wd = str(d.get("website_domain") or d.get("domain") or "").strip()
+            if not uuid and not name:
+                continue
+            score = 0
+            if want_domain and wd and normalize_domain(wd) == want_domain:
+                score += 10
+            if want_name and name and name.lower() == want_name:
+                score += 5
+            if best is None or score > best[0]:
+                best = (score, uuid, name)
+        if not best:
+            return {"uuid": "", "name": ""}
+        return {"uuid": best[1], "name": best[2]}
 
     @staticmethod
     def parse_people(payload) -> list[dict]:
@@ -2522,6 +2657,38 @@ class Enricher:
     def _verify(self, email: str, use_hunter: bool = True) -> tuple[str, str]:
         st, det, _ = self._verify_with_meta(email)
         return st, det
+
+    def _verify_pattern_guess(self, email: str) -> tuple[str, str, str]:
+        """Verify a guessed address DIRECTLY with Reoon, then Hunter verifier.
+
+        Uses zero finder credits and does NOT call ZeroBounce/SalesQL. Returns (status, detail, verifier)."""
+        rn = self.reoon
+        if rn.available:
+            res = rn.verify(email) or {}
+            st = normalize_verify_status(res.get("status") or "")
+            raw = str(res.get("raw_status") or st or "unknown")
+            if st in (VERIFY_VALID, VERIFY_CATCH_ALL, VERIFY_INVALID):
+                self._note_verifier("reoon",
+                                    "accepted" if st == VERIFY_VALID else
+                                    ("catch_all" if st == VERIFY_CATCH_ALL else "rejected"), raw)
+                return st, str(res.get("detail") or f"reoon:{raw}"), "reoon"
+            self._note_verifier("reoon", "error" if res.get("error") else "unknown",
+                                str(res.get("error") or raw))
+        hv = self.hunter.verify if (self.hunter.available and getattr(self.settings, "hunter_verify", True)) else None
+        if hv is not None:
+            try:
+                raw = hv(email)
+            except Exception:  # noqa: BLE001
+                raw = None
+            st = normalize_verify_status(raw) if raw else ""
+            if st and st != VERIFY_UNKNOWN:
+                self._note_verifier("hunter_verifier",
+                                    "accepted" if st == VERIFY_VALID else
+                                    ("catch_all" if st == VERIFY_CATCH_ALL else "rejected"), st)
+                return st, f"hunter_verifier:{st}", "hunter_verifier"
+            self._note_verifier("hunter_verifier", "error" if raw is None else "unknown",
+                                "no_result" if raw is None else st)
+        return VERIFY_UNKNOWN, "pattern guess: no Reoon/Hunter verifier available", "none"
 
     @staticmethod
     def _person_priority(p: dict) -> int:
@@ -2881,19 +3048,39 @@ class Enricher:
                 tried.add(email)
 
         if domain and people and getattr(self.settings, "pattern_guess_verify", False):
-            p = people[0]
-            for cand in guess_patterns(p["first"], p.get("last", ""), domain)[:3]:
-                if cand in tried or self.db.email_bounced(cand):
+            # Pattern + Verify: zero finder credits. Generate the 3 standard patterns
+            # (first@, first.last@, f.last@), verify directly with Reoon -> Hunter verifier.
+            pattern_attempted = False
+            pattern_catch_all = False
+            for p in people[:4]:
+                if _named_reached():
+                    break
+                first = p.get("first") or (p.get("name") or "").split(" ")[0]
+                if not first:
                     continue
-                st, det, verifier = self._verify_with_meta(cand)
-                if st == VERIFY_CATCH_ALL and not self.settings.allow_accept_all_send:
-                    _remember_catchall(cand, p["first"], p.get("last", ""), p.get("name", ""),
-                                       p.get("role") or "unknown", "pattern", verifier, det)
-                elif _acceptable(st):
-                    return self._stamp(lead, cand, "pattern", det, status=st, verifier=verifier,
-                                       role=p.get("role") or "unknown", name=p.get("name", p["first"]),
-                                       first=p["first"], last=p.get("last", ""))
-                tried.add(cand)
+                for cand in guess_patterns(first, p.get("last", ""), domain)[:3]:
+                    if cand in tried or self.db.email_bounced(cand):
+                        continue
+                    pattern_attempted = True
+                    tried.add(cand)
+                    st, det, verifier = self._verify_pattern_guess(cand)
+                    if st == VERIFY_CATCH_ALL:
+                        _remember_catchall(cand, first, p.get("last", ""), p.get("name", ""),
+                                           p.get("role") or "unknown", "pattern", verifier,
+                                           f"found_catch_all: {det}")
+                        self._note_finder("pattern", "catch_all", "found_catch_all")
+                        pattern_catch_all = True
+                        break  # catch-all domain: skip remaining pattern guesses
+                    if _acceptable(st):
+                        self._note_finder("pattern", "accepted", "1_contact(s)")
+                        return self._stamp(lead, cand, "pattern", det, status=st, verifier=verifier,
+                                           role=p.get("role") or "unknown", name=p.get("name", first),
+                                           first=first, last=p.get("last", ""))
+                if pattern_catch_all:
+                    break
+            if pattern_attempted and not pattern_catch_all and not any(
+                    a.get("provider") == "pattern" for a in self._finder_attempts):
+                self._note_finder("pattern", "miss", "no_email")
 
         # --- 6) Settle on catch-all candidate if found (held unless ALLOW_ACCEPT_ALL_SEND=1) ---
         if held_candidate is not None:
@@ -2903,7 +3090,11 @@ class Enricher:
                                name=h["name"], first=h["first"], last=h["last"])
             if not self.settings.allow_accept_all_send:
                 lead.status = STATUS_HELD_ACCEPT_ALL
-                lead.last_error = "catch-all (catch_all) email held for manual review (ALLOW_ACCEPT_ALL_SEND=0)"
+                if h.get("provider") == "pattern":
+                    lead.last_error = ("found_catch_all: catch-all domain; pattern guesses skipped "
+                                       "(ALLOW_ACCEPT_ALL_SEND=0)")
+                else:
+                    lead.last_error = "catch-all (catch_all) email held for manual review (ALLOW_ACCEPT_ALL_SEND=0)"
             else:
                 lead.status = STATUS_ENRICHED
             return lead
@@ -3340,8 +3531,11 @@ class Enricher:
             if org_err:
                 self._note_finder("salesql", "error", org_err)
                 return
-            org_hint = sq.pick_organization(org_payload)
-            people_payload, pp_err = sq.search_people(domain, company, org_hint)
+            org_match = sq.pick_organization_match(org_payload, domain, company)
+            org_hint = org_match.get("name") or sq.pick_organization(org_payload)
+            org_uuids = [org_match["uuid"]] if org_match.get("uuid") else None
+            people_payload, pp_err = sq.search_people(domain, company, org_hint,
+                                                       organization_uuids=org_uuids)
             if pp_err:
                 self._note_finder("salesql", "error", pp_err)
                 return

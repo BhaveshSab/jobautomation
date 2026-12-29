@@ -1123,3 +1123,38 @@ def test_subquestion_answers_map_rebuilds_numbered_paragraphs():
     # a complete prose answer is left untouched
     full = "1a. Built AuditLens.\n\n1b. Problem.\n\n1c. Results."
     assert qa_writer._assemble_subq_answer(full, raw, subqs) == full
+
+
+# ---------------- review fixes: LLM array JSON, strict offline templates, non-essay fields ----------------
+
+def test_parse_json_loose_wraps_bare_action_array():
+    from jobautomation.gemini import parse_json_loose
+    out = parse_json_loose('[{"ja_id": "f0-0001", "action": "skip", "needs_human": true}]')
+    assert out == {"actions": [{"ja_id": "f0-0001", "action": "skip", "needs_human": True}]}
+    assert parse_json_loose('{"ok": true}') == {"ok": True}
+
+
+def test_offline_qa_leaves_unrelated_question_blank():
+    facts = qa_writer.load_facts(PROFILE)
+    res = qa_writer.write_answer(None, "Describe a time you disagreed with a manager and how you handled it.",
+                                 facts=facts, jd_excerpt="", rows=4)
+    assert res["needs_human"] and not (res.get("text") or "").strip()
+
+
+def test_offline_template_gate_requires_matching_question_text():
+    assert qa_writer._offline_allowed("Tell us about yourself.", "tell_about_yourself")
+    assert not qa_writer._offline_allowed("Describe a time you disagreed with a manager.", "tell_about_yourself")
+    assert qa_writer._offline_allowed("Why are you a good fit for this role?", "why_fit")
+    assert not qa_writer._offline_allowed("Are you willing to relocate?", "why_fit")
+
+
+def test_long_question_label_on_combobox_is_not_essay_capable():
+    from jobautomation.autofill.mapper import _is_essay_capable
+    f = make_field("f0-1", "Why do you want to work here? " * 6, "combobox", tag="input", role="combobox")
+    assert not _is_essay_capable(f)
+
+
+def test_combo_search_queries_tries_name_and_dial_code_separately():
+    from jobautomation.autofill.actor import _combo_search_queries
+    assert _combo_search_queries("+91 India") == ["+91 India", "India", "+91", "91"]
+    assert _combo_search_queries("India") == ["India"]

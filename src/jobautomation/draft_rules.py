@@ -30,15 +30,25 @@ ROLE_PHRASES: dict[str, str] = {
     "devops": "DevOps",
 }
 DEFAULT_ROLE_KIND = "software"
-INTRO_PREFIX = "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote "
+INTRO_LOOKING = "I'm a 3rd-year EE student at PEC Chandigarh looking for "
+INTRO_PREFIX_BASE = INTRO_LOOKING + "a "
+INTRO_PREFIX = INTRO_PREFIX_BASE + "remote "
 INTRO_TEMPLATE = INTRO_PREFIX + "{role} internship."
 # Legacy constant kept for callers/tests that expect the old backend wording; new drafts use intro_line(kind).
 INTRO_LINE = INTRO_TEMPLATE.format(role=ROLE_PHRASES["backend"])
-# Validation pattern: canonical prefix + any role phrase + "internship." (never hard-coded to backend).
-INTRO_RX = re.compile(re.escape(INTRO_PREFIX) + r"[A-Za-z][A-Za-z/ +\-]{0,30} internship\.", re.I)
+# Validation pattern: canonical base + known role phrase + one of the supported work-type endings.
+_INTRO_ROLE_ALT = "|".join(re.escape(v) for v in sorted(set(ROLE_PHRASES.values()), key=len, reverse=True))
+_INTRO_ROLE = "(?:" + _INTRO_ROLE_ALT + ")"
+INTRO_RX = re.compile(
+    re.escape(INTRO_LOOKING) + r"(?:a |an )(?:"
+    r"remote " + _INTRO_ROLE + r" internship(?: \(depends (?:up)?on the company\))?, or an onsite role for Summer 2027"
+    r"|remote " + _INTRO_ROLE + r" internship"
+    r"|summer " + _INTRO_ROLE + r" internship"
+    r"|" + _INTRO_ROLE + r" internship for Summer 2027"
+    r")\.", re.I)
 # Looser pattern used when replacing an older/variant intro sentence already in the model output.
 _ANY_INTRO_RX = re.compile(
-    r"I(?:'m| am) a (?:3rd|third)[- ]year[^.\n]{0,70}looking for a remote[^.\n]{0,50}internship\.", re.I)
+    r"I(?:'m| am) a (?:3rd|third)[- ]year[^.\n]{0,70}looking for a [^.\n]{0,170}?(?:internship|Summer 2027)\.", re.I)
 
 # (weight, regex) signals; role-title hits weigh 3x, job post / raw text 1x, company site text 0.5x.
 _ROLE_SIGNALS: dict[str, list[tuple[float, re.Pattern]]] = {
@@ -174,12 +184,108 @@ def classify_role_kind(role_title: str = "", raw_text: str = "", company_text: s
     return best
 
 
-def intro_line(role_kind: str = "") -> str:
-    """Canonical intro sentence for the chosen role kind (defaults to neutral software engineering)."""
+def normalize_intern_mode(mode: str) -> str:
+    """Normalize a work-type request to remote_only | summer_only | both (or '' when unknown)."""
+    m = re.sub(r"[\s\-]+", "_", str(mode or "").strip().lower())
+    if m in ("both", "remote_and_summer", "remote_summer", "summer_and_remote", "summer_remote", "remote+summer", "remote_summer_only"):
+        return "both"
+    if m in ("remote", "remote_only", "remoteonly", "only_remote", "fully_remote"):
+        return "remote_only"
+    if m in ("summer", "summer_only", "summeronly", "only_summer"):
+        return "summer_only"
+    return ""
+
+
+MODEL_MODE_LABELS = {"remote_only": "remote only", "summer_only": "summer only", "both": "remote and summer"}
+
+
+def intro_line(role_kind: str = "", mode: str = "remote_only") -> str:
+    """Canonical intro sentence for the chosen role kind and work-type mode."""
     kind = (role_kind or "").strip().lower()
     if kind not in ROLE_PHRASES:
         kind = DEFAULT_ROLE_KIND
-    return INTRO_TEMPLATE.format(role=ROLE_PHRASES[kind])
+    m = normalize_intern_mode(mode) or "remote_only"
+    role = ROLE_PHRASES[kind]
+    if m == "both":
+        return (INTRO_PREFIX_BASE + f"remote {role} internship (depends upon the company), "
+                "or an onsite role for Summer 2027.")
+    if m == "summer_only":
+        article = "an" if role[:1].lower() in "aeiou" else "a"
+        return INTRO_LOOKING + f"{article} {role} internship for Summer 2027."
+    return INTRO_PREFIX + role + " internship."
+
+
+_INDIA_RX = re.compile(
+    r"\b(?:india|indian|bengaluru|bangalore|hyderabad|mumbai|navi mumbai|pune|chennai|new delhi|delhi ncr|"
+    r"delhi|gurgaon|gurugram|noida|greater noida|ahmedabad|jaipur|chandigarh|mohali|panchkula|indore|kochi|"
+    r"coimbatore|kolkata|surat|vadodara|nagpur|bhubaneswar|mysuru|mysore|goa|dehradun|bhopal|"
+    r"visakhapatnam|vijayawada)\b", re.I)
+
+
+def is_india_company(lead) -> bool:
+    """True when the lead's company is Indian or has an India office (domain .in, or India/city named in the post/site)."""
+    dom = str(getattr(lead, "domain", "") or getattr(lead, "company_domain", "") or "").strip().lower()
+    if re.search(r"\.(?:co\.)?in$", dom):
+        return True
+    for attr in ("raw_text", "site_text"):
+        txt = str(getattr(lead, attr, "") or "")
+        if txt and _INDIA_RX.search(txt):
+            return True
+    return False
+
+
+def effective_intern_mode(lead, *, include_india: bool = True) -> str:
+    """Explicit Telegram work type wins; else India-linked companies ask for remote + summer (cold emails only);
+    else remote only."""
+    m = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
+    if m:
+        return m
+    if include_india and is_india_company(lead):
+        return "both"
+    return "remote_only"
+
+
+def parse_role_mode_request(text: str) -> tuple[str, str]:
+    """Parse Bhavesh's Telegram note, e.g. 'Backend Intern Remote Only' -> ('Backend Intern', 'remote_only'),
+    'Backend Intern Remote and Summer Only' -> ('Backend Intern', 'both'), 'AI Intern Summer Only' -> ('AI Intern', 'summer_only').
+    Returns ('', '') when the note is free-form (no role and no mode phrase)."""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip(" \t\r\n-:,;")
+    if not raw:
+        return "", ""
+    mode = ""
+    cleaned = raw
+    mode_rxs = [
+        ("both", re.compile(r"\b(?:remote\s*(?:and|&|\+|/)\s*summer|summer\s*(?:and|&|\+|/)\s*remote)\b(?:\s*(?:only|intern(?:ship)?))?", re.I)),
+        ("both", re.compile(r"\bboth\b(?:\s+(?:remote|summer))?", re.I)),
+        ("remote_only", re.compile(r"\b(?:remote[\s-]*only|only\s+remote|fully\s+remote)\b", re.I)),
+        ("summer_only", re.compile(r"\b(?:summer[\s-]*only|only\s+summer)\b", re.I)),
+    ]
+    for m, rx in mode_rxs:
+        hit = rx.search(cleaned)
+        if hit:
+            mode = m
+            cleaned = (cleaned[:hit.start()] + " " + cleaned[hit.end():]).strip()
+            break
+    if not mode:
+        hit = re.search(r"\b(remote|summer)\s*$", cleaned, re.I)
+        if hit and cleaned[:hit.start()].strip():
+            mode = "remote_only" if hit.group(1).lower() == "remote" else "summer_only"
+            cleaned = cleaned[:hit.start()].strip()
+    cleaned = re.sub(
+        r"^(?:(?:for|as|the|role\s*[:\-]?|position\s*[:\-]?|focus(?:ing)? on|looking for|apply(?:ing)? for|interested in)\s+)+",
+        "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+(?:role|position|opening)$", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,:;-/")
+    if not cleaned:
+        return "", mode
+    if not mode:
+        if re.search(r"\b(?:intern|internship|engineer|developer|analyst|designer|scientist|manager|architect|"
+                     r"consultant|specialist|lead|dev|sde|swe)\b", cleaned, re.I):
+            return cleaned[:80], ""
+        return "", ""
+    if len(cleaned) > 80 or len(cleaned.split()) > 8:
+        return "", mode
+    return cleaned[:80], mode
 
 
 def has_valid_intro(text: str) -> bool:
@@ -188,14 +294,76 @@ def has_valid_intro(text: str) -> bool:
 
 
 RESUME_SHARE_LINE = "Happy to send my resume PDF if you're open to a chat."
-# Cold-email template (requested by Bhavesh): every cold email opens with the "following your work" line, tells
-# each project as "Recently, I worked on X, which taught me how to Y.", closes with the internship + attached
-# resume line, and always attaches the tailored resume PDF.
-COLD_OPENING_PREFIX = "I've been following your work at"
-COLD_OPENING_RX = re.compile(r"^\s*I(?:'ve| have) been following (?:your|the|[\w&.'-]+'s?) work\b", re.I)
-COLD_INTERNSHIP_LINE = ("I'm looking for an internship where I can grow and contribute to a team doing meaningful work. "
-                        "I've attached my resume. Happy to share more if this feels like a fit.")
-PROJECT_STORY_TEMPLATE = "Recently, I worked on {project}, which taught me how to {lesson}."
+# Cold-email template (updated Dec 29 after review): NO "I've been following your work at <Company>..." flattery
+# opener and NO company/site summary — sentence 1 goes straight to the role or the engineering problem. Projects are
+# told with VARIED, impact-first stems (never the old "Recently, I worked on X, which taught me how to Y." mad-lib).
+# The cold email closes with a single attached-resume line (the "grow and contribute to a team doing meaningful work"
+# filler is gone) and always attaches the tailored resume PDF.
+# 3-tier opener selector (Dec 29 review): personalize ONLY from a specific technical detail, never from homepage
+# marketing copy. Pick the FIRST tier that actually exists:
+#   Tier 1: a real technical page was fetched (docs / changelog / GitHub / API / engineering blog) -> name ONE
+#           concrete technical detail (trade-off, bug, migration, benchmark, protocol) from that page.
+#   Tier 2: no public technical artifact -> derive ONE real failure mode from the JD stack (webhooks replay,
+#           lock contention, ungrounded RAG answers, stale agent clicks...).
+#   Tier 3: neither exists (agencies / sparse sites) -> honest fallback, zero personalization:
+#           "Reaching out about the <role> role at <Company>."
+# Every opener is <= ~22 words and carries zero flattery / zero explanation of what the company sells.
+COLD_OPENING_PREFIX = "Reaching out about"
+COLD_OPENING_RX = re.compile(
+    r"^\s*(?:Reaching out about\b|I(?:'m| am) applying for\b|I(?:'m| am) reaching out about\b|"
+    r"I(?:'d| would) like to apply\b|You(?:'re| are) hiring\b)", re.I)
+OPENER_MAX_WORDS = 26
+# Hard-banned inside sentence 1 (fake flattery / site-services summary).
+_OPENER_BANNED_RX = re.compile(
+    r"following your work|listed on your site|\bservices\b|leading provider|love what you(?:'re| are) building|"
+    r"impressed by|your (?:site|website|homepage)|what you do|what your company does", re.I)
+COLD_INTERNSHIP_LINE = "I've attached my resume. Happy to share more if this feels like a fit."
+# Legacy name kept for callers/tests; the real prompt shows several varied stems (see _STORY_STEMS).
+PROJECT_STORY_TEMPLATE = "I worked on {project}, where I {action}."
+# Boilerplate that must never reach a draft: fake-flattery / site-summary openers, the copy-pasted project stem and
+# the filler "grow and contribute" sentence.
+_COLD_FLATTERY_OPENER_RX = re.compile(
+    r"^[^.\n]*\bI(?:'ve| have) been following (?:your|the|[\w&.'-]+'s?) work\b[^.\n]*\.?\s*|"
+    r"^[^.\n]*\bI(?:'ve| have) been (?:impressed|amazed|blown away|excited) by\b[^.\n]*\.?\s*|"
+    r"^[^.\n]*\bI (?:really )?(?:love|like|admire) what (?:you|your team|[\w&.'-]+)(?:'re| are)? (?:building|doing)\b[^.\n]*\.?\s*|"
+    r"^[^.\n]*\bI (?:recently )?came across your (?:site|website|profile|post|company|work)\b[^.\n]*\.?\s*|"
+    r"^[^.\n]*\bI (?:took a look at|checked out|browsed) your (?:site|website|homepage|services)\b[^.\n]*\.?\s*", re.I)
+_COLD_REDUNDANT_ASK_RX = re.compile(
+    r"^\s*I(?:'m| am) (?:writing|reaching out|applying) (?:about|regarding|to ask about|to express interest in|to apply for)"
+    r"\b[^.\n]*\brole\b[^.\n]*\.?\s*", re.I)
+# "Technical page (<url>):\n<snippet>" block appended by enrich.fetch_site_text_detailed for the ONE fetched tech page.
+_TECH_PAGE_RX = re.compile(r"Technical page \((https?://[^)]+)\):\s*(.+)", re.S)
+# Homepage/site text is appended to lead.raw_text after this marker. Tier-2 failure modes must read only the JD/post.
+_SITE_BLOCK_RX = re.compile(r"\n\s*---\s*site\s*---\s*\n", re.I)
+
+
+def jd_only_text(raw_text: str = "") -> str:
+    """Return only the JD/post text, never the homepage/site block appended by enrich."""
+    return _SITE_BLOCK_RX.split(raw_text or "", maxsplit=1)[0]
+# Tier-2: stack keyword -> ONE real failure mode (derived from the JD / post, never from homepage marketing copy).
+_FAILURE_MODES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(stripe|webhooks?|payments?|billing|checkout|invoic(?:e|ing)|ledger|reconciliation|payouts?)\b", re.I),
+     "Keeping payment state consistent when webhooks replay or fire out of order is the exact failure mode I like debugging."),
+    (re.compile(r"\b(postgres(?:ql)?|mysql|row[- ]?lock|lock contention|transactions?|concurren(?:cy|t)|"
+                r"order state|inventory|double[- ]?(?:credit|post)|deadlock)\b", re.I),
+     "Keeping records correct under concurrent writes and lock contention is the kind of problem I like debugging."),
+    (re.compile(r"\b(llms?|rag|ai agents?|agentic|prompt[- ]?injection|evals?|vector (?:db|search)|embeddings?|"
+                r"mcp|grounded answers?|hallucinat\w*)\b", re.I),
+     "Keeping LLM answers grounded and stopping prompt-injection or stale tool actions is the failure mode I like testing."),
+    (re.compile(r"\b(kubernetes|k8s|docker|terraform|infra(?:structure)?|devops|ci/cd|deploy(?:ment)?s?|"
+                r"backups?|rollbacks?|aws|gcp|azure)\b", re.I),
+     "Making deploys and restores repeatable, where a bad rollback or a lost backup is the real risk, is the infra work I want to be near."),
+    (re.compile(r"\b(react|next\.?js|frontend|typescript|ui state|optimistic updates?|state management)\b", re.I),
+     "Keeping UI state consistent when requests race or retry is the frontend failure mode I like working on."),
+    (re.compile(r"\b(auth(?:entication)?|oauth|jwt|rbac|access control|permissions?|session expiry)\b", re.I),
+     "Getting authentication and permission boundaries right when sessions expire or tokens replay is the security problem I like working on."),
+]
+# Concrete technical vocabulary a Tier-1/2 opener must contain (a real artifact / failure mode, not fluff).
+_TECH_OPENER_RX = re.compile(
+    r"\b(?:changelog|docs?|documentation|api|webhooks?|retr(?:y|ies|ied)|rate limits?|migrations?|latency|benchmarks?|"
+    r"trade-?offs?|idempotenc\w*|issue\s*#?\d+|pull request|pr\s*#?\d+|readme|release notes?|outbox|lock contention|"
+    r"replay\w*|failure mode|race condition|stale|prompt[- ]?injection|grounded|rollbacks?|backfills?|schema|"
+    r"throughput|p9[59]|timeouts?|deadlocks?|duplicate|consistency|state machine|queues?|backpressure|webhook)\b", re.I)
 _COLD_INTERNSHIP_LINE_RX = re.compile(
     r"I(?:'m| am) looking for an internship where I can grow and contribute[^.\n]*\.?|"
     r"I(?:'ve| have) attached my resume[,.;]?\s*happy to share more[^.\n]*\.?|"
@@ -361,8 +529,8 @@ def greeting_line(lead) -> str:
 # ---------------------------------------------------------------------------
 
 _CLOSER_TASKS = {
-    "ai": "AI/ML",
-    "ml": "ML",
+    "ai": "prompt-injection or refusal-eval",
+    "ml": "eval",
     "frontend": "frontend",
     "backend": "backend or infra",
     "fullstack": "full-stack",
@@ -378,10 +546,10 @@ def _tech_closers(role_kind: str = "") -> list[tuple[str, str]]:
     kind = (role_kind or "").strip().lower()
     task = _CLOSER_TASKS.get(kind, _CLOSER_TASKS["software"])
     return [
-        ("tech_take_scoped", f"Happy to take a small, well-scoped {task} task off your plate as a remote intern."),
+        ("tech_take_scoped", f"I'd be glad to take a small, well-scoped {task} task as a remote intern. If someone else owns that area, pointing me there works too."),
         ("tech_pick_up", f"I'd be glad to pick up one concrete {task} task and run with it."),
         ("tech_start_there", f"If there's a small {task} task you'd like a hand with, I can start there."),
-        ("tech_dig_in", "Happy to dig into one specific issue on your stack and show my work."),
+        ("tech_dig_in", "I'd be glad to dig into one specific issue on your stack and show my work."),
         ("tech_first_project", "If this lines up, I'd love to hear what a small first project could look like."),
     ]
 
@@ -394,14 +562,23 @@ def closer_options(kind: str, role: str = "", role_kind: str = "") -> list[tuple
     task = _CLOSER_TASKS.get((role_kind or "").strip().lower(), _CLOSER_TASKS["software"])
     if kind == "non_engineering":
         team = team_label(role)
+        if team == "recruiting" or is_hr_role(role):
+            # A recruiter / HR / talent contact IS the hiring owner for the intern role: ask them directly.
+            # Never "Since you're in recruiting, could you point me to who owns..." (they own it) and never ask
+            # them to "forward my resume" (the resume is already attached).
+            return [
+                ("recruiter_look", f"You're hiring for the {task} intern role, so I'd love to be considered for it."),
+                ("recruiter_shortlist", f"Since you're handling hiring for the {task} intern role, could I ask you to consider my application?"),
+                ("recruiter_apply", f"I'd like to apply for the {task} intern role you're hiring for."),
+            ]
         return [
-            ("noneng_point", f"Since you're in {team}, could you point me to who owns the {task} intern role, or forward my resume?"),
-            ("noneng_owner", f"Since you're on the {team} side, could you point me to the {task} intern hiring owner, or forward my resume?"),
-            ("noneng_forward", f"I know this sits outside {team}, so could you forward my resume to whoever owns the {task} intern role?"),
+            ("noneng_point", f"Since you're in {team}, could you point me to who owns the {task} intern role?"),
+            ("noneng_owner", f"Since you're on the {team} side, could you point me to the {task} intern hiring owner?"),
+            ("noneng_forward", f"I know this sits outside {team}, so could you point me to whoever owns the {task} intern role?"),
         ]
     if kind == "exec":
         return [
-            ("exec_point", f"Happy to take a small, well-scoped {task} task as a remote intern. If that sits with another team, pointing me there works too."),
+            ("exec_point", f"I'd be glad to take a small, well-scoped {task} task as a remote intern. If someone else owns that area, pointing me there works too."),
             ("exec_team", f"I'd be glad to take on a small {task} task as a remote intern. If someone else owns that area, pointing me there works too."),
             ("exec_owner", f"If there's a small {task} task I could own as a remote intern, I'd love to help. If another team owns it, pointing me there works too."),
         ]
@@ -423,6 +600,10 @@ _TASK_RX = (r"(?:backend|back-end|frontend|front-end|full[- ]stack|ai(?:/ml)?|ml
             r"devops|infra(?:structure)?|software)")
 _CLOSER_PATTERNS = [
     re.compile(r"[^.\n]*\boff your plate\b[^.\n]*\.?", re.I),
+    re.compile(r"[^.\n]*i'd be glad to take a small[^.\n]*\.?", re.I),
+    re.compile(r"[^.\n]*i'd be glad to take on a small[^.\n]*\.?", re.I),
+    re.compile(r"[^.\n]*i'd be glad to pick up one concrete[^.\n]*\.?", re.I),
+    re.compile(r"[^.\n]*i'd be glad to dig into one specific issue[^.\n]*\.?", re.I),
     re.compile(r"[^.\n]*happy to take something scoped[^.\n]*\.?", re.I),
     re.compile(r"[^.\n]*could you point me to who owns[^.\n]*\.?", re.I),
     re.compile(rf"[^.\n]*point me to the {_TASK_RX}[^.\n]*\.?", re.I),
@@ -440,6 +621,9 @@ _CLOSER_PATTERNS = [
     re.compile(rf"[^.\n]*if there's a small {_TASK_RX} task i could own[^.\n]*\.?", re.I),
     re.compile(r"[^.\n]*since you're in [^.\n]*forward my resume[^.\n]*\.?", re.I),
     re.compile(r"[^.\n]*since you're on the [^.\n]*forward my resume[^.\n]*\.?", re.I),
+    re.compile(rf"[^.\n]*you're hiring for the {_TASK_RX} intern role[^.\n]*\.?", re.I),
+    re.compile(rf"[^.\n]*handling hiring for the {_TASK_RX} intern role[^.\n]*\.?", re.I),
+    re.compile(rf"[^.\n]*apply for the {_TASK_RX} intern role you're hiring for[^.\n]*\.?", re.I),
     re.compile(r"[^.\n]*open to a (?:quick )?(?:chat|call)[^.\n]*\.?", re.I),
 ]
 
@@ -464,7 +648,7 @@ def extract_closer(text: str) -> str:
     """Key of the closer used in a body (matches known closer variants), else a short key of the last sentence."""
     low = (text or "").lower()
     all_opts = [opt for k in ROLE_PHRASES for opt in _tech_closers(k)]
-    all_opts += closer_options("non_engineering") + closer_options("exec")
+    all_opts += closer_options("non_engineering") + closer_options("non_engineering", "HR Executive") + closer_options("exec")
     for kind_opts in (all_opts,):
         for key, phrase in kind_opts:
             probe = phrase.lower().split(".")[0][:45]
@@ -559,6 +743,8 @@ def is_company_summary_opener(sentence: str, company: str = "", company_text: st
 
 _COPY_RULES = [
     (re.compile(r"\bCuebolt\b(?!\s*/)"), "CueBolt"),
+    (re.compile(r"\bAI/ML\b"), "GenAI"),
+    (re.compile(r"\bA\.I\./M\.L\.\b", re.I), "GenAI"),
     (re.compile(r"\bsingle[- ]page applications?\b", re.I), "SPA"),
     (re.compile(r"\bsingle[- ]page apps?\b", re.I), "SPA"),
     (re.compile(r"\bsingle[- ]page\b", re.I), "SPA"),
@@ -695,12 +881,16 @@ _SIGNOFF_LINE_RX = re.compile(
     r"^(?:thanks|best|regards|warm regards|kind regards|sincerely|cheers|best regards|thank you)[,!.]?$|"
     r"^Bhavesh(?:\s+Sabnani)?$", re.I)
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role", "unknown company"}
+_ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role", "unknown company",
+                      "cold startup", "startup", "cold", "cold outreach", "general", "any"}
 _NUMBERED_START_RX = re.compile(r"^\s*\d{1,2}[a-z]?[.)]\s+", re.I)
 _OLD_INTRO_RX = _ANY_INTRO_RX
 
 
 def _lead_role_kind(lead, role_title: str = "", role_kind: str = "", company_text: str = "") -> str:
+    req = str(getattr(lead, "requested_role", "") or "").strip()
+    if req:
+        return classify_role_kind(req, "", "")
     if role_kind:
         return role_kind
     return classify_role_kind(
@@ -712,10 +902,145 @@ def _lead_role_kind(lead, role_title: str = "", role_kind: str = "", company_tex
 
 def _role_opener(lead, role_title: str = "", role_kind: str = "", company_text: str = "") -> str:
     role = str(role_title or getattr(lead, "role", "") or "").strip()
-    if role and role.lower() not in _ROLE_PLACEHOLDERS:
-        return f"I'm applying for the {role} role."
     kind = _lead_role_kind(lead, role_title, role_kind, company_text)
-    return f"I'm reaching out about a remote {ROLE_PHRASES.get(kind, ROLE_PHRASES[DEFAULT_ROLE_KIND])} internship."
+    return cold_opening_line(str(getattr(lead, "company", "") or ""), role, kind)
+
+
+_PAST_TENSE = {
+    "build": "built", "wire": "wired", "provision": "provisioned", "write": "wrote", "design": "designed",
+    "set": "set", "add": "added", "create": "created", "make": "made", "use": "used", "implement": "implemented",
+    "deploy": "deployed", "ship": "shipped", "run": "ran", "automate": "automated", "test": "tested",
+    "fix": "fixed", "debug": "debugged", "integrate": "integrated", "optimize": "optimized", "reduce": "reduced",
+    "cut": "cut", "scale": "scaled", "migrate": "migrated", "verify": "verified", "configure": "configured",
+    "harden": "hardened", "monitor": "monitored", "develop": "developed", "lead": "led", "teach": "taught",
+    "learn": "learned", "get": "got", "keep": "kept", "turn": "turned", "bring": "brought", "handle": "handled",
+    "manage": "managed", "own": "owned", "drive": "drove", "grow": "grew", "hold": "held", "put": "put",
+    "read": "read", "send": "sent", "spend": "spent", "split": "split", "take": "took", "throw": "threw",
+    "understand": "understood", "win": "won", "work": "worked", "lock": "locked", "model": "modelled",
+    "structure": "structured", "streamline": "streamlined", "simplify": "simplified", "improve": "improved",
+    "secure": "secured", "protect": "protected", "track": "tracked", "trace": "traced", "query": "queried",
+    "cache": "cached", "index": "indexed", "parse": "parsed", "validate": "validated", "enforce": "enforced",
+    "document": "documented", "containerize": "containerized", "orchestrate": "orchestrated", "instrument": "instrumented",
+    "benchmark": "benchmarked", "profile": "profiled", "refactor": "refactored", "replace": "replaced",
+    "eliminate": "eliminated", "prevent": "prevented", "catch": "caught", "resolve": "resolved",
+    "reconcile": "reconciled", "audit": "audited", "settle": "settled", "convert": "converted", "expose": "exposed",
+    "return": "returned", "serve": "served", "store": "stored", "stream": "streamed", "sync": "synced",
+}
+
+
+def _past_verb(phrase: str) -> str:
+    words = (phrase or "").strip().split()
+    if not words:
+        return phrase
+    low = re.sub(r"[^a-z]", "", words[0].lower())
+    past = _PAST_TENSE.get(low)
+    if past is None:
+        if low.endswith("e"):
+            past = low + "d"
+        elif low.endswith("y") and len(low) > 1 and low[-2] not in "aeiou":
+            past = low[:-1] + "ied"
+        else:
+            past = low + "ed"
+    return " ".join([past] + words[1:])
+
+
+# Varied, direct stems for project sentences (never the same stem twice in one email, never "Recently, I worked on").
+_STORY_STEMS = (
+    "I worked on {p}, where I {act}.",
+    "For {p}, I {act}.",
+    "On {p}, I {act}.",
+    "{p} is where I {act}.",
+)
+_OLD_STORY_RX = re.compile(
+    r"(?:Recently,\s*)?I worked on ([A-Z][\w-]*),?\s+which taught me how to ([^.\n]+)\.", re.I)
+_OLD_STORY_TAIL_RX = re.compile(r",?\s*which taught me how to ([a-z]+)", re.I)
+
+
+def _rewrite_project_stems(text: str) -> str:
+    """Replace the old copy-pasted 'Recently, I worked on X, which taught me how to Y.' stem with varied, direct
+    past-tense sentences so two project sentences never open the same way."""
+    counter = {"n": 0}
+
+    def _repl(m):
+        p = m.group(1)
+        act = _past_verb(m.group(2).strip())
+        stem = _STORY_STEMS[counter["n"] % len(_STORY_STEMS)]
+        counter["n"] += 1
+        return stem.format(p=p, act=act)
+
+    t = _OLD_STORY_RX.sub(_repl, text or "")
+    t = _OLD_STORY_TAIL_RX.sub(lambda m: ", where I " + _past_verb(m.group(1)), t)
+    return t
+
+
+_PROJECT_CONTEXT = {
+    "AuditLens": "a FastAPI + pgvector audit platform",
+    "CueBolt": "a TypeScript computer-use agent",
+    "AssetFlow": "a NestJS + Postgres asset ERP",
+    "VendorBridge": "a Node + Postgres ledger ERP",
+}
+_PROJECT_CONTEXT_HINT_RX = re.compile(
+    r"\b(platform|agent|erp|app|application|service|tool|system|fastapi|pgvector|postgres|nestjs|typescript|node)\b",
+    re.I)
+_CAUSE_EFFECT_RXS = [
+    re.compile(r"(?:In|For|On)\s+AuditLens,\s*I (?:built|wrote|created) 17 prompt[- ]?injection (?:test )?cases? so "
+               r"(?:that )?(?:wrong )?non[- ]?refusals? (?:stay|stayed|remain|remained) at 0(?: across \d+ rows)?\.?",
+               re.I),
+    re.compile(r"I (?:built|wrote|created) (?:17|62)[^.\n]*prompt[- ]?injection[^.\n]*\bso\b[^.\n]*non[- ]?refusals?"
+               r"[^.\n]*at 0[^.\n]*\.?", re.I),
+    re.compile(r"(?:the )?prompt[- ]?injection (?:test )?cases? (?:keep|kept|make|made|ensure|ensured)[^.\n]*"
+               r"non[- ]?refusals?[^.\n]*\.?", re.I),
+]
+_AUDITLENS_CAUSE_FIX = (
+    "AuditLens is a FastAPI + pgvector audit platform: its refusal gate and verbatim citations "
+    "keep wrong non-refusals at 0, checked by a 62-case harness with 17 prompt-injection cases.")
+
+
+def _apply_project_context(text: str) -> str:
+    """First mention of each project gets 3-5 words of context in cold-email prose."""
+    out_lines = []
+    for ln in (text or "").splitlines():
+        if "http" in ln or re.match(r"^\s*(AssetFlow|VendorBridge|AuditLens|CueBolt)\s*:", ln):
+            out_lines.append(ln)
+            continue
+        for name, ctx in _PROJECT_CONTEXT.items():
+            m = re.search(r"\b" + re.escape(name) + r"\b", ln, re.I)
+            if not m:
+                continue
+            tail = re.split(r"(?<=[.!?])\s+", ln[m.end():], maxsplit=1)[0][:120]
+            if _PROJECT_CONTEXT_HINT_RX.search(tail):
+                continue
+            rest = re.sub(r"^\s*,\s*", " ", ln[m.end():])
+            ln = ln[:m.start()] + f"{ln[m.start():m.end()]}, {ctx}," + rest
+        out_lines.append(ln)
+    return "\n".join(out_lines)
+
+
+def _fix_cold_phrasing(text: str) -> str:
+    """Phrasing fixes for ALL cold emails:
+    * tests never 'prevent' failures: name the mechanism (refusal gate, verbatim citations) and the test count as proof
+    * first mention of every project carries 3-5 words of context
+    * 'queued clicks' in CueBolt is fenced mid-stream
+    * never two sentences in a row that open with 'Happy to'
+    """
+    t = text or ""
+    for rx in _CAUSE_EFFECT_RXS:
+        if rx.search(t):
+            t = rx.sub(_AUDITLENS_CAUSE_FIX, t)
+            break
+    t = re.sub(r"((?:fenced|blocked|intercepted)[^.\n]{0,60}queued clicks)(?!\s+mid-stream)", r"\1 mid-stream", t, flags=re.I)
+    t = _apply_project_context(t)
+    lines = []
+    for ln in t.splitlines():
+        parts = re.split(r"(?<=[.!?])\s+", ln)
+        seen = False
+        for i, s in enumerate(parts):
+            if re.match(r"^\s*Happy to\b", s):
+                if seen:
+                    parts[i] = re.sub(r"^\s*Happy to\b", "I'd be glad to", s, count=1)
+                seen = True
+        lines.append(" ".join(parts))
+    return "\n".join(lines)
 
 
 def _strip_signoff_lines(lines: list[str]) -> list[str]:
@@ -776,10 +1101,76 @@ def _strip_links(text: str) -> str:
     return t.strip()
 
 
-def cold_opening_line(company: str = "") -> str:
-    """Canonical first sentence of every cold email: 'I've been following your work at <Company>.'"""
+_ROLE_LIKE_RX = re.compile(
+    r"\b(?:intern(?:ship)?|engineer(?:ing)?|developer|designer|analyst|scientist|architect|consultant|"
+    r"manager|specialist|associate|executive|programmer|devops|sre|administrator|coordinator|officer|"
+    r"assistant|trainee|apprentice|fellow|researcher|writer|marketer|recruiter)\b", re.I)
+
+
+def technical_artifact(company_text: str = "") -> tuple[str, str]:
+    """(url, snippet) of the ONE fetched technical page (docs / changelog / GitHub / API / blog) when present in the
+    stored site text. A /careers page is not a technical artifact -> ("", "")."""
+    m = _TECH_PAGE_RX.search(company_text or "")
+    if not m:
+        return "", ""
+    url = m.group(1).strip()
+    snippet = re.sub(r"\s+", " ", m.group(2) or "").strip()
+    if len(snippet) < 120 or re.search(r"/(careers?|jobs?|join|about|team)(/|$)", url, re.I):
+        return "", ""
+    return url, snippet[:1200]
+
+
+def failure_mode_hint(raw_text: str = "", role: str = "") -> str:
+    """Tier-2 hint: ONE real failure mode derived from the JD / hiring post stack (never from homepage copy)."""
+    hay = f"{jd_only_text(raw_text)}\n{role or ''}"
+    for rx, hint in _FAILURE_MODES:
+        if rx.search(hay):
+            return hint
+    return ""
+
+
+def opener_tier(lead, company_text: str = "", role_kind: str = "") -> dict:
+    """Pick the FIRST tier that actually exists (never fall back to homepage marketing copy).
+    Returns {"tier": 1|2|3, "tech_url", "snippet", "hint"}."""
+    url, snippet = technical_artifact(company_text)
+    if url:
+        return {"tier": 1, "tech_url": url, "snippet": snippet, "hint": ""}
+    hint = failure_mode_hint(str(getattr(lead, "raw_text", "") or ""), str(getattr(lead, "role", "") or ""))
+    if hint:
+        return {"tier": 2, "tech_url": "", "snippet": "", "hint": hint}
+    return {"tier": 3, "tech_url": "", "snippet": "", "hint": ""}
+
+
+def opener_is_acceptable(sentence: str, *, tier: int, company: str = "", company_text: str = "") -> bool:
+    """True when sentence 1 is a valid opener for this tier: no flattery/site-summary bans, not a company summary,
+    <= ~22 words (small slack), and either a direct role opener or a concrete Tier-1/2 technical hook."""
+    s = (sentence or "").strip()
+    if not s:
+        return False
+    if _OPENER_BANNED_RX.search(s):
+        return False
+    if is_company_summary_opener(s, company, company_text):
+        return False
+    if len(s.split()) > OPENER_MAX_WORDS + 4:
+        return False
+    if COLD_OPENING_RX.match(s):
+        return True                       # direct role opener (Tier 3 style) is acceptable at any tier
+    if tier in (1, 2) and _TECH_OPENER_RX.search(s):
+        return True                       # Tier 1/2 concrete technical detail / failure mode
+    return False
+
+
+def cold_opening_line(company: str = "", role: str = "", role_kind: str = "") -> str:
+    """Tier-3 honest fallback opener (no technical artifact and no stack-specific failure mode):
+    'Reaching out about the <role> role at <Company>.' — zero flattery, zero site summary."""
     comp = re.sub(r"\s+", " ", str(company or "")).strip(" .,-")
-    return f"{COLD_OPENING_PREFIX} {comp}." if comp else "I've been following your work."
+    r = re.sub(r"\s+", " ", str(role or "")).strip(" .,-")
+    if r and r.lower() not in _ROLE_PLACEHOLDERS and len(r) <= 60 and _ROLE_LIKE_RX.search(r):
+        return f"{COLD_OPENING_PREFIX} the {r} role at {comp}." if comp else f"{COLD_OPENING_PREFIX} the {r} role."
+    kind = (role_kind or "").strip().lower()
+    phrase = ROLE_PHRASES.get(kind, ROLE_PHRASES[DEFAULT_ROLE_KIND])
+    return (f"{COLD_OPENING_PREFIX} a remote {phrase} internship at {comp}." if comp
+            else f"{COLD_OPENING_PREFIX} a remote {phrase} internship.")
 
 
 def has_cold_opening(text: str) -> bool:
@@ -787,30 +1178,57 @@ def has_cold_opening(text: str) -> bool:
 
 
 def _ensure_cold_opening(text: str, *, is_linkedin: bool, is_application: bool, lead,
-                         company_text: str = "") -> str:
-    """Cold emails start with 'I've been following your work at <Company>...' (replaces a company-summary opener)."""
+                         company_text: str = "", role_title: str = "", role_kind: str = "") -> str:
+    """Cold emails open straight with a valid tiered opener. Strips fake-flattery / site-summary / redundant-ask
+    openers and falls back to the Tier-3 role line whenever the model's first sentence is not acceptable for the
+    tier (Tier 1 = fetched technical artifact, Tier 2 = JD failure mode, Tier 3 = honest role-only fallback)."""
     if is_linkedin or is_application or str(getattr(lead, "source", "") or "").lower() == "gmail-alert":
         return text
     stripped = (text or "").lstrip("\n")
-    if not stripped or has_cold_opening(stripped):
+    if not stripped:
         return text
     comp = str(getattr(lead, "company", "") or "")
-    opening = cold_opening_line(comp)
+    role = role_title or str(getattr(lead, "role", "") or "")
+    # 1) drop leading fake-flattery / "came across your site" / "love what you're building" opener sentence(s)
+    cleaned = stripped
+    for _ in range(3):
+        m = _COLD_FLATTERY_OPENER_RX.match(cleaned)
+        if not m:
+            break
+        cleaned = cleaned[m.end():].lstrip()
+    was_flattery = cleaned != stripped
+    stripped = cleaned
+    if not stripped:
+        return cold_opening_line(comp, role, role_kind)
     parts = _SENT_SPLIT.split(stripped, maxsplit=1)
     first = parts[0].strip()
     rest = parts[1] if len(parts) > 1 else ""
-    if is_company_summary_opener(first, comp, company_text):
-        return f"{opening} {rest}".strip()
-    return f"{opening} {stripped}"
+    # 2) flattery removed: also drop a leftover duplicate "I'm writing about the ... role." sentence
+    if was_flattery and _COLD_REDUNDANT_ASK_RX.match(first):
+        m2 = _COLD_REDUNDANT_ASK_RX.match(stripped)
+        stripped = stripped[m2.end():].lstrip() if m2 else stripped
+        parts = _SENT_SPLIT.split(stripped, maxsplit=1)
+        first = parts[0].strip() if parts else ""
+        rest = parts[1] if len(parts) > 1 else ""
+        if not stripped:
+            return cold_opening_line(comp, role, role_kind)
+    tier_info = opener_tier(lead, company_text, role_kind)
+    tier = tier_info["tier"]
+    if opener_is_acceptable(first, tier=tier, company=comp, company_text=company_text):
+        return stripped if was_flattery else text
+    if tier == 2 and tier_info.get("hint"):
+        # Deterministic Tier-2 fallback: keep the JD-stack failure mode instead of dropping to Tier 3.
+        opening = tier_info["hint"]
+        first = ""
+    else:
+        opening = cold_opening_line(comp, role, role_kind)
+        if is_company_summary_opener(first, comp, company_text) or _COLD_REDUNDANT_ASK_RX.match(first):
+            first = ""
+    tail = f"{first} {rest}".strip() if first else rest.strip()
+    return f"{opening} {tail}".strip() if tail else opening
 
 
-def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", role_kind: str = "",
-                  company_text: str = "") -> str:
-    kind = _lead_role_kind(lead, role_title, role_kind, company_text)
-    line = intro_line(kind)
-    t = _ANY_INTRO_RX.sub(line, text or "")
-    if is_linkedin:
-        return t
+def _insert_intro_after_first_sentence(t: str, line: str) -> str:
     if line in t:
         return t
     stripped = t.lstrip("\n")
@@ -824,6 +1242,24 @@ def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", r
     return f"{first} {line}" + (f" {rest}" if rest else "")
 
 
+def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", role_kind: str = "",
+                  company_text: str = "", is_application: bool = False) -> str:
+    kind = _lead_role_kind(lead, role_title, role_kind, company_text)
+    mode = effective_intern_mode(lead, include_india=not is_application)
+    line = intro_line(kind, mode)
+    t = _ANY_INTRO_RX.sub(line, text or "")
+    if is_linkedin:
+        if line in t:
+            return t
+        req = str(getattr(lead, "requested_role", "") or "").strip()
+        if req or normalize_intern_mode(getattr(lead, "intern_mode", "") or "") or mode != "remote_only":
+            return _insert_intro_after_first_sentence(t, line)
+        return t
+    if line in t:
+        return t
+    return _insert_intro_after_first_sentence(t, line)
+
+
 def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str = "", company_text: str = "",
                         role_kind: str = "") -> str:
     if is_linkedin:
@@ -834,7 +1270,8 @@ def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str =
     parts = _SENT_SPLIT.split(stripped, maxsplit=1)
     first = parts[0].strip()
     rest = parts[1] if len(parts) > 1 else ""
-    if has_valid_intro(first) or first == intro_line(_lead_role_kind(lead, role_title, role_kind, company_text)):
+    if has_valid_intro(first) or first == intro_line(_lead_role_kind(lead, role_title, role_kind, company_text),
+                                                     effective_intern_mode(lead)):
         return text
     if is_company_summary_opener(first, getattr(lead, "company", "") or "", company_text):
         opener = _role_opener(lead, role_title, role_kind=role_kind, company_text=company_text)
@@ -884,12 +1321,15 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     rk = _lead_role_kind(lead, role_title, role_kind, company_text)
     t = normalize_copy(body or "", protect=protect).replace("**", "")
     t = _strip_links(t)
+    t = _rewrite_project_stems(t)   # "Recently, I worked on X, which taught me how to Y." -> varied direct stems
 
     # sign-off + attachment claim + resume offer + closer / application pitch cleanup
     lines = _strip_signoff_lines(t.splitlines())
     t = "\n".join(lines).strip()
     is_cold = ((not is_linkedin) and (not is_application)
                and str(getattr(lead, "source", "") or "").lower() != "gmail-alert")
+    if is_cold:
+        t = _fix_cold_phrasing(t)
     strip_rxs = [_ATTACH_RX, _RESUME_OFFER_RX]
     if is_cold:
         strip_rxs.append(_COLD_INTERNSHIP_LINE_RX)   # re-added verbatim in the tail
@@ -915,11 +1355,11 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     rest = "\n".join(lines[g_idx + 1:]).strip("\n")
 
     rest = _ensure_cold_opening(rest, is_linkedin=is_linkedin, is_application=is_application, lead=lead,
-                                company_text=company_text)
+                                company_text=company_text, role_title=role_title, role_kind=rk)
     rest = _fix_summary_opener(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title,
                                company_text=company_text, role_kind=rk)
     rest = _ensure_intro(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title, role_kind=rk,
-                         company_text=company_text)
+                         company_text=company_text, is_application=is_application)
 
     include_closer = (not is_linkedin) and (not is_application)
     kind = recipient_kind(str(getattr(lead, "contact_role", "") or ""))
@@ -929,15 +1369,55 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     elif closer is not None and closer_key is None:
         closer_key = "custom"
 
+    # Every project named in the draft must carry its exact repo URL, and the link block stays at max 2
+    # project repos (+ portfolio + optional CueBolt demo). The model may answer an application question with
+    # a project outside the top-2 ranked pair, so named projects take precedence over unmentioned ranked ones.
+    effective_ranked = list(ranked or [])
+    if rest and profile:
+        try:
+            from . import project_ranker as _pr
+            _bank = _pr._bank_from_profile(profile, None)
+            _named = _pr.project_names_in_text(rest, list(_bank.keys()))
+            if _named:
+                _ranked_by_name = {str(getattr(rp, "name", "") or "").lower(): rp
+                                   for rp in effective_ranked}
+                _ordered_names = [str(getattr(rp, "name", "")) for rp in effective_ranked
+                                  if str(getattr(rp, "name", "")).lower() in {n.lower() for n in _named}]
+                _ordered_names += [n for n in _named if n.lower() not in {x.lower() for x in _ordered_names}]
+                _named_refs = []
+                for _nm in _ordered_names:
+                    _rp = _ranked_by_name.get(_nm.lower())
+                    if _rp is not None:
+                        _named_refs.append(_rp)
+                        continue
+                    _entry = _bank.get(_nm) or {}
+                    _gh = str(_entry.get("github_url") or _entry.get("url") or "").strip()
+                    if not _gh:
+                        continue
+                    _named_refs.append(_pr.RankedProject(
+                        name=_nm, github_url=_gh,
+                        demo_url=str(_entry.get("demo_url") or "").strip(),
+                        demo_note=_pr._demo_note(_entry), link_line=_pr._link_line(_nm, _entry),
+                        meta=_entry))
+                _rest_ranked = [rp for rp in effective_ranked
+                                if str(getattr(rp, "name", "")).lower() not in {n.lower() for n in _named}]
+                effective_ranked = _named_refs + _rest_ranked
+                if len(_named_refs) <= 2:
+                    effective_ranked = effective_ranked[:2]
+        except Exception:  # noqa: BLE001
+            pass
+
     core = f"{greeting}\n\n{rest}".strip() if rest else greeting
-    out = _assemble_tail(core, ranked=ranked, attach_resume=attach_resume, include_closer=include_closer,
+    out = _assemble_tail(core, ranked=effective_ranked, attach_resume=attach_resume, include_closer=include_closer,
                          closer=closer or "", is_linkedin=is_linkedin,
                          include_resume_line=(not is_application and not is_linkedin), is_cold=is_cold)
     # final tidy
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"\n{3,}", "\n\n", out).strip()
     return out, {"closer_key": closer_key or "", "closer": closer or "", "greeting": greeting,
-                 "recipient_kind": kind, "role_kind": rk, "intro_line": intro_line(rk)}
+                 "recipient_kind": kind, "role_kind": rk,
+                 "intern_mode": effective_intern_mode(lead, include_india=not is_application),
+                 "intro_line": intro_line(rk, effective_intern_mode(lead, include_india=not is_application))}
 
 
 # ---------------------------------------------------------------------------

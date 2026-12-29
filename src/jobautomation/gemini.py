@@ -25,6 +25,10 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+KITANI_URL = "https://api.kitani.ai/v1/chat/completions"
+TOKENHARBOR_URL = "https://tokenharbor.ai/v1/chat/completions"
+INFERAFT_URL = "https://inferaft.com/v1/chat/completions"
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 
 
 def _split_models(raw: str) -> list[str]:
@@ -50,6 +54,11 @@ BANNED_PHRASES = [
     "10-minute chat", "10-minute call", "10 minute chat", "10 minute call",
     "let's hop on a call", "touch base", "circle back",
     "utc+05:30", "utc + 5:30", "utc+5:30",
+    # Dec 29 review: fake-flattery opener, copy-pasted project stem, filler closer, recruiter mis-ask.
+    "i've been following your work", "i have been following your work",
+    "which taught me how to", "recently, i worked on",
+    "grow and contribute", "doing meaningful work",
+    "forward my resume",
 ]
 
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I | re.M)
@@ -63,19 +72,36 @@ def _is_retired_model(model: str) -> bool:
     return not m or m.startswith("gemini-2.") or m.startswith("models/gemini-2.")
 
 
+def _as_json_dict(out):
+    """Normalize parsed JSON: objects pass through; a top-level array becomes {"actions": [...]}
+    (the field-mapper prompt sometimes returns a bare action array)."""
+    if isinstance(out, dict):
+        return out
+    if isinstance(out, list):
+        return {"actions": out}
+    return None
+
+
 def parse_json_loose(text: str) -> dict | None:
     if not text:
         return None
     cleaned = _JSON_FENCE.sub("", str(text)).strip()
     try:
         out = json.loads(cleaned)
-        return out if isinstance(out, dict) else None
+        return _as_json_dict(out)
     except json.JSONDecodeError:
         m = re.search(r"\{.*\}", cleaned, re.S)
         if m:
             try:
                 out = json.loads(m.group(0))
-                return out if isinstance(out, dict) else None
+                return _as_json_dict(out)
+            except json.JSONDecodeError:
+                pass
+        m = re.search(r"\[.*\]", cleaned, re.S)
+        if m:
+            try:
+                out = json.loads(m.group(0))
+                return _as_json_dict(out)
             except json.JSONDecodeError:
                 return None
     return None
@@ -161,7 +187,14 @@ class GeminiClient:
         self.last_used_key_label = ""
 
         # ---- backup LLM providers (OpenRouter / Groq / NVIDIA NIM) ----
-        self.openrouter_api_key = (getattr(settings, "openrouter_api_key", "") or "").strip()
+        openrouter_keys: list[str] = []
+        for k in (getattr(settings, "openrouter_api_key", ""), getattr(settings, "openrouter_api_key2", "")):
+            k = (k or "").strip()
+            if k and k not in openrouter_keys:
+                openrouter_keys.append(k)
+        self.openrouter_api_keys = openrouter_keys
+        self.openrouter_api_key = openrouter_keys[0] if openrouter_keys else ""
+        self.openrouter_api_key2 = (getattr(settings, "openrouter_api_key2", "") or "").strip()
         groq_keys: list[str] = []
         for k in (getattr(settings, "groq_api_key", ""), getattr(settings, "groq_api_key2", ""),
                   getattr(settings, "groq_api_key3", "")):
@@ -187,6 +220,34 @@ class GeminiClient:
         self.openrouter_timeout = max(15, int(getattr(settings, "openrouter_timeout_seconds", 60) or 60))
         self.groq_timeout = max(15, int(getattr(settings, "groq_timeout_seconds", 60) or 60))
         self.nvidia_timeout = max(15, int(getattr(settings, "nvidia_timeout_seconds", 60) or 60))
+        self.kitani_api_key = (getattr(settings, "kitani_api_key", "") or "").strip()
+        self.kitani_url = (getattr(settings, "kitani_base_url", "") or KITANI_URL).strip() or KITANI_URL
+        self.kitani_model = (getattr(settings, "kitani_model", "") or "qwen/qwen4-35b-a3b").strip()
+        self.kitani_fallbacks = _split_models(getattr(settings, "kitani_model_fallbacks", ""))
+        self.kitani_draft_model = (getattr(settings, "kitani_draft_model", "") or "").strip()
+        self.kitani_draft_fallbacks = _split_models(getattr(settings, "kitani_draft_model_fallbacks", ""))
+        self.kitani_timeout = max(15, int(getattr(settings, "kitani_timeout_seconds", 60) or 60))
+        self.tokenharbor_api_key = (getattr(settings, "tokenharbor_api_key", "") or "").strip()
+        self.tokenharbor_url = (getattr(settings, "tokenharbor_base_url", "") or TOKENHARBOR_URL).strip() or TOKENHARBOR_URL
+        self.tokenharbor_model = (getattr(settings, "tokenharbor_model", "") or "deepseek-v4.1-flash:free").strip()
+        self.tokenharbor_fallbacks = _split_models(getattr(settings, "tokenharbor_model_fallbacks", ""))
+        self.tokenharbor_draft_model = (getattr(settings, "tokenharbor_draft_model", "") or "").strip()
+        self.tokenharbor_draft_fallbacks = _split_models(getattr(settings, "tokenharbor_draft_model_fallbacks", ""))
+        self.tokenharbor_timeout = max(15, int(getattr(settings, "tokenharbor_timeout_seconds", 60) or 60))
+        self.inferaft_api_key = (getattr(settings, "inferaft_api_key", "") or "").strip()
+        self.inferaft_url = (getattr(settings, "inferaft_base_url", "") or INFERAFT_URL).strip() or INFERAFT_URL
+        self.inferaft_model = (getattr(settings, "inferaft_model", "") or "deepseek-v4.1-flash").strip()
+        self.inferaft_fallbacks = _split_models(getattr(settings, "inferaft_model_fallbacks", ""))
+        self.inferaft_draft_model = (getattr(settings, "inferaft_draft_model", "") or "").strip()
+        self.inferaft_draft_fallbacks = _split_models(getattr(settings, "inferaft_draft_model_fallbacks", ""))
+        self.inferaft_timeout = max(15, int(getattr(settings, "inferaft_timeout_seconds", 60) or 60))
+        self.deepseek_api_key = (getattr(settings, "deepseek_api_key", "") or "").strip()
+        self.deepseek_url = (getattr(settings, "deepseek_base_url", "") or DEEPSEEK_URL).strip() or DEEPSEEK_URL
+        self.deepseek_model = (getattr(settings, "deepseek_model", "") or "deepseek-chat").strip()
+        self.deepseek_fallbacks = _split_models(getattr(settings, "deepseek_model_fallbacks", ""))
+        self.deepseek_draft_model = (getattr(settings, "deepseek_draft_model", "") or "").strip()
+        self.deepseek_draft_fallbacks = _split_models(getattr(settings, "deepseek_draft_model_fallbacks", ""))
+        self.deepseek_timeout = max(15, int(getattr(settings, "deepseek_timeout_seconds", 90) or 90))
         self.openrouter_referer = getattr(settings, "openrouter_http_referer", "") or "https://github.com/BhaveshSab/jobautomation"
         self.openrouter_title = getattr(settings, "openrouter_app_title", "") or "jobautomation"
         self._backup_cooldown_until: dict[tuple[str, str], float] = {}          # (provider, key) bad key / no credits
@@ -200,7 +261,8 @@ class GeminiClient:
         k1 = getattr(self.settings, "gemini_api_key", "") or ""
         k2 = getattr(self.settings, "gemini_api_key2", "") or ""
         k3 = getattr(self.settings, "gemini_api_key3", "") or ""
-        order = (k3, k1, k2) if task == "draft" else (k1, k2, k3)
+        k4 = getattr(self.settings, "gemini_api_key4", "") or ""
+        order = (k3, k4, k1, k2) if task == "draft" else (k1, k2, k3, k4)
         out: list[str] = []
         for k in order:
             if k and k not in out:
@@ -225,7 +287,9 @@ class GeminiClient:
     @property
     def available(self) -> bool:
         return bool(self.keys_high or self.keys_draft or self.api_key or self.openrouter_api_key
-                    or self.groq_api_keys or self.nvidia_api_key)
+                    or self.openrouter_api_key2 or self.groq_api_keys or self.nvidia_api_key
+                    or self.kitani_api_key or self.tokenharbor_api_key or self.inferaft_api_key
+                    or self.deepseek_api_key)
 
     def _pace(self, key: str = ""):
         now = time.monotonic()
@@ -320,17 +384,76 @@ class GeminiClient:
     # ---------------- backup LLM providers (OpenRouter -> Groq -> NVIDIA NIM) ----------------
     def _backup_keys_for(self, provider: str) -> list[str]:
         if provider == "openrouter":
-            return [self.openrouter_api_key] if self.openrouter_api_key else []
+            out: list[str] = []
+            for k in (self.openrouter_api_key, self.openrouter_api_key2):
+                k = (k or "").strip()
+                if k and k not in out:
+                    out.append(k)
+            return out
         if provider == "groq":
             return list(self.groq_api_keys)
         if provider == "nvidia":
             return [self.nvidia_api_key] if self.nvidia_api_key else []
+        if provider == "kitani":
+            return [self.kitani_api_key] if self.kitani_api_key else []
+        if provider == "tokenharbor":
+            return [self.tokenharbor_api_key] if self.tokenharbor_api_key else []
+        if provider == "inferaft":
+            return [self.inferaft_api_key] if self.inferaft_api_key else []
+        if provider == "deepseek":
+            return [self.deepseek_api_key] if self.deepseek_api_key else []
+        return []
+
+    def _backup_models_for(self, prov: str, task: str) -> list[str]:
+        if prov == "openrouter":
+            return ([self.openrouter_draft_model] + self.openrouter_draft_fallbacks
+                    if task == "draft" and self.openrouter_draft_model
+                    else [self.openrouter_model] + self.openrouter_fallbacks)
+        if prov == "groq":
+            return ([self.groq_draft_model] + self.groq_draft_fallbacks
+                    if task == "draft" and self.groq_draft_model
+                    else [self.groq_model] + self.groq_fallbacks)
+        if prov == "nvidia":
+            return ([self.nvidia_draft_model] + self.nvidia_draft_fallbacks
+                    if task == "draft" and self.nvidia_draft_model
+                    else [self.nvidia_model] + self.nvidia_fallbacks)
+        if prov == "kitani":
+            return ([self.kitani_draft_model] + self.kitani_draft_fallbacks
+                    if task == "draft" and self.kitani_draft_model
+                    else [self.kitani_model] + self.kitani_fallbacks)
+        if prov == "tokenharbor":
+            return ([self.tokenharbor_draft_model] + self.tokenharbor_draft_fallbacks
+                    if task == "draft" and self.tokenharbor_draft_model
+                    else [self.tokenharbor_model] + self.tokenharbor_fallbacks)
+        if prov == "inferaft":
+            return ([self.inferaft_draft_model] + self.inferaft_draft_fallbacks
+                    if task == "draft" and self.inferaft_draft_model
+                    else [self.inferaft_model] + self.inferaft_fallbacks)
+        if prov == "deepseek":
+            return ([self.deepseek_draft_model] + self.deepseek_draft_fallbacks
+                    if task == "draft" and self.deepseek_draft_model
+                    else [self.deepseek_model] + self.deepseek_fallbacks)
         return []
 
     def _backup_candidates(self, task: str) -> list[tuple[str, str]]:
-        """Ordered (provider, model) list for backup calls. For drafts, the strongest model is used."""
+        """Ordered (provider, model) list for backup calls. For drafts, the strongest model is used.
+        DeepSeek is always appended last, after every other configured provider."""
         out: list[tuple[str, str]] = []
-        for prov in self.backup_order:
+        providers = [p for p in self.backup_order if p != "deepseek"]
+        if self._backup_keys_for("deepseek"):
+            providers.append("deepseek")
+        for prov in providers:
+            if not self._backup_keys_for(prov):
+                continue
+            for m in self._backup_models_for(prov, task):
+                if m and (prov, m) not in out:
+                    out.append((prov, m))
+        return out
+
+    # Kept for compatibility with old inline model selection.
+    def _unused_candidates(self, task: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for prov in []:
             if not self._backup_keys_for(prov):
                 continue
             if prov == "openrouter":
@@ -345,6 +468,18 @@ class GeminiClient:
                 models = ([self.nvidia_draft_model] + self.nvidia_draft_fallbacks
                           if task == "draft" and self.nvidia_draft_model
                           else [self.nvidia_model] + self.nvidia_fallbacks)
+            elif prov == "kitani":
+                models = ([self.kitani_draft_model] + self.kitani_draft_fallbacks
+                          if task == "draft" and self.kitani_draft_model
+                          else [self.kitani_model] + self.kitani_fallbacks)
+            elif prov == "tokenharbor":
+                models = ([self.tokenharbor_draft_model] + self.tokenharbor_draft_fallbacks
+                          if task == "draft" and self.tokenharbor_draft_model
+                          else [self.tokenharbor_model] + self.tokenharbor_fallbacks)
+            elif prov == "inferaft":
+                models = ([self.inferaft_draft_model] + self.inferaft_draft_fallbacks
+                          if task == "draft" and self.inferaft_draft_model
+                          else [self.inferaft_model] + self.inferaft_fallbacks)
             else:
                 continue
             for m in models:
@@ -366,6 +501,18 @@ class GeminiClient:
             }
         elif provider == "nvidia":
             url = self.nvidia_url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        elif provider == "kitani":
+            url = self.kitani_url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        elif provider == "tokenharbor":
+            url = self.tokenharbor_url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        elif provider == "inferaft":
+            url = self.inferaft_url
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        elif provider == "deepseek":
+            url = self.deepseek_url
             headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         else:
             url = GROQ_URL
@@ -406,6 +553,13 @@ class GeminiClient:
             except Exception as e:  # noqa: BLE001
                 log.warning("%s response parse failed: %s", provider, type(e).__name__)
                 return "next_model", "parse error"
+        if r.status_code == 402:
+            # 402 means "this model/plan is paid" (paid_model / subscription_required / balance_zero) —
+            # the key itself is valid and may still serve free models, so move on without cooling the key.
+            body = (r.text or "").lower()
+            if any(tok in body for tok in ("paid_model", "subscription_required", "balance_zero", "paid model", "no active plan")):
+                log.warning("%s %s HTTP 402 (paid model on a free account) — trying next model", provider, model)
+                return "next_model", "402"
         if r.status_code in (401, 403, 402):
             self._backup_cooldown_until[(provider, key)] = time.monotonic() + 600
             log.warning("%s key/credits rejected HTTP %s — disabling that key for 10 min and switching key",
@@ -447,6 +601,14 @@ class GeminiClient:
                 base_timeout = self.openrouter_timeout
             elif provider == "nvidia":
                 base_timeout = self.nvidia_timeout
+            elif provider == "kitani":
+                base_timeout = self.kitani_timeout
+            elif provider == "tokenharbor":
+                base_timeout = self.tokenharbor_timeout
+            elif provider == "inferaft":
+                base_timeout = self.inferaft_timeout
+            elif provider == "deepseek":
+                base_timeout = self.deepseek_timeout
             else:
                 base_timeout = self.groq_timeout
             timeout = max(base_timeout, self.draft_timeout_seconds) if task == "draft" else base_timeout
@@ -487,7 +649,7 @@ class GeminiClient:
                       task: str = "high") -> dict | None:
         task = "draft" if task == "draft" else "high"
         if not (self.keys_draft if task == "draft" else self.keys_high):
-            log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 set — trying backup LLM providers")
+            log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 / GEMINI_API_KEY4 set — trying backup LLM providers")
             return self._generate_json_backup(prompt, temperature=temperature,
                                               max_output_tokens=max_output_tokens, task=task)
         candidates = self._candidate_models(task)

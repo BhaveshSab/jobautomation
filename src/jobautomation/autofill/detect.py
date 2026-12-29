@@ -14,8 +14,9 @@ _2FA_RX = re.compile(
     r"(verification code|2[- ]?factor|two[- ]?factor|one[- ]?time (passcode|password|code)|"
     r"\botp\b|authenticator app|enter the (code|verification)|6[- ]?digit code|sms code)", re.I)
 _LOGIN_GATE_RX = re.compile(
-    r"(sign in to (your )?(account|continue)|log in to (your )?account|create an account (to|and)|"
-    r"create account to continue|register to apply|candidate sign[- ]?in|sign[- ]?in required|"
+    r"(sign in to (your )?(account|continue)|log in to (your )?account|log in or create (?:an )?account|"
+    r"sign in or create (?:an )?account|create an account (to|and)|create account to continue|"
+    r"enter your email to create one|register to apply|candidate sign[- ]?in|sign[- ]?in required|"
     r"already have an account|new user\??|existing user\??)", re.I)
 
 

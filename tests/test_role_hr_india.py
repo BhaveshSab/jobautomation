@@ -13,6 +13,8 @@ import jobautomation.draft_rules as dr
 import jobautomation.linkedin_outreach as lo
 import jobautomation.pipeline as pl
 from jobautomation.models import Lead
+from jobautomation.profile import load_profile
+from jobautomation.prompts import build_draft_prompt
 
 NOW = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
 AMAZON_URL = "https://atoz.amazon/en-us/jobs/job/10627794?source=KrishanKumarLinkedin"
@@ -50,6 +52,13 @@ def test_intro_line_variants_and_validation():
     assert dr.intro_line("fullstack").endswith("remote full-stack internship.")
     assert dr.intro_line("backend").endswith("remote backend internship.")
     assert dr.intro_line("nonsense").endswith("remote software engineering internship.")
+    both = dr.intro_line("backend", "both")
+    assert both == ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
+                    "(depends upon the company), or an onsite role for Summer 2027.")
+    summer = dr.intro_line("ai", "summer_only")
+    assert summer == "I'm a 3rd-year EE student at PEC Chandigarh looking for an AI internship for Summer 2027."
+    for kind, mode in (("backend", "remote_only"), ("backend", "both"), ("ai", "summer_only")):
+        assert dr.has_valid_intro(f"Hi team,\n\n{dr.intro_line(kind, mode)} I build things.\n")
     for kind in dr.ROLE_PHRASES:
         assert dr.has_valid_intro(f"Hi team,\n\n{dr.intro_line(kind)} I build things.\n")
     assert not dr.has_valid_intro("Hi team,\n\nI would love to intern at your company.\n")
@@ -79,16 +88,16 @@ def test_postprocess_body_swaps_legacy_backend_intro_for_role_intro():
     assert dr.intro_line("ai") in out
     assert "backend internship" not in out
     assert dr.has_valid_intro(out)
-    assert "AI/ML" in info["closer"] or "AI" in info["closer"]
+    assert "AI/ML" not in info["closer"] and "prompt-injection" in info["closer"]
 
 
 def test_closers_follow_role_kind_and_recipient_kind():
-    assert "AI/ML" in dr.pick_closer("founder", 0, role="AI Intern", role_kind="ai")[1]
+    assert "AI/ML" not in dr.pick_closer("founder", 0, role="AI Intern", role_kind="ai")[1]
     assert "frontend" in dr.pick_closer("founder", 0, role="Frontend Intern", role_kind="frontend")[1]
     exec_closer = dr.pick_closer("exec", 0, role="Full Stack Intern", role_kind="fullstack")[1]
     assert "full-stack" in exec_closer
     noneng = dr.pick_closer("non_engineering", 0, role="HR Manager", role_kind="ai")[1]
-    assert "AI/ML" in noneng
+    assert "AI/ML" not in noneng and "prompt-injection" in noneng
 
 
 def test_noneng_closers_keep_intern_in_role_title_and_recruiter_label():
@@ -259,8 +268,9 @@ def hr_env(monkeypatch):
     drafted = {}
     gmail_calls = []
 
-    def fake_draft(lead, settings, db, gem, profile):
+    def fake_draft(lead, settings, db, gem, profile, note=""):
         drafted["lead"] = lead
+        drafted["note"] = note
         lead.subject = "Quick question about AI intern roles at Acme AI"
         lead.body = ("Hi Priya,\n\nI'm a 3rd-year EE student at PEC Chandigarh looking for a remote AI internship. "
                      "I built a RAG pipeline with LangChain and pgvector.\n\nThanks,\nBhavesh Sabnani")
@@ -337,6 +347,49 @@ def test_hr_outreach_uses_recruiter_contact_role_for_long_hr_headline(hr_env, se
     lead = hr_env["drafted"]["lead"]
     assert lead.contact_role == "recruiter"
     assert dr.team_label(lead.contact_role) == "recruiting"
+
+
+def test_hr_outreach_headline_drives_role_kind_and_never_skips_services_company(hr_env, settings, db):
+    settings.send_mode = "draft"
+    settings.auto_gmail_drafts = True
+    text = ("Kanika Sharma\n"
+            "HR Executive HIRING Finance/ BDM/ PROJECT COORDINATOR/ FULL STACK / MARKETING INTERNS at Helios Tech Labs\n"
+            "Chandigarh, India\n")
+    res = lo.hr_outreach(text, db=db, settings=settings, open_browser=False)
+    assert res["status"] == "ok", res.get("lines")
+    # the recruiter headline ("FULL STACK") outranks generic site keywords for the intern role kind
+    assert res["role_kind"] == "fullstack", res["role_kind"]
+    note = hr_env["drafted"].get("note", "")
+    assert "/hr recruiter outreach" in note
+    assert "NOT a reason to skip" in note and "consultancy" in note
+
+
+def test_hr_telegram_reply_is_status_only_and_draft_goes_to_gmail(monkeypatch):
+    sent = []
+
+    class FakeBot:
+        chat_id = "1"
+
+        def api(self, method, **params):
+            sent.append(params.get("text", ""))
+            return {"message_id": 1}
+
+    def fake_hr(target, **kw):
+        return {"status": "ok", "name": "Kanika Sharma", "headline": "HR Executive", "company": "Helios Tech Labs",
+                "domain": "heliostechlabs.com", "email": "sarah@heliostechlabs.com", "email_status": "valid",
+                "email_provider": "post_inline", "role": "full-stack intern", "role_kind": "fullstack",
+                "subject": "Full-stack intern: Node, Postgres, and Stripe webhooks",
+                "body": "Hi Kanika,\n\nSECRET BODY TEXT that must stay in Gmail only.",
+                "lead_id": 301, "gmail_draft": True, "lines": []}
+
+    monkeypatch.setattr(lo, "hr_outreach", fake_hr)
+    out = bot_mod._handle_hr("https://www.linkedin.com/in/kanika-sharma-667b07260",
+                             settings=None, db=None, bot=FakeBot())
+    assert out == "hr"
+    joined = "\n".join(sent)
+    assert "Gmail" in joined and "Drafts" in joined
+    assert "SECRET BODY TEXT" not in joined          # body never goes to Telegram
+    assert "Full-stack intern: Node" not in joined   # subject never goes to Telegram
 
 
 def test_hr_outreach_without_profile_text_reports_no_profile(settings, db):
@@ -426,8 +479,10 @@ def test_bot_hr_usage_and_routing(settings, db, monkeypatch):
     assert seen["target"] == "https://www.linkedin.com/in/priya-nair-123/"
     joined = "\n".join(b2.sent)
     assert "Priya Nair" in joined and "Acme AI" in joined and "priya@acme.ai" in joined
-    assert "Quick question about AI intern roles at Acme AI" in joined
-    assert "Gmail" in joined
+    # /hr email content lives in Gmail Drafts, not in the Telegram reply
+    assert "Quick question about AI intern roles at Acme AI" not in joined
+    assert "3rd-year EE student" not in joined
+    assert "Gmail" in joined and "Drafts" in joined
 
 
 # ---------------------------------------------------------------------------
@@ -971,3 +1026,104 @@ def test_parse_profile_details_company_from_headline_and_pasted_text():
     assert prof["name"] == "Priya Nair"
     assert prof["headline"] == "Talent Acquisition Lead at Acme Labs"
     assert prof["company"] == "Acme Labs"
+
+
+# ---------------------------------------------------------------------------
+# 5) India remote+summer default + Telegram role/work-type requests
+# ---------------------------------------------------------------------------
+
+def test_parse_role_mode_request_from_telegram_examples():
+    assert dr.parse_role_mode_request("Backend Intern Remote Only") == ("Backend Intern", "remote_only")
+    assert dr.parse_role_mode_request("Backend Intern Remote and Summer Only") == ("Backend Intern", "both")
+    assert dr.parse_role_mode_request("AI Intern Summer Only") == ("AI Intern", "summer_only")
+    assert dr.parse_role_mode_request("Backend Intern") == ("Backend Intern", "")
+    assert dr.parse_role_mode_request("focus on backend") == ("", "")
+
+
+def test_india_company_defaults_to_remote_summer_and_explicit_mode_wins():
+    lead = Lead(company="DesiCo", domain="desico.in", source="gullyhire", lane="cold", role="Backend Intern",
+                contact_name="Asha Rao", raw_text="Backend intern, Bengaluru, India.")
+    assert dr.is_india_company(lead) and dr.effective_intern_mode(lead) == "both"
+    raw = ("Hi Asha,\n\nI'm applying for the Backend Intern role at DesiCo. "
+           "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship. "
+           "In VendorBridge, I built a double-entry ledger with row locks.\n\nThanks,\nBhavesh Sabnani")
+    out, info = dr.postprocess_body(raw, lead=lead, attach_resume=True,
+                                    role_title="Backend Intern", role_kind="backend")
+    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
+                "(depends upon the company), or an onsite role for Summer 2027.")
+    assert info["intern_mode"] == "both" and info["intro_line"] == expected
+    assert expected in out and dr.has_valid_intro(out)
+    # explicit Remote Only from Telegram wins over the India default
+    lead.intern_mode = "remote_only"
+    out2, info2 = dr.postprocess_body(raw, lead=lead, attach_resume=True,
+                                      role_title="Backend Intern", role_kind="backend")
+    assert info2["intro_line"] == dr.intro_line("backend") and info2["intro_line"] in out2
+    # India office named in the post/site text also counts; a non-India company does not
+    office = Lead(company="GlobalCo", domain="globalco.com", source="rss:tc", lane="cold", role="Backend Intern",
+                  raw_text="We are hiring an intern for our Bengaluru office.")
+    assert dr.is_india_company(office) and dr.effective_intern_mode(office) == "both"
+    uk = Lead(company="UkCo", domain="ukco.co.uk", source="rss:tc", lane="cold", role="Backend Intern",
+              raw_text="Backend intern, London office.")
+    assert not dr.is_india_company(uk) and dr.effective_intern_mode(uk) == "remote_only"
+
+
+def test_india_company_prompt_asks_remote_and_summer():
+    lead = Lead(company="DesiCo", domain="desico.in", source="gullyhire", lane="cold", role="Backend Intern",
+                contact_name="Asha Rao", raw_text="Backend intern, Bengaluru, India.")
+    prompt = build_draft_prompt(lead, load_profile())
+    assert dr.intro_line("backend", "both") in prompt
+    assert "depends upon the company" in prompt and "onsite role for Summer 2027" in prompt
+    assert "Indian or has an India office" in prompt
+    assert "remote AND summer" in prompt
+
+
+def test_linkedin_post_reply_gets_requested_role_and_mode_intro():
+    lead = Lead(company="PostCo", domain="postco.com", source="linkedin",
+                source_url="https://www.linkedin.com/posts/x", role="Backend Intern",
+                requested_role="Backend Intern", intern_mode="both",
+                raw_text="Hiring backend intern remote.")
+    raw = ("Hi Asha,\n\nSaw your post about the backend intern role. "
+           "In VendorBridge, I built a ledger with row locks.\n\nThanks,\nBhavesh Sabnani")
+    out, info = dr.postprocess_body(raw, lead=lead, attach_resume=True, is_linkedin=True,
+                                    role_title="Backend Intern", role_kind="backend")
+    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
+                "(depends upon the company), or an onsite role for Summer 2027.")
+    assert info["intro_line"] == expected and expected in out
+    prompt = build_draft_prompt(lead, load_profile())
+    assert 'TARGET ROLE (explicitly requested by Bhavesh in Telegram): "Backend Intern"' in prompt
+    assert "remote AND summer" in prompt
+
+
+def test_bot_hr_link_parses_role_and_mode(monkeypatch):
+    sent = []
+    seen = {}
+
+    class FakeBot:
+        chat_id = "1"
+
+        def api(self, method, **params):
+            sent.append(params.get("text", ""))
+            return {"message_id": 1}
+
+    def fake_hr(target, **kw):
+        seen.update({"target": target, **kw})
+        return {"status": "ok", "name": "Asha", "company": "DesiCo", "role": "Backend Intern",
+                "role_kind": "backend", "lines": []}
+
+    monkeypatch.setattr(lo, "hr_outreach", fake_hr)
+    out = bot_mod._handle_hr("https://www.linkedin.com/in/asha-rao Backend Intern Remote and Summer Only",
+                             settings=None, db=None, bot=FakeBot())
+    assert out == "hr"
+    assert seen["target"] == "https://www.linkedin.com/in/asha-rao"
+    assert seen["role_hint"] == "Backend Intern" and seen["intern_mode"] == "both"
+    assert any("Backend Intern" in t and "remote and summer" in t for t in sent)
+
+
+def test_hr_outreach_explicit_role_and_mode_are_locked(hr_env, settings, db):
+    res = lo.hr_outreach(PASTED_PROFILE, db=db, settings=settings, open_browser=False,
+                         role_hint="Backend Intern", intern_mode="both")
+    assert res["status"] == "ok", res.get("lines")
+    lead = hr_env["drafted"]["lead"]
+    assert lead.role == "Backend Intern" and lead.requested_role == "Backend Intern"
+    assert lead.intern_mode == "both"
+    assert res["role_kind"] == "backend" and res["intern_mode"] == "both"

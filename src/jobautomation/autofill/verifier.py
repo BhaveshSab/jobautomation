@@ -85,16 +85,51 @@ def _correction_attempts(value: str, kind: str) -> list[str]:
     return []
 
 
+def count_unmarked_visible(page) -> int:
+    """Count visible form controls that still have no data-ja-id (a conditional reveal adds more)."""
+    new_visible = 0
+    try:
+        unmarked = page.locator(
+            "input:not([type=hidden]):not([type=submit]):not([type=button]):not([data-ja-id]), "
+            "textarea:not([data-ja-id]):not([id^=g-recaptcha-response]), "
+            "select:not([data-ja-id])")
+        n = min(unmarked.count(), 50)
+        for i in range(n):
+            try:
+                el = unmarked.nth(i)
+                if not el.is_visible():
+                    continue
+                try:
+                    if el.is_disabled():
+                        continue
+                except Exception:
+                    pass
+                try:
+                    nm = (el.get_attribute("name") or "").lower()
+                    if "recaptcha" in nm:
+                        continue
+                except Exception:
+                    pass
+                new_visible += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return new_visible
+
+
 def verify_actions(page, perception_fields, actions, results) -> dict:
     """Re-read acted fields; retry one format fix; collect attention items."""
     fmap = {f.ja_id: f for f in perception_fields}
     filled, attention, retried = 0, [], 0
+    new_filled_ids: list[str] = []
 
     for ja_id, rep in list(results.items()):
         act = rep.get("action")
         if act in ("skip", "click_safe_nav", "click_add_section", "upload"):
             if act == "upload" and rep.get("ok"):
                 filled += 1
+                new_filled_ids.append(ja_id)
                 continue
             if act == "skip" and _field_filled_or_checked(page, ja_id):
                 filled += 1          # user (or a previous pass) filled it — don't nag
@@ -124,6 +159,7 @@ def verify_actions(page, perception_fields, actions, results) -> dict:
             val = _read_value(loc)
             if val.strip():
                 filled += 1
+                new_filled_ids.append(ja_id)
                 continue
             # auto-cleared -> one retry with a corrected format guess
             f = fmap.get(ja_id)
@@ -144,6 +180,7 @@ def verify_actions(page, perception_fields, actions, results) -> dict:
                     continue
             if done:
                 filled += 1
+                new_filled_ids.append(ja_id)
                 rep["detail"] = "retyped with corrected format"
             else:
                 rep.update(ok=False, detail="value auto-cleared by the app — retyped, still empty")
@@ -152,6 +189,7 @@ def verify_actions(page, perception_fields, actions, results) -> dict:
             val = _read_value(loc)
             if val.strip() or rep.get("detail") == "selected (display unverified)":
                 filled += 1
+                new_filled_ids.append(ja_id)
             else:
                 rep.update(ok=False, detail="selection did not stick / not visible")
                 attention.append({"ja_id": ja_id, "label": _lab(fmap.get(ja_id)), "reason": rep["detail"]})
@@ -159,6 +197,7 @@ def verify_actions(page, perception_fields, actions, results) -> dict:
             want = act == "check"
             if _checkbox_state(loc) == want:
                 filled += 1
+                new_filled_ids.append(ja_id)
             else:
                 rep.update(ok=False, detail="checkbox state flipped back by the app")
                 attention.append({"ja_id": ja_id, "label": _lab(fmap.get(ja_id)), "reason": rep["detail"]})
@@ -182,21 +221,10 @@ def verify_actions(page, perception_fields, actions, results) -> dict:
         pass
 
     # fields revealed by our actions that have no data-ja-id yet
-    new_visible = 0
-    try:
-        unmarked = page.locator(
-            "input:not([type=hidden]):not([data-ja-id]), textarea:not([data-ja-id]), select:not([data-ja-id])")
-        n = min(unmarked.count(), 50)
-        for i in range(n):
-            try:
-                if unmarked.nth(i).is_visible():
-                    new_visible += 1
-            except Exception:
-                continue
-    except Exception:
-        pass
+    new_visible = count_unmarked_visible(page)
 
-    return {"filled": filled, "attention": attention, "page_errors": page_errors,
+    return {"filled": filled, "new_filled": len(new_filled_ids), "new_filled_ids": new_filled_ids,
+            "attention": attention, "page_errors": page_errors,
             "new_visible_fields": new_visible, "retried": retried}
 
 

@@ -593,3 +593,83 @@ def test_alert_sender_addresses_are_never_used_as_recipient(settings, db):
 def test_gmail_send_or_draft_refuses_blank_recipient(settings):
     with pytest.raises(ValueError):
         gm.send_or_draft(settings, to_addr="", subject="s", body="b", attachment_path=None)
+
+
+def test_bare_fill_resumes_last_paused_run(settings, db, monkeypatch):
+    import jobautomation.autofill.runner as runner_mod
+    import jobautomation.autofill.telegram_cards as cards_mod
+    settings.telegram_chat_id = "999"
+    db.kv_set("autofill:last_url", "https://atoz.amazon/en-us/jobs/job/10627794")
+    db.kv_set("autofill:last_run", "42")
+    seen = {}
+
+    class R:
+        status = "filled"
+
+    def fake_fill(url, **kw):
+        seen["url"] = url
+        seen["kw"] = kw
+        return R()
+
+    monkeypatch.setattr(runner_mod, "run_fill", fake_fill)
+    monkeypatch.setattr(cards_mod, "send_result_card", lambda b, r: None)
+    b = FakeBot()
+    out = bot_mod.handle_text_message("fill", settings, db, b)
+    assert out == "fill"
+    assert seen["url"].startswith("https://atoz.amazon")
+    assert seen["kw"]["resume_run"] is True and seen["kw"]["run_id"] == 42
+    texts = [params.get("text", "") for _, params in b.sent]
+    assert any("Continuing the paused form" in t for t in texts)
+
+
+def test_bare_fill_without_paused_run_tells_user_how_to_start(settings, db):
+    settings.telegram_chat_id = "999"
+    b = FakeBot()
+    out = bot_mod.handle_text_message("fill", settings, db, b)
+    assert out == "fill"
+    texts = [params.get("text", "") for _, params in b.sent]
+    assert any("/fill <application-url>" in t for t in texts)
+
+
+def test_linkedin_link_message_passes_role_and_mode_to_drafter(settings, db, monkeypatch):
+    calls = {}
+
+    def fake_draft(url, extra, settings, db, bot, **deps):
+        calls["url"] = url
+        calls["extra"] = extra
+        return "gmail_draft"
+
+    monkeypatch.setattr(bot_mod, "draft_from_linkedin_url", fake_draft)
+    b = FakeBot()
+    out = bot_mod.handle_text_message(
+        "https://www.linkedin.com/posts/founder-hiring-123 Backend Intern Remote and Summer Only",
+        settings, db, b)
+    assert out == "gmail_draft"
+    assert calls["url"].startswith("https://www.linkedin.com/posts/founder-hiring-123")
+    assert calls["extra"] == "Backend Intern Remote and Summer Only"
+
+
+def test_draft_from_linkedin_url_sets_requested_role_and_work_mode(settings, db, monkeypatch):
+    seen = {}
+
+    def fake_process(lead, st, d, g, enr, prof, **kw):
+        seen["role"] = lead.role
+        seen["requested_role"] = lead.requested_role
+        seen["intern_mode"] = lead.intern_mode
+        seen["raw_text"] = lead.raw_text
+        return "duplicate"
+
+    monkeypatch.setattr(bot_mod, "send_msg", lambda b, t: b.sent.append(t))
+    b = FakeBot()
+    post_txt = ("Hiring a Backend Intern at DesiCo. Work on Node and Postgres ledgers. "
+                "Apply by emailing hr@desico.test with your resume and GitHub." * 2)
+    fake_fetch = lambda url: ({"text": post_txt, "emails": ["hr@desico.test"], "url": url,
+                               "company": "DesiCo", "author_name": "Asha Rao"}, "ok")
+    st = bot_mod.draft_from_linkedin_url(
+        "https://lnkd.in/p/xyz", "Backend Intern Remote Only", settings, db, b,
+        fetch_details_fn=fake_fetch, gemini=object(), enricher=object(), profile={},
+        process_lead_fn=fake_process)
+    assert st == "duplicate"
+    assert seen["role"] == "Backend Intern" and seen["requested_role"] == "Backend Intern"
+    assert seen["intern_mode"] == "remote_only"
+    assert "Instructions from Bhavesh" in seen["raw_text"]

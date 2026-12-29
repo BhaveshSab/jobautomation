@@ -311,8 +311,8 @@ def validate_draft(parsed: dict, is_linkedin: bool = False, cold_mode: str = "",
 
     body = str(parsed.get("body", "")).strip()
     words = len(body.split())
-    # Cold emails carry the mandatory "I've been following your work at ..." opener and the internship +
-    # attached-resume closing line (deterministic, ~35 words), so their ceiling is 40 words higher.
+    # Cold emails carry the direct role/problem opener (no flattery) and the attached-resume closing line
+    # (deterministic, ~15 words), so their ceiling is 40 words higher.
     cold_extra = 40 if (not is_linkedin and not questions) else 0
     min_w, max_w = (70, 170) if is_linkedin else (65, 160 + 45 * len(questions) + cold_extra)
     if words < min_w or words > max_w:
@@ -604,7 +604,12 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         company_domain=lead.company_domain or lead.domain or "",
         docs_fetcher=None if skip_docs_fetch else question_parser.default_docs_fetcher) if post_lane else {}
     sub_questions = list(posting.get("sub_questions") or []) if is_application else []
+    req_role = str(getattr(lead, "requested_role", "") or "").strip()
     role_title = str(posting.get("role_title") or lead.role or "").strip() if post_lane else ""
+    if req_role:
+        # Explicit role typed by Bhavesh in Telegram (post link / /hr) wins over the post's parsed role.
+        role_title = req_role
+        lead.role = req_role
 
     # attachment decision (moved before drafting so the deterministic post-processor knows which tail to build)
     # Every outreach email attaches the tailored CV/resume PDF, cold emails included (Bhavesh's rule).
@@ -624,8 +629,11 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
 
     # recipient-role-aware rotated closer (cold emails only); task noun + intro follow the company's likely role
     rkind = recipient_kind(str(lead.contact_role or ""))
-    role_kind = classify_role_kind(role_title or (lead.role or ""), lead.raw_text or "",
-                                   getattr(lead, "site_text", "") or "")
+    if req_role:
+        role_kind = classify_role_kind(req_role, "", "")
+    else:
+        role_kind = classify_role_kind(role_title or (lead.role or ""), lead.raw_text or "",
+                                       getattr(lead, "site_text", "") or "")
     cidx = int(closer_index if closer_index is not None else (getattr(lead, "id", 0) or 0))
     if not is_li and not is_application:
         closer_key, closer_text = pick_closer(rkind, cidx, closer_history, str(lead.contact_role or ""),

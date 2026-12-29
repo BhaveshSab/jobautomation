@@ -32,7 +32,9 @@ HELP_TEXT = (
     "• Send a careers-page or job-post link (any other http/https URL, e.g. https://www.supero.dev/careers/#interns) — "
     "I read the page, pick the role you linked to, follow its \"How to apply\" block (apply email, subject line, CV, "
     "screening questions) and save the application as a Gmail draft.\n"
-    "• Tip: add a note after the link (e.g. 'focus on backend role') and I'll include it.\n"
+    "• Tip: after a LinkedIn post link, add the role and work type: '<post-link> Backend Intern Remote Only' or "
+    "'<post-link> Backend Intern Remote and Summer Only'. I use that exact role and ask for remote or remote+summer.\n"
+    "• Same after /hr: '/hr <profile-link> Backend Intern Remote Only' or '/hr <profile-link> Backend Intern Remote and Summer Only'.\n"
     "• Or paste a full job post text here directly.\n"
     "• /run — start today's daily draft batch right now (10 startups × 2 people = up to 20 unique cold emails, plus Gmail job-alert internships if slots remain).\n"
     "• /today — today's list: which companies I wrote to and the one-line reason I picked each.\n"
@@ -147,6 +149,13 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
     lead.source = "linkedin"
     lead.sources = "linkedin"
     lead.lane = "paste"
+    from .draft_rules import parse_role_mode_request
+    req_role, req_mode = parse_role_mode_request(extra_note)
+    if req_role:
+        lead.role = req_role
+        lead.requested_role = req_role
+    if req_mode:
+        lead.intern_mode = req_mode
     if author_name:
         parts = author_name.split()
         lead.contact_name = author_name
@@ -388,22 +397,47 @@ def _handle_dashboard(bot: TelegramBot, open_url_fn=None) -> str:
     return "dashboard"
 
 
+def _parse_hr_request(rest: str, fallback_role: str = "") -> tuple[str, str, str]:
+    """Split `/hr <profile-url-or-text> [Role title] [Remote Only|Remote and Summer Only|Summer Only]`.
+    Returns (target, role, intern_mode)."""
+    from .draft_rules import parse_role_mode_request
+    from .linkedin_outreach import extract_linkedin_profile_url
+    text = (rest or "").strip()
+    url = extract_linkedin_profile_url(text)
+    if not url:
+        m = _WEB_URL_RE.search(text)
+        if m:
+            url = m.group(0).rstrip(".,;:!?)]}>\"'")
+    if url:
+        note = (text[:text.find(url)] + " " + text[text.find(url) + len(url):]).strip()
+        role, mode = parse_role_mode_request(note)
+        return url, (role or (fallback_role or "").strip()), mode
+    return text, (fallback_role or "").strip(), ""
+
+
 def _handle_hr(arg: str, settings, db, bot: TelegramBot, **deps) -> str:
+    from .draft_rules import MODEL_MODE_LABELS
     from .linkedin_outreach import hr_outreach
     if not arg.strip():
-        send_msg(bot, "Usage: /hr <recruiter LinkedIn profile URL or pasted profile text>\n"
-                      "Example: /hr https://www.linkedin.com/in/some-recruiter/\n"
+        send_msg(bot, "Usage: /hr <recruiter LinkedIn profile URL or pasted profile text> [Role title] [Remote Only | Remote and Summer Only | Summer Only]\n"
+                      "Example: /hr https://www.linkedin.com/in/some-recruiter/ Backend Intern Remote Only\n"
+                      "Or: /hr https://www.linkedin.com/in/some-recruiter/ Backend Intern Remote and Summer Only\n"
                       "I read their profile + latest post + company website, find their email like the cold-email lane, "
                       "write a personalized COLD EMAIL (same rules as every cold email) and save it to Gmail Drafts "
                       "(never sent).")
         return "hr"
+    target, req_role, req_mode = _parse_hr_request(arg, deps.get("role_hint") or "")
+    role_hint = req_role or (deps.get("role_hint") or "")
+    if req_role or req_mode:
+        send_msg(bot, f"🎯 Target: {req_role or 'auto role'} | Work type: "
+                      f"{MODEL_MODE_LABELS.get(req_mode, req_mode) if req_mode else 'auto'}")
     send_msg(bot, "🔎 Reading the recruiter profile, their latest post and the company website — finding their email "
                   "and writing a personalized cold email…")
     try:
-        res = hr_outreach(arg, db=db, settings=settings, notify=send_msg_fn(bot),
+        res = hr_outreach(target, db=db, settings=settings, notify=send_msg_fn(bot),
                           page=deps.get("page"), session=deps.get("session"),
-                          role_hint=deps.get("role_hint") or "", dry_run=bool(deps.get("dry_run")),
-                          open_browser=deps.get("open_browser", True))
+                          role_hint=role_hint, intern_mode=req_mode,
+                          dry_run=bool(deps.get("dry_run")), open_browser=deps.get("open_browser", True))
     except Exception as e:  # noqa: BLE001
         log.exception("/hr failed")
         send_msg(bot, f"❌ /hr hit an error ({type(e).__name__}): {e}")
@@ -412,28 +446,23 @@ def _handle_hr(arg: str, settings, db, bot: TelegramBot, **deps) -> str:
         lines = res.get("lines") or ["Could not process that recruiter profile."]
         send_msg(bot, "\n".join(lines))
         return "hr"
+    # /hr emails live in Gmail Drafts (review + send there). Telegram only gets a short status —
+    # never the subject/body of the email itself.
     lines = [f"👤 {res.get('name') or 'Recruiter'}" + (f" — {res.get('headline')}" if res.get("headline") else "")]
     comp = res.get("company") or ""
     if comp or res.get("domain"):
         lines.append(f"🏢 {comp or res.get('domain')}" + (f" ({res.get('domain')})" if res.get("domain") else ""))
     if res.get("email"):
-        lines.append(f"📧 Email: {res['email']} ({res.get('email_status') or 'unverified'}"
+        lines.append(f"📧 {res['email']} ({res.get('email_status') or 'unverified'}"
                      + (f", {res['email_provider']}" if res.get("email_provider") else "") + ")")
     else:
-        lines.append("📧 Email: not found (checked profile, company site and the finder waterfall) — draft kept, "
-                     "not saved as a Gmail draft because there is no To: address.")
+        lines.append("📧 Email: not found — nothing saved to Gmail (no To: address).")
     if res.get("role"):
-        lines.append(f"🎯 Role chosen: {res['role']} (role kind: {res.get('role_kind')})")
-    lines.append("")
-    if res.get("subject"):
-        lines.append(f"Subject: {res['subject']}")
-    lines.append("")
-    lines.append(res.get("body") or "")
-    lines.append("")
+        lines.append(f"🎯 Role: {res['role']} ({res.get('role_kind')})")
     if res.get("gmail_draft"):
-        lines.append(f"✅ Saved to Gmail → Drafts (lead #{res.get('lead_id')}) — review and hit Send yourself.")
+        lines.append(f"✅ Saved to Gmail → Drafts (lead #{res.get('lead_id')}) — open Gmail Drafts to review and hit Send yourself.")
     elif res.get("body"):
-        lines.append(f"📝 Draft kept in the approval queue (lead #{res.get('lead_id') or '?'}) — not saved as a Gmail draft.")
+        lines.append(f"📝 Draft kept in the approval queue (lead #{res.get('lead_id') or '?'}) — not saved to Gmail Drafts.")
     send_msg(bot, "\n".join(lines))
     return "hr"
 
@@ -463,6 +492,32 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         send_msg(bot, f"🏁 Batch finished — {res.get('gmail_drafts_created', 0)} new Gmail draft(s) saved. Check Gmail → Drafts.")
         return "run"
 
+    if low in ("fill", "/fill", "/resume") and len(t.split(maxsplit=1)) == 1:
+        # Resume the paused autofill run after the user signed in / finished a human step.
+        last_url, last_run = "", ""
+        try:
+            last_url = str(db.kv_get("autofill:last_url", "") or "").strip()
+            last_run = str(db.kv_get("autofill:last_run", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        if not last_url or not last_run.isdigit():
+            if low == "/fill":
+                send_msg(bot, "Usage: /fill <application-url> — e.g. /fill https://boards.greenhouse.io/acme/jobs/12345")
+            else:
+                send_msg(bot, "No paused form to resume. Send /fill <application-url> to start a new one.")
+            return "fill"
+        send_msg(bot, f"▶️ Continuing the paused form on {last_url[:110]} — filling the next pages and stopping before submit.")
+        try:
+            from .autofill.runner import run_fill
+            from .autofill.telegram_cards import send_result_card
+            result = run_fill(last_url, db=db, notify=send_msg_fn(bot), wait_human=False,
+                              run_id=int(last_run), resume_run=True)
+            send_result_card(bot, result)
+        except Exception as e:  # noqa: BLE001
+            log.exception("resume /fill failed")
+            send_msg(bot, f"❌ Autofill resume failed ({type(e).__name__}). Browser may still be open — take a look.")
+        return "fill"
+
     if low == "/fill" or low.startswith("/fill "):
         parts = t.split(maxsplit=1)
         url = parts[1].strip() if len(parts) > 1 else ""
@@ -475,6 +530,8 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
             from .autofill.telegram_cards import send_result_card
             result = run_fill(url, db=db, notify=send_msg_fn(bot), wait_human=False)
             send_result_card(bot, result)
+            if result.status == "paused_human":
+                send_msg(bot, "🔐 If the page asks you to sign in: sign in in the browser window, then send 'fill' here on Telegram. I will continue from the same page and still never submit.")
         except Exception as e:  # noqa: BLE001
             log.exception("/fill failed")
             send_msg(bot, f"❌ Autofill hit an error ({type(e).__name__}). Browser may still be open — take a look.")

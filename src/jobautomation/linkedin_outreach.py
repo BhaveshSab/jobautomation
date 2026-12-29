@@ -1866,7 +1866,8 @@ def _build_recruiter_context(prof: dict, site_text: str) -> str:
 
 
 def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, session=None,
-                role_hint: str = "", dry_run: bool = False, open_browser: bool = True) -> dict:
+                role_hint: str = "", intern_mode: str = "", dry_run: bool = False,
+                open_browser: bool = True) -> dict:
     """`/hr <recruiter profile URL or pasted text>` -> cold EMAIL written the same way as the cold-email lane.
 
     1. Read the recruiter's profile (name, headline, company) + latest post from Chrome CDP (or pasted text).
@@ -1876,8 +1877,8 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
        company site and save it to Gmail Drafts (never sent).
     """
     res: dict = {"status": "ok", "name": "", "headline": "", "company": "", "domain": "", "email": "",
-                 "email_status": "", "email_provider": "", "role": "", "role_kind": "", "subject": "",
-                 "body": "", "dm": "", "lead_id": None, "gmail_draft": False, "row_id": None,
+                 "email_status": "", "email_provider": "", "role": "", "role_kind": "", "intern_mode": "",
+                 "subject": "", "body": "", "dm": "", "lead_id": None, "gmail_draft": False, "row_id": None,
                  "profile_url": "", "latest_post": "", "site_excerpt": "", "lines": []}
     text_in = (target or "").strip()
     profile_url = extract_linkedin_profile_url(text_in)
@@ -2003,9 +2004,14 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
         res.update({"email": email, "email_status": email_status, "email_provider": provider})
 
         # ---- role kind + personalized COLD EMAIL (same drafting pipeline/rules as the cold-email lane) ----
-        rk = classify_role_kind(role_hint, extra_context, site_text)
+        # The recruiter's own headline (e.g. "HR Executive HIRING ... FULL STACK ...") is the strongest signal of
+        # which intern role they hire for; it outweighs generic keywords scraped from the company website.
+        if role_hint.strip():
+            rk = classify_role_kind(role_hint.strip(), "", "")
+        else:
+            rk = classify_role_kind(headline, extra_context, site_text)
         role = role_hint.strip() or f"{ROLE_PHRASES.get(rk, ROLE_PHRASES['software'])} intern"
-        res["role"], res["role_kind"] = role, rk
+        res["role"], res["role_kind"], res["intern_mode"] = role, rk, (intern_mode or "")
         if settings is not None and not dry_run:
             try:
                 from .gemini import GeminiClient
@@ -2025,6 +2031,10 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
                     role=role,
                     raw_text=(f"Recruiter: {name}\nHeadline: {headline}\n\n{extra_context}")[:9000],
                     remote=True, intern=True, lane="cold")
+                if role_hint.strip():
+                    lead.requested_role = role_hint.strip()
+                if intern_mode:
+                    lead.intern_mode = intern_mode
                 lead.contact_name = name
                 lead.contact_first = parts[0] if parts else ""
                 lead.contact_last = parts[-1] if len(parts) > 1 else ""
@@ -2037,7 +2047,16 @@ def hr_outreach(target: str, *, db=None, settings=None, notify=None, page=None, 
                 lead.site_fetched = True
                 lead.candidate_emails = [email] if email else list(dict.fromkeys(site_emails))
                 profile = load_profile()
-                lead = _draft_with_retry(lead, settings, db, gem, profile)
+                # /hr is an explicit recruiter-outreach request from Bhavesh: a consultancy/agency/Zoho-partner
+                # business or a generic multi-role hiring headline is NOT a reason to skip (the pre-draft
+                # legitimacy check is for scam / pay-to-apply / unpaid gig-bait only).
+                hr_note = (
+                    f"This draft is a /hr recruiter outreach explicitly requested by Bhavesh: {name or 'the recruiter'}"
+                    f" at {company or domain} is a real company contact. A software consultancy, IT services agency, "
+                    "Zoho partner or established services business (and a generic multi-role hiring headline) is NOT a "
+                    "reason to skip; return fit 'skip' ONLY for actual scam, pay-to-apply, candidate-paid program, "
+                    "explicitly unpaid or gig-bait red flags. Otherwise write the cold email to this recruiter.")
+                lead = _draft_with_retry(lead, settings, db, gem, profile, note=hr_note)
                 res["subject"], res["body"] = lead.subject, lead.body
                 lead.status = STATUS_DRAFTED
                 lid = _persist(db, lead) if db is not None else None

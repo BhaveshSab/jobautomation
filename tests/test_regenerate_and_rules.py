@@ -381,7 +381,8 @@ def test_regenerate_drafts_integration(settings, db, monkeypatch):
     for c in update_calls:
         assert INTRO_LINE in c["body"]
         assert COLD_INTERNSHIP_LINE in c["body"] and "I've attached my resume" in c["body"]
-        assert f"{COLD_OPENING_PREFIX} Company " in c["body"]
+        assert "I've been following your work" not in c["body"]
+        assert "Recently, I worked on" not in c["body"] and "which taught me how to" not in c["body"]
         assert c["body"].endswith("Thanks,\nBhavesh Sabnani")
         assert "VendorBridge: https://github.com/BhaveshSab/VendorBridge-kagnus (demo in README)" in c["body"]
         assert "GitHub: https://github.com/BhaveshSab" not in c["body"]

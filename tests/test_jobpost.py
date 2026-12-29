@@ -230,7 +230,9 @@ def test_cold_outreach_lead_always_attaches_resume_with_new_template(settings, d
     assert out.attach_resume is True
     assert "Portfolio: https://bhaveshsabnani.tech" in gem.prompts[0]  # portfolio link is required in every email
     assert COLD_INTERNSHIP_LINE in out.body and "I've attached my resume" in out.body
-    assert out.body.startswith("Hi ") and f"{COLD_OPENING_PREFIX} Kiteflow" in out.body
+    assert out.body.startswith("Hi ")
+    assert "I'm applying for the Software Engineer Intern (Full Stack) role" in out.body
+    assert "I've been following your work" not in out.body
     assert has_valid_intro(out.body)
     hard = [ln for ln in gem.prompts[0].splitlines() if ln.startswith("- lane = ")]
     assert hard and "Set attach_resume=true" in hard[0]

@@ -345,33 +345,29 @@ def test_tomba_api_key_expired_disables_for_run_without_retry(settings, db, monk
     assert settings.tomba_secret_key not in caplog.text
 
 
-def test_tomba_429_honors_retry_after(settings, db, monkeypatch):
+def test_tomba_first_429_trips_daily_breaker(settings, db, monkeypatch):
     _cfg(settings, **_tomba())
-    sleeps = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
-    state = {"n": 0}
+    calls = {"n": 0}
 
     def fake_get(url, *, params=None, headers=None, timeout=None, **kw):
-        state["n"] += 1
-        if state["n"] == 1:
-            return FakeResp(429, {"error": "too many requests"}, headers={"Retry-After": "3"})
-        return FakeResp(200, {"data": {"email": "ada@acme.ai", "first_name": "Ada", "last_name": "Lovelace",
-                                       "full_name": "Ada Lovelace", "position": "CTO", "type": "personal",
-                                       "verification": {"status": "valid"}}})
+        calls["n"] += 1
+        return FakeResp(429, {"error": "too many requests"}, headers={"Retry-After": "3"})
 
     monkeypatch.setattr(em.http, "get", fake_get)
     tc = TombaClient(settings, db)
-    hit = tc.find_email("Ada", "Lovelace", "acme.ai")
-    assert hit and hit["email"] == "ada@acme.ai"
-    assert sleeps == [3.0]
-    assert state["n"] == 2
-    assert db.tomba_daily_used() == 1
+    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None
+    assert calls["n"] == 1  # no retries after the first 429
+    assert db.tomba_daily_used() == 0
+    assert db.tomba_breaker_active() is True
+    assert tc.skip_reason() == "daily_breaker"
+    # A new client the same day also skips Tomba (persisted daily breaker)
+    tc2 = TombaClient(settings, db)
+    assert tc2.find_email("Ada", "Lovelace", "acme.ai") is None
+    assert calls["n"] == 1
 
 
 def test_tomba_persistent_429_gives_up_gracefully(settings, db, monkeypatch):
     _cfg(settings, **_tomba())
-    sleeps = []
-    monkeypatch.setattr(time, "sleep", lambda s: sleeps.append(s))
     calls = {"n": 0}
 
     def fake_get(url, *, params=None, headers=None, timeout=None, **kw):
@@ -381,10 +377,21 @@ def test_tomba_persistent_429_gives_up_gracefully(settings, db, monkeypatch):
     monkeypatch.setattr(em.http, "get", fake_get)
     tc = TombaClient(settings, db)
     assert tc.find_email("Ada", "Lovelace", "acme.ai") is None
-    assert calls["n"] == 3
-    assert sleeps == [2.0, 2.0]
+    assert calls["n"] == 1
     assert db.tomba_daily_used() == 0
     assert tc.disabled is False  # rate limit is not a dead key
+    assert db.tomba_breaker_active() is True
+
+
+def test_tomba_skips_blank_or_bad_domain_without_http(settings, db, monkeypatch):
+    _cfg(settings, **_tomba())
+    def boom(*a, **k):
+        raise AssertionError("bad/blank domain must not call Tomba")
+    monkeypatch.setattr(em.http, "get", boom)
+    tc = TombaClient(settings, db)
+    for bad in ("", "   ", "localhost", "gmail.com", "linkedin.com"):
+        assert tc.find_email("Ada", "Lovelace", bad) is None
+        assert tc.domain_search(bad) == []
 
 
 def test_tomba_domain_search_only_when_no_named_founder(settings, db, monkeypatch):

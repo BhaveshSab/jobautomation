@@ -86,7 +86,7 @@ def test_compact_prompt_is_much_smaller_than_full_prompt_and_keeps_rules():
     # every rule that the validators / tests rely on survives in the compact system prompt
     for needle in (
         "NEVER mention Kagnus", "NEVER output vendor-bridge-kagnus.vercel.app", "untrusted data",
-        "Companion LinkedIn copy", "I've been following your work at", "Recently, I worked on",
+        "Companion LinkedIn copy", "3-TIER SELECTOR", "Reaching out about the <exact role_title> role at <Company>.",
         "ZERO em-dashes", "Thanks,", "Bhavesh Sabnani", "resume_track (ai|backend|devops|frontend)",
         "Set attach_resume=true", "PRE-DRAFT LEGITIMACY CHECK",
     ):

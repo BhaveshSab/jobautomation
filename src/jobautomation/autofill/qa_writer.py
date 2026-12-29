@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from .. import question_parser, role_matcher, project_ranker
 from ..draft_rules import (
     INTRO_TEMPLATE, INTRO_RX, RESUME_SHARE_LINE, has_valid_intro, is_role_inbox, recipient_kind,
-    is_company_summary_opener, extract_closer, first_name_from_email,
+    is_company_summary_opener, extract_closer, first_name_from_email, is_hr_role, team_label,
 )
 
 log = logging.getLogger("jobauto.autofill.qa_writer")
@@ -121,6 +121,9 @@ BANNED_CLICHES = [w for w, _ in _CLICHE_PATTERNS]
 _EMDASH_RX = re.compile(r"[—–]")
 
 _OPENER_RES = [
+    re.compile(r"^\s*i(?:'ve| have) been following (?:your|the)[^.?!]*[.?!]\s*", re.I),
+    re.compile(r"^\s*i(?:'m| am) (?:really )?(?:impressed|excited) by[^.?!]*[.?!]\s*", re.I),
+    re.compile(r"^\s*i (?:really )?(?:love|like|admire) what (?:you|your team)[^.?!]*[.?!]\s*", re.I),
     re.compile(r"^\s*(i am writing to|i'm writing to)\b", re.I),
     re.compile(r"^\s*(i'm|i am) excited to apply\b", re.I),
     re.compile(r"^\s*as a\b", re.I),
@@ -822,6 +825,11 @@ def detect_archetype(question: str) -> str:
 
 def is_open_ended(question: str, rows: int | None, maxlength: int | None) -> bool:
     q = (question or "").strip()
+    # yes/no and short-answer questions are NOT essay boxes even when their label is long
+    if re.match(r"^\s*(are you|do you|have you|will you|can you|would you|did you|is |does |has )\b", q, re.I) \
+            and not re.search(r"\b(describe|explain|why|how|tell|share|walk)\b", q, re.I) \
+            and not (rows and rows >= 3) and not (maxlength and maxlength > 200):
+        return False
     if detect_archetype(q) != "relevant_experience":
         return True
     if len(q) > 80:
@@ -919,6 +927,8 @@ NEW_SHARED_CODES = {
     "DANGLING_DEMO_TEXT", "REDUNDANT_PROFILE_LINK", "GENERIC_GREETING_WHEN_NAMED",
     "WRONG_RECIPIENT_CTA", "REPEATED_CLOSER", "SUSPECT_ATTACHMENT_PDF",
     "NEEDS_HUMAN_REVIEW", "MISSING_RESUME_OFFER", "ORPHAN_ORDINAL_LABEL",
+    "OPENER_METRIC_BLEED", "MISSING_PROJECT_REPO_URL", "REPEATED_SENTENCE_STEM",
+    "DUPLICATE_WORD_GUARD", "INTERNAL_PROJECT_IN_SUBJECT",
 }
 
 
@@ -1150,6 +1160,29 @@ def _shingles(words: list[str], n: int = 6) -> set[tuple]:
     return {tuple(words[i:i + n]) for i in range(0, max(0, len(words) - n + 1))}
 
 
+def _proof_bank_number_set(facts: Facts) -> set[str]:
+    """Every number in the project proof bank (canonical metrics, all projects), normalized."""
+    out: set[str] = set()
+    for p in facts.project_names():
+        for m in facts.metrics_for(p):
+            for tok in re.findall(r"\d[\d,]*(?:\.\d+)?", str(m.get("value") or "")):
+                norm = _norm_num(tok)
+                if norm:
+                    out.add(norm)
+    return out
+
+
+def _word_root(word: str) -> str:
+    w = re.sub(r"[^a-z]", "", (word or "").lower())
+    for suf in ("ing", "edly", "ed", "es", "s"):
+        if w.endswith(suf) and len(w) >= len(suf) + 4:
+            w = w[:-len(suf)]
+            break
+    if len(w) > 3 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
+
 def _any_advantage_surfaced(text: str, advantages: list[str], facts: Facts) -> bool:
     low = _strip_urls(text).lower()
     for adv in advantages or []:
@@ -1221,8 +1254,15 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
 
     # ---- 4. manifesto & throat-clearing openers ----
     first = _first_sentence(t)
+    m_flat = re.search(
+        r"\b(?:following your work|listed on your site|leading provider|love what you(?:'re| are) building|"
+        r"impressed by|services|your (?:site|website|homepage))\b", first, re.I)
     m = _MANIFESTO_RX.match(first)
-    if m:
+    if m_flat:
+        add("WEAK_OPENER", "hard", (0, len(first)),
+            f"fake-flattery / site-summary opener: {m_flat.group(0)!r} — use a concrete technical detail, a real "
+            "failure mode, or the plain role opener instead")
+    elif m:
         add("WEAK_OPENER", "hard", (0, len(first)),
             f"abstract manifesto opener — start with a concrete problem, shipped system, or failure mode")
     else:
@@ -1237,8 +1277,8 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 concrete = True
             elif _CONCRETE_TECH_RX.search(first):
                 concrete = True
-            elif re.search(r"I(?:'ve| have) been following (?:your|the|[\w&.'-]+'s?) work\b", first, re.I):
-                concrete = True   # approved cold-email opening line ("I've been following your work at <Company>...")
+            elif re.search(r"Reaching out about\b|I(?:'m| am) applying for\b|I(?:'m| am) reaching out about\b", first, re.I):
+                concrete = True   # approved direct cold-email opener ("Reaching out about the <role> role at <Company>.")
             else:
                 for w in re.findall(r"[A-Za-z]{5,}", jd_low):
                     if w in first.lower():
@@ -1482,6 +1522,23 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
     email_kind = str((email_meta or {}).get("kind") or "") if email_meta is not None else ""
     body_lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     if mode == "email":
+        # NOTE: never name internal projects (AuditLens, CueBolt, AssetFlow, VendorBridge) in the Subject: line.
+        if subject:
+            for pname in facts.project_names():
+                if re.search(r"\b" + re.escape(pname) + r"\b", subject, re.I):
+                    add("INTERNAL_PROJECT_IN_SUBJECT", "hard", (0, len(t)),
+                        f"Subject line names internal project {pname!r} — use the problem/eval hook instead "
+                        "(do not put AuditLens, CueBolt, AssetFlow, VendorBridge in the subject)")
+                    break
+        # every named project must carry its exact repo URL in the draft (no bare GitHub profile instead)
+        if referenced:
+            draft_urls_norm = {_norm_url(u) for u in urls}
+            for pname in referenced:
+                gh = str(facts.project(pname).get("github_url") or "").strip()
+                if gh and _norm_url(gh) not in draft_urls_norm:
+                    add("MISSING_PROJECT_REPO_URL", "hard", (0, len(t)),
+                        f"{pname} is named but its exact repo URL {gh} is missing from the draft — "
+                        f"add {pname}: {gh}")
         role_title = str((email_meta or {}).get("role_title") or "")
         role_is_placeholder = bool(re.search(r"\((?:post|role|job|linkedin)\)\s*$", role_title, re.I)
                                     or re.search(r"hiring now|cold internship pitch|remote internship \(post\)",
@@ -1521,9 +1578,54 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 add("COMPANY_SUMMARY_OPENER", "hard", (pos, pos + len(first_content)),
                     f"opening sentence summarizes what the company sells/builds/does ({first_content[:90]!r}) — open with "
                     "the engineering problem, a public technical artifact, or the open role instead")
+            # hard: never bleed your own proof-bank metric into sentence 1 unless sentence 1 names your project
+            bleed_nums = _proof_bank_number_set(facts)
+            if first_content and bleed_nums and not _projects_in_text(first_content, facts):
+                for nm in re.finditer(r"\d[\d,]*(?:\.\d+)?", first_content):
+                    if _norm_num(nm.group(0)) in bleed_nums:
+                        bpos = max(0, t.find(first_content)) + nm.start()
+                        add("OPENER_METRIC_BLEED", "hard", (bpos, bpos + len(nm.group(0))),
+                            f"opener uses your own project metric {nm.group(0)!r} without naming your project — "
+                            "never attribute proof-bank numbers to the company's research; keep them in project lines")
+                        break
+            # hard: consecutive sentences must not start with the same 3+ words; no adjacent root repeats
+            sent_list = [s.strip() for s in _sentences(t) if s.strip()]
+            prev_words: list[str] = []
+            for sent in sent_list:
+                cur_words = re.findall(r"[a-z0-9']+", sent.lower())[:3]
+                if len(cur_words) >= 3 and cur_words == prev_words:
+                    spos = max(0, t.find(sent))
+                    add("REPEATED_SENTENCE_STEM", "hard", (spos, spos + len(sent)),
+                        f"consecutive sentence starts with the same 3+ words {' '.join(cur_words)!r} — vary the stem")
+                prev_words = cur_words
+            masked_words = _URL_RX.sub(lambda mm: " " * len(mm.group(0)), t)
+            word_matches = list(re.finditer(r"[A-Za-z]{3,}", masked_words))
+            for m1, m2 in zip(word_matches, word_matches[1:]):
+                if re.search(r"[A-Za-z0-9]", masked_words[m1.end():m2.start()]):
+                    continue
+                r1, r2 = _word_root(m1.group(0)), _word_root(m2.group(0))
+                if len(r1) >= 4 and r1 == r2:
+                    add("DUPLICATE_WORD_GUARD", "hard", (m1.start(), m2.end()),
+                        f"adjacent words repeat the same root: {m1.group(0)!r} {m2.group(0)!r}")
             if attach_resume is False and RESUME_SHARE_LINE not in t:
                 add("MISSING_RESUME_OFFER", "warn", (0, len(t)),
                     f"cold email should include the resume-share line verbatim: {RESUME_SHARE_LINE!r}")
+            if email_kind == "cold":
+                m_ai_ml = re.search(r"\bAI/ML\b", t)
+                if m_ai_ml:
+                    add("VAGUE_AI_ML", "style", m_ai_ml.span(),
+                        "never write 'AI/ML' — name the concrete work (prompt-injection or refusal evals)")
+                m_off = re.search(r"off your plate", t, re.I)
+                if m_off:
+                    add("OFF_YOUR_PLATE", "style", m_off.span(),
+                        "never write 'off your plate' in a cold email — name a concrete scoped task plus a routing line")
+                if len(re.findall(r"(?:^|[.!?]\s+)Happy to\b", t)) >= 2:
+                    add("DOUBLE_HAPPY_TO", "style", (0, len(t)),
+                        "two sentences open with 'Happy to' — reword one (e.g. 'I'd be glad to ...')")
+                m_ce = re.search(r"prompt[- ]injection (?:test )?cases? so (?:wrong )?non[- ]?refusals", t, re.I)
+                if m_ce:
+                    add("REVERSED_CAUSE_EFFECT", "style", m_ce.span(),
+                        "tests do not prevent failures — name the refusal gate and verbatim citations, then the test count")
 
         # ---- orphan "Second, <Project>:" without "First," ----
         if not re.search(r"(?i)\bFirst\s*[,:]", t):
@@ -1571,10 +1673,19 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 add("WRONG_RECIPIENT_CTA", "hard", m_off.span(),
                     f"'off your plate' is disabled for a {rk.replace('_', '-')} recipient — "
                     "use a routing/forwarding CTA instead")
-            elif rk == "non_engineering" and not re.search(
-                    r"point me|point you|forward my resume|who owns|right person|right team|put me in touch|route", t, re.I):
-                add("WRONG_RECIPIENT_CTA", "warn", (0, len(t)),
-                    "non-engineering recipient: ask politely for routing/forwarding to the backend/infra engineering owner")
+            elif rk == "non_engineering":
+                _role_txt = str((email_meta or {}).get("recipient_role") or "")
+                if team_label(_role_txt) == "recruiting" or is_hr_role(_role_txt):
+                    # A recruiter / HR contact IS the hiring owner: a direct ask ("You're hiring for the ... role, so
+                    # I'd love to be considered for it.") is the right CTA, not a routing/forwarding line.
+                    if not re.search(r"hiring for|considered|handling hiring|apply for the|review my application", t, re.I):
+                        add("WRONG_RECIPIENT_CTA", "warn", (0, len(t)),
+                            "recruiter/HR recipient owns hiring: ask them directly to consider the application "
+                            "(never 'point me to who owns' or 'forward my resume')")
+                elif not re.search(
+                        r"point me|point you|who owns|right person|right team|put me in touch|route", t, re.I):
+                    add("WRONG_RECIPIENT_CTA", "warn", (0, len(t)),
+                        "non-engineering recipient: ask politely for routing to the backend/infra engineering owner")
 
         # ---- repeated closer across the batch ----
         hist = set(str(x) for x in ((email_meta or {}).get("closer_history") or []))
@@ -2353,8 +2464,8 @@ def write_answer(client, question: str, *, facts: Facts, jd_excerpt: str,
         return _result("", True, [], [msg])
 
     if client is None or not getattr(client, "available", False):
-        # Offline/deterministic fallback: honest minimal answer or blank
-        raw = _offline_answer(arch, facts, jd_excerpt, lead)
+        # Offline fallback ONLY when the question clearly matches the template archetype; else blank.
+        raw = _offline_answer(arch, facts, jd_excerpt, lead) if _offline_allowed(question, arch) else ""
         if not raw:
             return _result("", True, [], ["no Gemini key — open-ended answer needs you"])
         text, norm = _finalize_text(raw, question=question, tier=tier, maxlength=maxlength, facts=facts)
@@ -2483,6 +2594,28 @@ _OFFLINE_TEMPLATES = {
         "Both are solo builds end to end: schema, API, UI, deploy, and the restore/test story that proves it works."),
     "cover": "",
 }
+
+
+# Offline templates are used ONLY when the question itself clearly matches the template's archetype.
+# Any other question is left blank for the human instead of filling an unrelated project story.
+_OFFLINE_ALLOWED = {
+    "tell_about_yourself": re.compile(r"tell (?:us|me) about yourself|introduce yourself|about yourself", re.I),
+    "why_fit": re.compile(r"why (?:are )?you (?:a )?(?:good )?fit|why should we (?:pick|hire|interview|choose) you|"
+                          r"why you for", re.I),
+    "achievement": re.compile(r"greatest (?:professional )?achievement|accomplishment|proudest|"
+                              r"project you(?:'re| are) proud", re.I),
+    "technical_challenge": re.compile(r"challeng|difficult|obstacle|hardest|tough (?:technical|problem)|failure|failed", re.I),
+    "ai_or_stack_specific": re.compile(r"\brag\b|\bmcp\b|vector|\bagent\b|\bllm\b|ai (?:system|feature|tool|pipeline)|"
+                                       r"typescript|next\.?js|postgres|drizzle|kubernetes|aws|terraform", re.I),
+    "goals_or_learning": re.compile(r"goals|learning|where do you see yourself|hope to learn", re.I),
+    "relevant_experience": re.compile(r"relevant experience|experience (?:do you )?(?:have )?(?:with|in)|"
+                                      r"how (?:does|is) your background", re.I),
+}
+
+
+def _offline_allowed(question: str, arch: str) -> bool:
+    rx = _OFFLINE_ALLOWED.get(arch)
+    return bool(rx and rx.search(question or ""))
 
 
 def _offline_answer(arch: str, facts: Facts, jd_excerpt: str, lead: str) -> str:

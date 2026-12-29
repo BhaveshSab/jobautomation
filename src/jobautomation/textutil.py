@@ -539,8 +539,9 @@ def guess_patterns(first: str, last: str, domain: str) -> list[str]:
         return []
     cands = [f"{first}@{domain}"]
     if last:
-        cands += [f"{first}.{last}@{domain}", f"{first}{last[0]}@{domain}",
-                  f"{first[0]}{last}@{domain}", f"{first}_{last}@{domain}"]
+        # Standard 3 patterns first: first@, first.last@, f.last@
+        cands += [f"{first}.{last}@{domain}", f"{first[0]}{last}@{domain}",
+                  f"{first}{last[0]}@{domain}", f"{first}_{last}@{domain}"]
     out, seen = [], set()
     for c in cands:
         if c not in seen:

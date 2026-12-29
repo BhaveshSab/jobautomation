@@ -5,8 +5,9 @@ from . import question_parser, role_matcher, project_ranker
 from .autofill.qa_writer import SHARED_WRITER_RULES, email_envelope_block
 from .draft_rules import (
     INTRO_TEMPLATE, RESUME_SHARE_LINE, COLD_OPENING_PREFIX, COLD_INTERNSHIP_LINE, PROJECT_STORY_TEMPLATE,
-    classify_role_kind, intro_line, role_probabilities, recipient_kind,
-    pick_closer, is_role_inbox, greeting_first_name,
+    classify_role_kind, cold_opening_line, intro_line, role_probabilities, recipient_kind,
+    effective_intern_mode, is_india_company, normalize_intern_mode,
+    pick_closer, is_role_inbox, greeting_first_name, opener_tier, technical_artifact, jd_only_text,
 )
 from .jobpost import application_instructions
 
@@ -61,7 +62,7 @@ Dynamic ordering rules (the prompt's PROJECT ORDER block is authoritative):
 
 Project presentation:
 - Give Project #1 the main concrete detail (25-35 words) and Project #2 one crisp supporting line (12-20 words).
-- Use two short clean bullets (plain text, e.g. "- AssetFlow: ...") or two distinct short paragraphs. Never repeat "In <Project>, I built..." twice in a row. Never write an orphan "Second, <Project>:" when there is no "First,".
+- Use two short clean bullets (plain text, e.g. "- AssetFlow: ...") or two distinct short paragraphs. Every named project MUST include its exact repo URL (inline or in the project-named link block). Never repeat "In <Project>, I built..." twice in a row. Never start two consecutive sentences with the same 3+ words, and never place adjacent words with the same root (e.g. "fencing fenced"). Never write an orphan "Second, <Project>:" when there is no "First,".
 - 1-project exception: only drop to 1 project when a role is so narrow a second project adds zero signal.
 
 ### 3. Cold-Email Rules (lane = funded_startup, product_launch, open_role, startup_pitch)
@@ -69,8 +70,12 @@ Project presentation:
   (a) the specific engineering problem/failure mode relevant to their stack (e.g. duplicate webhooks, stale UI clicks, prompt-injection refusals, mid-checkout sellouts),
   (b) a specific public technical artifact/post/stack area you want to work near (e.g. their ASPI eval work or Docker/Kubernetes encoding infra), OR
   (c) the exact open role you're applying for.
-- MANDATORY INTRO LINE: ALWAYS include this exact intro sentence verbatim right after sentence 1, never dropped:
-  I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship.
+- OPENER SOURCE RULE (HARD): if you reference a specific source/post/paper/blog, sentence 1 must say what you ACTUALLY READ there and connect it to your own work (e.g. "Read Scale's ASPI note on how clarification-seeking amplifies prompt-injection vulnerability in LLM agents, which is close to the refusal failures I keep testing."). Never paste an abstract definition of the topic. Use only technical terms, classifier names, and mechanism wording that appear literally in <target_data>; if the source does not use that exact phrase, describe the claim plainly and do not invent it.
+- OPENER METRIC BLEED BAN (HARD): sentence 1 must contain ZERO numbers or metrics from your own projects/proof bank (e.g. 153, 558, 62, 17, 451, 692, 14, 3, 0). Never attribute your own eval numbers to the company's paper, note, or research. Your metrics belong only in the project lines, next to the project name.
+- MANDATORY INTRO LINE: ALWAYS include the exact intro sentence from the HARD FORMAT RULES right after sentence 1, never dropped. Supported forms:
+  remote only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship."
+  remote or onsite Summer 2027: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship (depends upon the company), or an onsite role for Summer 2027."
+  summer only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a {role} internship for Summer 2027."
   Replace {role} with the intern role this company is MOST LIKELY to hire for, based on the company's product/stack and the role: e.g. "AI" (AI/ML/LLM/RAG/agent startup or role), "frontend", "full-stack", "backend", "software engineering", "data", "mobile", "DevOps". NEVER default to "backend" when the company/role points to another area; the prompt's HARD FORMAT RULES give you the exact sentence to use for this lead.
 - Many-Companies Test: if the opener or subject could go to 500 startups by only swapping the company name, rewrite it.
 - No flattery or hype ("amazing product", "huge fan", "love what you're building"). State the concrete fact neutrally.
@@ -78,11 +83,14 @@ Project presentation:
   - NEVER write "Saw <company> raised <amount> led by <investor> to build <headline>". Drop the investor name and exact filing figure unless directly relevant to engineering context.
   - If <target_data> has a live product/docs detail or founder background, open with THAT and mention the round casually in 2-4 words ("after the seed round", "post-seed").
   - If stealth (funding article only, no product page), cap the funding mention at one short casual line ("Saw <company>'s seed news last week."), pivot straight to the engineering problem + the 2 ranked projects, and use a concise closer.
-- Closer rotation (CRITICAL): do NOT repeat "Happy to take something scoped like [...] off your plate" on every draft. Use the ROTATED CLOSER given in this prompt's format block (or one of the 4-5 concise engineering closers), and never reuse the same closer across drafts in a batch.
-  - Disable "off your plate" whenever the recipient is non-engineering (strategic accounts, sales, partnerships, marketing, HR/recruiting, legal, finance) -> ask politely for routing/forwarding ("Since you're in <team>, could you point me to who owns <AI/frontend/full-stack/backend> engineering or forward my resume?").
-  - Broad exec/leadership inbox (CEO/VP/Head of/C-suite where specific team ownership is unclear) -> brief scoped pitch + clean routing line ("If that sits with another team, pointing me there works too.").
+- Closer rotation (CRITICAL): NEVER write "off your plate" in any cold email. NEVER open two sentences in a row with "Happy to". Use the ROTATED CLOSER given in this prompt's format block (or one of the concise engineering closers), and never reuse the same closer across drafts in a batch. Add a short routing line when the recipient may not own the area ("If someone else owns that area, pointing me there works too.").
+  - Disable "off your plate" whenever the recipient is non-engineering (strategic accounts, sales, partnerships, marketing, legal, finance) -> ask politely for routing ("Since you're in <team>, could you point me to who owns the <AI/frontend/full-stack/backend> intern role?"). A recruiter / HR / talent / hiring contact is NOT a routing case: they own hiring, so ask them directly to consider your application ("You're hiring for the <task> intern role, so I'd love to be considered for it."). NEVER write "Since you're in recruiting, could you point me to who owns..." to a recruiter, and NEVER ask anyone to "forward my resume" (the resume is attached).
+  - Broad exec/leadership inbox (CEO/VP/Head of/C-suite where specific team ownership is unclear) -> brief scoped pitch + clean routing line ("If someone else owns that area, pointing me there works too.").
+- Concrete work rule (ALL cold emails): NEVER write "AI/ML" or "AI/ML task" — it invites traditional ML questions. Say GenAI / agents / evals / backend and name the actual work, for example "prompt-injection or refusal-eval" work.
+- Project context rule (ALL cold emails): on first mention, give each project 3-5 words of context so a reader who does not open GitHub knows what it is: AuditLens = a FastAPI + pgvector audit platform; CueBolt = a TypeScript computer-use agent; AssetFlow = a NestJS + Postgres asset ERP; VendorBridge = a Node + Postgres ledger ERP.
+- Cause and effect rule (ALL cold emails): tests do NOT prevent failures. Name the mechanism that stops the failure first (refusal gate, verbatim citations, row locks, intent/UI fencing), then give the test count as evidence. NEVER write "I built 17 prompt-injection test cases so wrong non-refusals stay at 0"; write "AuditLens is a FastAPI + pgvector audit platform where a refusal gate and verbatim citations keep wrong non-refusals at 0, checked by a 62-case harness with 17 prompt-injection cases". For CueBolt say intent/UI fencing fenced 3 queued clicks mid-stream with 0 stray clicks.
 - Remote vs. Paid rule: say "remote intern" once. Do NOT write "paid" in the first email for funded_startup, product_launch, YC, startup_pitch, or open_role cold lanes (pay is confirmed on reply).
-- Cold email template (ALL unsolicited cold emails: funded_startup, product_launch, open_role, startup_pitch): ALWAYS set attach_resume=true (the tailored CV/resume PDF is attached, never offer to send it on reply). Sentence 1 = "I've been following your work at <Company>..." (e.g. "I've been following your work at <Company> on <specific truthful detail>."), sentence 2 = the role-aware intro line, then each project told as "Recently, I worked on <Project>, which taught me how to <Key Value or Lesson Learned>.", and close with this exact line verbatim: "I'm looking for an internship where I can grow and contribute to a team doing meaningful work. I've attached my resume. Happy to share more if this feels like a fit." Hiring posts (LinkedIn posts, pasted job posts, Gmail job alerts) always attach the tailored CV too.
+- Cold email template (ALL unsolicited cold emails: funded_startup, product_launch, open_role, startup_pitch): ALWAYS set attach_resume=true (the tailored CV/resume PDF is attached, never offer to send it on reply). OPENER = 3-tier selector, pick the FIRST tier that exists and NEVER fall back to homepage marketing copy: Tier 1 = a real technical page was fetched (docs / changelog / GitHub / API / engineering blog) -> sentence 1 names ONE concrete technical detail from that page (trade-off, bug, migration, benchmark, protocol); Tier 2 = no technical artifact -> sentence 1 names ONE real failure mode from the JD stack (e.g. "Keeping order state consistent when payment webhooks replay or limited-drop stock runs out mid-checkout is the exact failure mode I like debugging."); Tier 3 = neither exists -> honest fallback, zero personalization: "Reaching out about the <exact role_title> role at <Company>." The exact tier for this lead is given in the format rules below. Keep sentence 1 under ~22 words, zero flattery, never explain what the company sells/builds/does; HARD BANS in sentence 1: "following your work", "listed on your site", "services", "leading provider", "love what you're building", "impressed by", any homepage hero / Services list / About us / mission summary. Sentence 2 = the role-aware intro line. Then each project in its own sentence with a DIFFERENT stem each time (never repeat a stem; NEVER "Recently, I worked on X, which taught me how to Y."): say what you built in plain words, what that makes possible or what problem it solves for the team using it, then at most one verified metric as evidence, e.g. "In VendorBridge, I built a double-entry ledger that locks each row so two payments can never post twice; 692 automated checks cover it." Keep separate facts separate: the 14 s row-verified S3 restore and the 451 automated checks are two different AssetFlow facts, never merged under one verb. Close with this exact line verbatim: "I've attached my resume. Happy to share more if this feels like a fit." (NEVER "I'm looking for an internship where I can grow and contribute to a team doing meaningful work."). Hiring posts (LinkedIn posts, pasted job posts, Gmail job alerts) always attach the tailored CV too.
 - Include the exact verbatim quote from <target_data> supporting your opener as personalization_evidence.
 
 ### Subject Line Rule (Cold Lanes)
@@ -156,7 +164,7 @@ TRUTH
 - NEVER mention Kagnus the company or "internship capstone" (only allowed inside VendorBridge's repo URL https://github.com/BhaveshSab/VendorBridge-kagnus).
 - Links: NEVER output vendor-bridge-kagnus.vercel.app, any *.vercel.app link, or bhaveshsabnani.tech/<project> subpages. Use ONLY the verified project repo URLs + https://bhaveshsabnani.tech in the clean link block from the format rules (project-named labels, demo policy: demo_url -> "demo: <url>", else "(demo in README)" if has_readme_demo_video, else omit). Never the GitHub profile link https://github.com/BhaveshSab; never generic "Project:" labels; max 3 URLs.
 - GenAI ONLY: Bhavesh knows RAG, MCP, vector DBs, agentic workflows, n8n. NEVER claim PyTorch, TensorFlow, scikit-learn, model training, fine-tuning, NLP pipelines, OpenCV, OCR, computer vision or audio/video pipelines.
-- Never invent duration, paid experience, availability or tools not in resume_facts. Copy every metric/stack/unit strictly from resume_facts (62-case synthetic harness, 106 Chromium E2E checks, 14 s row-verified S3 restore, 451 / 692 automated checks, 929 ms p95). Never mix project numbers.
+- Never invent duration, paid experience, availability or tools not in resume_facts. Copy every metric/stack/unit strictly from resume_facts. Never mix project numbers.
 - Funding news: the target must be the company that raised. Never write "Saw <company> raised <amount> led by <investor>"; mention the round in 2-4 casual words ("after the seed round") only.
 
 PROJECTS (order fixed by the PROJECT ORDER block, never swap; Project #1 gets the concrete detail in 25-35 words, Project #2 one supporting line in 12-20 words; never repeat "In <Project>, I built..." twice)
@@ -168,22 +176,25 @@ PROJECTS (order fixed by the PROJECT ORDER block, never swap; Project #1 gets th
 - Supporting proof (at most 1, briefly): Oracle Agentic AI Foundations Associate (95%), Redis Associate Developer (JS), 250+ LeetCode (C++), Codeforces.
 
 COLD EMAILS (lanes: funded_startup, product_launch, open_role, startup_pitch)
-- Sentence 1 MUST start with "I've been following your work at <Company>..." plus one specific truthful detail from <target_data>; never summarize what the company sells, builds or does.
+- OPENER = 3-TIER SELECTOR (use the tier named in the format rules; never homepage copy). Tier 1 (technical page fetched): sentence 1 = ONE concrete detail from that page, only if in <target_data>. Tier 2 (no artifact): sentence 1 = ONE real failure mode from the JD stack (e.g. "Keeping order state consistent when payment webhooks replay is a failure mode I like debugging."). Tier 3: zero personalization, "Reaching out about the <exact role_title> role at <Company>."
+- OPENER: say what you read (no definition); quote only source terms; OPENER METRIC BAN: zero proof-bank numbers in sentence 1 (153,558,62,17,451,692,14,0); own metrics only in project lines; exact repo URL per named project; no repeated 3+ word stems or adjacent root repeats.
+- Opener: <=~22 words, zero flattery, never explain what the company sells/builds/does. BANS in sentence 1: "following your work", "listed on your site", "services", "leading provider", "love what you're building", "impressed by", homepage/Services/About summaries.
 - Sentence 2 MUST be the exact MANDATORY INTRO LINE from the format rules, verbatim.
-- Tell EVERY project as "Recently, I worked on <Project>, which taught me how to <Key Value or Lesson Learned>." (grounded only in resume_facts). One project per sentence.
-- attach_resume=true always; the cold closing line from the format rules must appear verbatim. Never offer to send the resume on reply.
-- Use the exact CLOSER from the format rules (never a different "off your plate" line). Non-engineering recipient: route politely ("Since you're in <team>, could you point me to who owns the <task> intern role, or forward my resume?").
+- One sentence per project, DIFFERENT stem each time (never "Recently, I worked on X, which taught me how to Y."): what you built -> what it makes possible -> at most one verified metric. Never merge two separate facts (14 s S3 restore is not 451 checks). Grounded only in resume_facts.
+- attach_resume=true always; the cold closing line from the format rules must appear verbatim. Never offer the resume on reply; never write "grow and contribute to a team doing meaningful work".
+- Use exact CLOSER from format rules. NEVER "off your plate" or two "Happy to" sentences in a row; add a routing line if unsure who owns it. Recruiter/HR owns hiring: ask directly, never "point me to who owns..." or "forward my resume". Other non-eng: "Since you're in <team>, could you point me to who owns the <task> intern role?"
+- NO "AI/ML"/"AI/ML task"; name real work (prompt-injection or refusal evals). Project context on first mention: AuditLens (FastAPI + pgvector audit platform), CueBolt (TypeScript computer-use agent), AssetFlow (NestJS + Postgres ERP), VendorBridge (Node + Postgres ledger ERP). Tests never prevent failures: name the mechanism, then the test count. CueBolt fenced 3 queued clicks mid-stream.
 - Say "remote intern" once; never write "paid" in a first cold email.
 - Body word limits: default 100-150 (ceiling 160); stealth funding 90-125 (ceiling 135); single project 80-120 (ceiling 130). Count every line.
-- Subject: capital first letter, <=45 chars, front-load the hook; no hype/exclamation/em-dash/fake Re:/funding amounts/investor names; no internal project names (VendorBridge, AssetFlow, AuditLens, CueBolt, ERP). Subject keyword matches Project #1.
-- Return the exact verbatim quote from <target_data> supporting the opener as personalization_evidence.
+- Subject: capital first letter, <=45 chars, front-load the hook; no hype/exclamation/em-dash/fake Re:/funding amounts/investor names; NEVER name internal projects (AuditLens, CueBolt, AssetFlow, VendorBridge, ERP) in the subject. Subject keyword matches Project #1.
+- Return the exact verbatim quote from <target_data> supporting the opener as personalization_evidence (Tier 3: the exact role title).
 
 LINKEDIN HIRING POST REPLY (lane == "linkedin_post")
 - Greeting "Hi <poster first name>," ("Hi team," only if no name).
 - Obey every instruction in the post: answer screening questions directly in 1-2 grounded sentences; mention the attached CV naturally ("My CV is attached."); put any "Apply by" date in apply_deadline.
 - Match only verified requirements; never claim "bonus"/"good to have" skills. If the post states pay, do not write "paid" or ask about pay.
 - Subject <=50 chars, capital first letter, no internal project names. Body 80-145 words (ceiling 160 when answering a screening question or listing HR-requested stack/availability). No robotic closers ("Open to a quick 10-minute chat", "let's hop on a call") or UTC offsets.
-- Companion LinkedIn copy (when a LinkedIn post URL exists, else empty strings): linkedin_comment (1-2 sentences on a specific post detail, never "Interested!"/"CFBR"), linkedin_dm (60-100 words, includes https://bhaveshsabnani.tech + matched project repo, offers the resume PDF), linkedin_connect_note (<=280 chars). Zero em-dashes.
+- Companion LinkedIn copy (else empty strings): linkedin_comment (1-2 sentences on a specific post detail, never "Interested!"/"CFBR"), linkedin_dm (60-100 words, portfolio + matched repo + resume PDF), linkedin_connect_note (<=280 chars). Zero em-dashes.
 
 TONE, FORMAT & BANNED
 - Sound like a sharp developer, not a cover letter: concrete engineering nouns (webhooks, retries, idempotency, row locks, SQL migrations, Docker, WebSockets, RBAC, MQTT), natural contractions, 3-4 short paragraphs max; bullets only when pitching 2 projects or giving HR a compact stack match.
@@ -217,12 +228,13 @@ def _clip_text(text: str, limit: int) -> str:
 
 # (start marker, end marker, minimum kept chars) in the order the budget trimmer shrinks them.
 _PROMPT_TRIM_SECTIONS = (
-    ("Post/article/full-text content:\n", "\n\nCompany site homepage", 450),
-    ("Company site homepage + technical page excerpt:\n", "\nStack signals spotted locally:", 200),
-    ("=== VERIFIED CANDIDATE PROFILE & RULES ===\n", "\n\n=== LANE TEMPLATE GUIDANCE ===", 700),
+    ("Post/article/full-text content:\n", "\n\nCompany site context", 450),
+    ("Company site context (technical page / homepage excerpt):\n", "\nStack signals spotted locally:", 200),
+    # Trim guidance before the relevance-selected resume facts: project bullets are what make the email specific.
+    ("=== LANE TEMPLATE GUIDANCE ===\n", "\n\n=== ROUTING & QUALITY RULES ===", 80),
     ("=== ROUTING & QUALITY RULES ===\n", "\n\n=== SHARED WRITING RULES", 200),
     ("=== SHARED WRITING RULES (email + application forms) ===\n", "\n\n=== HARD FORMAT RULES FOR THIS DRAFT ===", 350),
-    ("=== LANE TEMPLATE GUIDANCE ===\n", "\n\n=== ROUTING & QUALITY RULES ===", 80),
+    ("=== VERIFIED CANDIDATE PROFILE & RULES ===\n", "\n\n=== LANE TEMPLATE GUIDANCE ===", 1200),
 )
 
 
@@ -263,9 +275,13 @@ def shrink_prompt_to_budget(prompt: str, max_chars: int = DRAFT_PROMPT_MAX_CHARS
             if j < 0:
                 continue
             body = prompt[a:j]
-            if len(body) <= min_keep:
+            keep_min = min_keep
+            if (start_m.startswith("=== VERIFIED") and max_chars > DRAFT_PROMPT_MAX_CHARS
+                    and keep_min > 450):
+                keep_min = 450      # application/oversized budget: trim resume facts last, down to 450 chars
+            if len(body) <= keep_min:
                 continue
-            new_keep = max(min_keep, len(body) - overflow - 16)
+            new_keep = max(keep_min, len(body) - overflow - 16)
             prompt = _trim_prompt_section(prompt, start_m, end_m, new_keep)
     return prompt
 
@@ -372,6 +388,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     mode, platform = _draft_mode_for(lead)
     lane = _lane_label(mode)
     is_li = lane == "linkedin_post"
+    is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
     # Dynamic project ordering (company + role + subject + JD): Project #1 must match the hook/role/subject.
     if ranked_projects is None:
         try:
@@ -384,8 +401,14 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     p1 = ranked[0] if len(ranked) > 0 else None
     p2 = ranked[1] if len(ranked) > 1 else None
     rkind = recipient_kind(str(lead.contact_role or ""))
-    role_kind = classify_role_kind(lead.role or "", lead.raw_text or "", getattr(lead, "site_text", "") or "")
-    intro_for_prompt = intro_line(role_kind)
+    req_role = str(getattr(lead, "requested_role", "") or "").strip()
+    if req_role:
+        role_kind = classify_role_kind(req_role, "", "")
+    else:
+        role_kind = classify_role_kind(lead.role or "", lead.raw_text or "", getattr(lead, "site_text", "") or "")
+    explicit_mode = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
+    intern_mode = effective_intern_mode(lead)
+    intro_for_prompt = intro_line(role_kind, intern_mode)
     role_probs = role_probabilities(lead.role or "", lead.raw_text or "", getattr(lead, "site_text", "") or "")
     role_prob_top = ", ".join(f"{k}: {round(v * 100)}%" for k, v in sorted(role_probs.items(), key=lambda kv: -kv[1])[:3])
     if closer is None and not is_li:
@@ -405,6 +428,10 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     posted_subject = str(app_info.get("subject_line") or "").strip() if post_lane else ""
     is_application = bool(post_lane and not is_li and (
         application_email or questions or posted_subject or app_info.get("asks_resume")))
+    if is_application and not explicit_mode and not req_role:
+        # direct application to a posted role: the India remote+summer default applies to cold emails only
+        intern_mode = "remote_only"
+        intro_for_prompt = intro_line(role_kind, intern_mode)
     application_block = ""
     if post_lane and (app_info.get("is_email_apply") or app_info.get("asks_resume") or questions or posted_subject):
         app_lines = ["=== APPLICATION INSTRUCTIONS IN THE POST (MANDATORY) ==="]
@@ -546,6 +573,31 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         _role_txt = lead.contact_role if lead.contact_role and lead.contact_role not in ("unknown", "generic") else ""
         linkedin_meta = f"Recipient: {contact_name}" + (f" ({_role_txt})" if _role_txt else "") + "\n"
 
+    # Cold emails NEVER get homepage marketing copy: only a fetched technical page excerpt (Tier 1) or nothing.
+    is_cold_email = (not is_li) and (not is_application) and (not is_gmail_alert)
+    if is_cold_email:
+        cold_rules = (
+            "- CLOSER BANS: never write \"off your plate\"; never open two sentences in a row with \"Happy to\"; "
+            "add a short routing line when the recipient may not own the area.\n"
+            "- CONCRETE WORK: never write \"AI/ML\" or \"AI/ML task\"; name real work (prompt-injection or refusal evals).\n"
+            "- CAUSE AND EFFECT: tests never prevent failures. Name the mechanism that stops the failure "
+            "(refusal gate, verbatim citations, intent/UI fencing), then the test count as proof.\n"
+        )
+    else:
+        cold_rules = ""
+    if is_cold_email:
+        _tech_url, _tech_snippet = technical_artifact(getattr(lead, "site_text", "") or "")
+        if _tech_url and _tech_snippet:
+            _site_context = (f"Technical page ({_tech_url}) excerpt:\n"
+                             f"{_tech_snippet[:(1500 if compact else 4200)]}")
+        else:
+            _site_context = ("(No public technical page found. Homepage/Services/About copy is intentionally omitted: "
+                             "do NOT personalize from the homepage. Use the JD stack for Tier 2 or the plain role opener "
+                             "for Tier 3.)")
+    else:
+        _site_context = site_excerpt or "(no site text fetched — if this is a funding-only lead, apply the stealth rule)"
+    post_text = jd_only_text(lead.raw_text or "")
+
     # Everything scraped or pasted from outside lives inside <target_data> as untrusted data.
     target_data_inner = (
         f"Company: {lead.company} ({domain})\n"
@@ -553,13 +605,12 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         f"Source lane(s): {sources} | Source URL: {lead.source_url}\n"
         f"Work mode: {lead.work_mode or ('remote' if lead.remote else 'unclear')} | Pay status: {pay_line}\n"
         f"Funding context (untrusted metadata): {funding_line}\n"
-        f"Role in post/description: {lead.role}\n"
-        f"Post/article/full-text content:\n{(lead.raw_text or '')[:(1800 if compact else 6500)]}\n\n"
-        f"Company site homepage + technical page excerpt:\n{site_excerpt or '(no site text fetched — if this is a funding-only lead, apply the stealth rule)'}\n"
+        f"Role in post/description: {req_role or lead.role}\n"
+        f"Post/article/full-text content:\n{post_text[:(1800 if compact else 6500)]}\n\n"
+        f"Company site context (technical page / homepage excerpt):\n{_site_context}\n"
         f"Stack signals spotted locally: {', '.join(lead.stack_hits or []) or 'unknown'}"
     )
 
-    is_gmail_alert = (lead.source or "").lower() == "gmail-alert"
     if is_li:
         attach_rule = (
             "Set attach_resume=true: the tailored CV/resume PDF IS attached to every LinkedIn hiring-post reply. State "
@@ -613,24 +664,91 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     cold_template_block = ""
     if not is_li and not is_application and not is_gmail_alert:
         _comp = (lead.company or "the company").strip()
+        _opening_example = cold_opening_line(_comp, lead.role or "", role_kind)
+        _tier = opener_tier(lead, getattr(lead, "site_text", "") or "", role_kind)
+        if _tier["tier"] == 1:
+            _opener_block = (
+                f"- COLD OPENING — TIER 1 (technical page fetched: {_tier['tech_url']}): sentence 1 = ONE concrete "
+                "technical detail only someone who read that page would notice (trade-off, bug, migration, benchmark), "
+                "taken ONLY from the 'Technical page' block in <target_data>. Example: \"Noticed in your changelog "
+                "that you moved webhook delivery to idempotency keys after retry storms caused duplicate writes.\"\n"
+            )
+        elif _tier["tier"] == 2:
+            _opener_block = (
+                "- COLD OPENING — TIER 2 (no public technical artifact; derive ONE real failure mode from the JD/post "
+                f"stack): sentence 1 names that exact failure mode. Example: \"{_tier['hint']}\"\n"
+            )
+        else:
+            _opener_block = (
+                "- COLD OPENING — TIER 3 (honest fallback: no public technical artifact and no stack-specific failure "
+                f"mode): sentence 1 MUST be exactly \"{_opening_example}\" — no personalization, no flattery, never "
+                "summarize what the company sells/builds/offers.\n"
+            )
         cold_template_block = (
-            f"- COLD OPENING (mandatory): sentence 1 of the body must start with \"{COLD_OPENING_PREFIX} {_comp}...\" "
-            f"(for example \"{COLD_OPENING_PREFIX} {_comp} on <one specific, truthful detail from target_data>.\"). "
-            "Sentence 2 is the mandatory intro line.\n"
-            f"- PROJECT STYLE (mandatory for EVERY project you mention): tell it as \"{PROJECT_STORY_TEMPLATE}\" "
-            "(for example \"Recently, I worked on AssetFlow, which taught me how to wire Terraform-provisioned AWS "
-            "restores.\"). One project per sentence; the lesson must be grounded ONLY in the verified resume_facts "
-            "for that project, never invented.\n"
-            f"- INTERNSHIP + RESUME LINE (cold emails, exact, verbatim): \"{COLD_INTERNSHIP_LINE}\"\n"
+            _opener_block +
+            "- Sentence 1: under ~22 words, zero flattery, never explains what the company sells/builds/does; "
+            "sentence 2 = the mandatory intro line.\n"
+            "- OPENER HARD BANS (sentence 1): never \"following your work\", \"listed on your site\", \"services\", "
+            "\"leading provider\", \"love what you're building\", \"impressed by\"; never cite the homepage hero, "
+            "Services list or About us.\n"
+            "- PROJECT STYLE (mandatory for EVERY project): one project per sentence, a DIFFERENT stem each "
+            "time. Give each project 3-5 words of context on first mention (AuditLens = FastAPI + pgvector audit "
+            "platform, CueBolt = TypeScript computer-use agent, AssetFlow = NestJS + Postgres asset ERP, "
+            "VendorBridge = Node + Postgres ledger ERP). Say what you built, what it makes possible (impact for "
+            "the team/user), then at most one verified metric. NEVER write \"Recently, I worked on X, which taught "
+            "me how to Y.\"; never merge two separate facts (the 14 s row-verified S3 restore and the 451 automated "
+            "checks are two separate facts). Example: \"In VendorBridge, a Node + Postgres ledger ERP, I built a "
+            "double-entry ledger that locks each row so two payments can never post twice; 692 automated checks "
+            "cover it.\" Grounded ONLY in resume_facts, never invented.\n"
+            "- CAUSE AND EFFECT (mandatory): tests do NOT prevent failures. Name the mechanism first (refusal gate, "
+            "verbatim citations, row locks, intent/UI fencing), then the test count as evidence. NEVER write "
+            "\"I built 17 prompt-injection test cases so wrong non-refusals stay at 0\"; write \"AuditLens is a "
+            "FastAPI + pgvector audit platform where a refusal gate and verbatim citations keep wrong non-refusals "
+            "at 0, checked by a 62-case harness with 17 prompt-injection cases\". For CueBolt, intent/UI fencing "
+            "fenced 3 queued clicks mid-stream with 0 stray clicks.\n"
+            "- CONCRETE WORK (mandatory): never write \"AI/ML\" or \"AI/ML task\". Say GenAI / agents / evals / "
+            "backend and name the actual work (e.g. prompt-injection or refusal-eval work).\n"
+            "- CLOSER BANS: never write \"off your plate\"; never open two sentences in a row with \"Happy to\"; "
+            "include a short routing line when the recipient may not own the area (\"If someone else owns that "
+            "area, pointing me there works too.\").\n"
+            f"- CLOSING LINE (cold emails, exact, verbatim): \"{COLD_INTERNSHIP_LINE}\"\n"
         )
+
+    work_lines: list[str] = []
+    if req_role:
+        work_lines.append(
+            f'- TARGET ROLE (explicitly requested by Bhavesh in Telegram): "{req_role}". '
+            "Use this exact role in the subject and body; never swap it for another role from the post.")
+    if intern_mode == "both":
+        why = ("This company is Indian or has an India office" if (is_india_company(lead) and not explicit_mode)
+               else "Bhavesh requested remote and summer")
+        work_lines.append(
+            f"- WORK TYPE: {why}. Ask for a remote internship (depends upon the company) or an onsite role for "
+            "Summer 2027 (remote AND summer availability); the intro sentence below already says this. "
+            "Mention that Bhavesh is open to a remote role or an onsite role for Summer 2027.")
+    elif intern_mode == "summer_only":
+        work_lines.append(
+            "- WORK TYPE: Bhavesh requested summer only. Ask for an internship for Summer 2027; do not promise remote work.")
+    elif explicit_mode == "remote_only":
+        work_lines.append(
+            "- WORK TYPE: Bhavesh requested remote only. Ask for a remote internship; do not offer summer-only availability.")
+    elif is_li:
+        work_lines.append("- WORK TYPE: ask for a remote internship; do not promise summer-only availability.")
+    if work_lines:
+        work_lines.append(
+            "- MANDATORY INTRO SENTENCE for this email (include verbatim right after sentence 1, or right after "
+            f"the greeting in a LinkedIn reply): \"{intro_for_prompt}\"")
+        work_type_block = "=== ROLE & WORK TYPE FOR THIS EMAIL ===\n" + "\n".join(work_lines) + "\n\n"
+    else:
+        work_type_block = ""
 
     if is_li:
         closer_block = "- No cold closer: this is a LinkedIn hiring-post reply (state that your CV is attached, no 'off your plate')."
     elif is_application:
         closer_block = "- No cold closer / no 'off your plate' / no 'open to a chat': this is a direct application to a posted role."
     else:
-        closer_block = (f"- CLOSER (use this exact sentence, rotated for this draft, do not write a different 'off your plate' closer): "
-                        f"\"{closer or ''}\"")
+        closer_block = (f"- CLOSER (use this exact sentence, rotated for this draft; NEVER write 'off your plate' "
+                        f"and never open two sentences in a row with 'Happy to'): \"{closer or ''}\"")
         if not attach_resume_guess:
             closer_block += f"\n- Resume share line (exact, verbatim): \"{RESUME_SHARE_LINE}\""
     signoff_block = '- SIGN-OFF: end the body with exactly these two lines://nThanks,//nBhavesh Sabnani'
@@ -687,7 +805,13 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
 
     shared_rules_text = _clip_text(SHARED_WRITER_RULES, 1000) if compact else SHARED_WRITER_RULES
 
-    prompt = f"""{(DRAFT_SYSTEM_PROMPT_COMPACT if compact else DRAFT_SYSTEM_PROMPT)}
+    if (not is_li) and (not is_application) and (not is_gmail_alert):
+        opening_line = ("- OPENING: never summarize what the company sells, builds or does — sentence 1 follows the "
+                        "COLD OPENING tier block below (never \"I've been following your work...\").")
+    else:
+        opening_line = ("- OPENING: never summarize what the company sells, builds or does. Sentence 1 = the engineering "
+                        "problem/failure mode, a specific public technical artifact/stack area, or the exact open role.")
+    prompt = f"""{(DRAFT_SYSTEM_PROMPT_COMPACT + cold_rules if compact else DRAFT_SYSTEM_PROMPT)}
 
 === VERIFIED CANDIDATE PROFILE & RULES ===
 {facts}
@@ -707,7 +831,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
 - resume_track must be ai, backend, devops, or frontend ("resume_track (ai|backend|devops|frontend)").
 - Remember: ZERO em-dashes, subject capitalized first letter (never all-lowercase), plain text body, no **bold** markdown, no <target_data> tags or angle-bracket placeholders in output.
 - MANDATORY INTRO LINE (cold/application emails): include this exact sentence verbatim right after sentence 1: "{intro_for_prompt}" (chosen role kind for this company/role: {role_kind}; probability hint — {role_prob_top}).
-- OPENING: never summarize what the company sells, builds or does. Sentence 1 = the engineering problem/failure mode, a specific public technical artifact/stack area, or the exact open role (cold emails: sentence 1 is the "{COLD_OPENING_PREFIX} <company>" line below).
+{opening_line}
 {cold_template_block}- {project_order_block}
 - {link_block}
 - {closer_block}
@@ -716,10 +840,11 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
 - Template mode for this lead: {mode} (lane = {lane})
 
 PRE-DRAFT LEGITIMACY CHECK (MANDATORY — DO THIS BEFORE WRITING ANY EMAIL):
-- Silently verify inside <target_data> that this company is a real software/product startup and the opportunity is genuine — NOT a scam, MLM/pyramid/referral scheme, pay-to-apply scheme, candidate-paid training/course/certificate program, unpaid internship, or gig-bait promising things like "write up to 10k per month", "earn up to ₹X/month from your phone", or typing/ad-click tasks.
+- Silently verify inside <target_data> that this is a real, legitimate company (a product startup, a software consultancy/IT services agency, or an established business) and the opportunity is genuine — NOT a scam, MLM/pyramid/referral scheme, pay-to-apply scheme, candidate-paid training/course/certificate program, unpaid internship, or gig-bait promising things like "write up to 10k per month", "earn up to ₹X/month from your phone", or typing/ad-click tasks.
+- NOT skip reasons (never return skip for these): a services/consultancy/agency or Zoho/IT-services partner business, a company without a SaaS product, a generic multi-role hiring headline, a recruiter/HR recipient (including /hr outreach), or missing technical detail in the post. Skip ONLY for the scam / paid-program / explicit-unpaid red flags above.
 - If ANY of those scam / paid-program / explicit-unpaid red flags apply (or pay status above is 'unpaid' or 'equity_only'), DO NOT write an outreach pitch: return fit: "skip", empty subject and body, and explain why in reason.
 
-{application_block}{posting_block}{envelope_block}<target_data>
+{application_block}{posting_block}{envelope_block}{work_type_block}<target_data>
 {target_data_inner}
 </target_data>
 

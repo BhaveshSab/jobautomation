@@ -495,8 +495,8 @@ def _prune_dead() -> None:
             release_session(s)
 
 
-def _find_reusable(cfg: AutofillConfig) -> BrowserSession | None:
-    """Return a still-open retained launch session using the same profile dir (if any)."""
+def find_retained_session(cfg: AutofillConfig) -> BrowserSession | None:
+    """Return the still-open retained launch session using the same profile dir (if any)."""
     _prune_dead()
     want_dir = str(Path(cfg.profile_dir))
     want_channel = _normalize_channel(cfg.chrome_channel)
@@ -510,6 +510,11 @@ def _find_reusable(cfg: AutofillConfig) -> BrowserSession | None:
         if pages_alive(s):
             return s
     return None
+
+
+def _find_reusable(cfg: AutofillConfig) -> BrowserSession | None:
+    """Return a still-open retained launch session using the same profile dir (if any)."""
+    return find_retained_session(cfg)
 
 
 def open_session(cfg: AutofillConfig) -> BrowserSession:

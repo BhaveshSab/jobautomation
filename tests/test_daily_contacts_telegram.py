@@ -348,14 +348,13 @@ def test_tomba_persistent_429_trips_run_level_breaker(settings, db, monkeypatch)
 
     monkeypatch.setattr(em.http, "get", fake_get)
     tc = TombaClient(settings, db)
-    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None  # give-up #1 (3 calls + 2 sleeps)
-    assert tc.available is True and tc.disabled is False and tc.rate_limited is False
-    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None  # give-up #2 -> run-level breaker
-    assert tc.rate_limited is True and tc.available is False and tc.disabled is False
-    assert tc.skip_reason() == "throttled_429"
-    n = calls["n"]
+    assert tc.find_email("Ada", "Lovelace", "acme.ai") is None  # first 429 -> daily breaker
+    assert calls["n"] == 1
+    assert tc.available is False and tc.disabled is False and tc.rate_limited is True
+    assert tc.skip_reason() == "daily_breaker"
+    assert db.tomba_breaker_active() is True
     assert tc.find_email("Ada", "Lovelace", "acme.ai") is None
-    assert calls["n"] == n  # no more HTTP calls or Retry-After sleeps for the rest of the run
+    assert calls["n"] == 1  # no more HTTP calls until next IST day
     assert db.tomba_daily_used() == 0
 
 

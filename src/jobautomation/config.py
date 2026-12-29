@@ -65,11 +65,13 @@ def _float(name: str, default: float) -> float:
 
 
 _SECRET_ENV_KEYS = (
-    "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3",
+    "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3", "GEMINI_API_KEY4",
     "HUNTER_API_KEY", "HUNTER_API_KEY2", "HUNTER_API_KEY3",
     "DATAGMA_API_KEY", "ZEROBOUNCE_API_KEY",
     "SNOV_CLIENT_ID", "SNOV_CLIENT_SECRET", "TOMBA_API_KEY", "TOMBA_SECRET_KEY",
-    "SALESQL_MCP_KEY", "REOON_API_KEY",
+    "SALESQL_MCP_KEY", "SALESQL_BACKUP_MCP_KEY", "REOON_API_KEY",
+    "OPENROUTER_API_KEY", "OPENROUTER_API_KEY2", "GROQ_API_KEY", "GROQ_API_KEY2", "GROQ_API_KEY3",
+    "NVIDIA_API_KEY", "KITANI_API_KEY", "TOKENHARBOR_API_KEY", "INFERAFT_API_KEY", "DEEPSEEK_API_KEY",
     "PROSPEO_API_KEY", "TELEGRAM_BOT_TOKEN", "JINA_API_KEY", "HIMALAYAS_API_KEY",
     "JSEARCH_API_KEY", "RAPIDAPI_KEY", "BLUESKY_APP_PASSWORD", "GITHUB_TOKEN",
 )
@@ -113,6 +115,7 @@ class Settings:
     gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", "").strip())
     gemini_api_key2: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY2", "").strip())
     gemini_api_key3: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY3", "").strip())
+    gemini_api_key4: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY4", "").strip())
     gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite")
     gemini_model_fallbacks: str = field(default_factory=lambda: os.environ.get("GEMINI_MODEL_FALLBACKS", "gemini-3.5-flash,gemini-3-flash-lite").strip())
     # Low-volume drafting (emails + follow-ups) uses GEMINI_DRAFT_MODEL on GEMINI_API_KEY3 (with fallback to other keys).
@@ -127,6 +130,7 @@ class Settings:
     # final fallback if every Gemini key/model is exhausted.
     # Keys are optional; set them yourself in .env (OPENROUTER_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY).
     openrouter_api_key: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY", "").strip())
+    openrouter_api_key2: str = field(default_factory=lambda: os.environ.get("OPENROUTER_API_KEY2", "").strip())
     # "openrouter/free" routes each request to a currently available free model (verified live Dec 2026).
     openrouter_model: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip() or "openrouter/free")
     openrouter_model_fallbacks: str = field(default_factory=lambda: os.environ.get("OPENROUTER_MODEL_FALLBACKS", "prime-intellect/intellect-4:free,recursive/flint-v1.1:free").strip())
@@ -153,9 +157,45 @@ class Settings:
     nvidia_draft_model: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL", "").strip())
     nvidia_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("NVIDIA_DRAFT_MODEL_FALLBACKS", "").strip())
     nvidia_timeout_seconds: int = field(default_factory=lambda: _int("NVIDIA_TIMEOUT_SECONDS", 60))
+    # Kitani (api.kitani.ai) — OpenAI-compatible. Free-tier models verified live Dec 2026:
+    # qwen/qwen4-35b-a3b and qwen/qwen3.8-27b-uncensored (other catalog models are paid / 502).
+    kitani_api_key: str = field(default_factory=lambda: os.environ.get("KITANI_API_KEY", "").strip())
+    kitani_base_url: str = field(default_factory=lambda: os.environ.get("KITANI_BASE_URL", "https://api.kitani.ai/v1/chat/completions").strip() or "https://api.kitani.ai/v1/chat/completions")
+    kitani_model: str = field(default_factory=lambda: os.environ.get("KITANI_MODEL", "qwen/qwen4-35b-a3b").strip() or "qwen/qwen4-35b-a3b")
+    kitani_model_fallbacks: str = field(default_factory=lambda: os.environ.get("KITANI_MODEL_FALLBACKS", "qwen/qwen3.8-27b-uncensored").strip())
+    kitani_draft_model: str = field(default_factory=lambda: os.environ.get("KITANI_DRAFT_MODEL", "").strip())
+    kitani_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("KITANI_DRAFT_MODEL_FALLBACKS", "").strip())
+    kitani_timeout_seconds: int = field(default_factory=lambda: _int("KITANI_TIMEOUT_SECONDS", 60))
+    # TokenHarbor (tokenharbor.ai) — OpenAI-compatible. Free models use the ":free" suffix and work without
+    # a paid plan (verified live Dec 2026); paid models return 402 balance_zero on a free account.
+    tokenharbor_api_key: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_API_KEY", "").strip())
+    tokenharbor_base_url: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_BASE_URL", "https://tokenharbor.ai/v1/chat/completions").strip() or "https://tokenharbor.ai/v1/chat/completions")
+    tokenharbor_model: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_MODEL", "deepseek-v4.1-flash:free").strip() or "deepseek-v4.1-flash:free")
+    tokenharbor_model_fallbacks: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_MODEL_FALLBACKS", "deepseek-v4-flash:free,mimo-v2.6-flash:free,mimo-v2.5:free").strip())
+    tokenharbor_draft_model: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_DRAFT_MODEL", "").strip())
+    tokenharbor_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("TOKENHARBOR_DRAFT_MODEL_FALLBACKS", "").strip())
+    tokenharbor_timeout_seconds: int = field(default_factory=lambda: _int("TOKENHARBOR_TIMEOUT_SECONDS", 60))
+    # InferaFT (inferaft.com) — OpenAI-compatible. deepseek-v4.1-flash is free up to 10M tokens/day on the
+    # free plan (verified live Dec 2026); every other model returns 402 subscription_required without a plan.
+    inferaft_api_key: str = field(default_factory=lambda: os.environ.get("INFERAFT_API_KEY", "").strip())
+    inferaft_base_url: str = field(default_factory=lambda: os.environ.get("INFERAFT_BASE_URL", "https://inferaft.com/v1/chat/completions").strip() or "https://inferaft.com/v1/chat/completions")
+    inferaft_model: str = field(default_factory=lambda: os.environ.get("INFERAFT_MODEL", "deepseek-v4.1-flash").strip() or "deepseek-v4.1-flash")
+    inferaft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("INFERAFT_MODEL_FALLBACKS", "").strip())
+    inferaft_draft_model: str = field(default_factory=lambda: os.environ.get("INFERAFT_DRAFT_MODEL", "").strip())
+    inferaft_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("INFERAFT_DRAFT_MODEL_FALLBACKS", "").strip())
+    inferaft_timeout_seconds: int = field(default_factory=lambda: _int("INFERAFT_TIMEOUT_SECONDS", 60))
+    # DeepSeek is ALWAYS tried last, only when every other provider gives no response.
+    deepseek_api_key: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_API_KEY", "").strip())
+    deepseek_base_url: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions").strip() or "https://api.deepseek.com/chat/completions")
+    deepseek_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
+    deepseek_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL_FALLBACKS", "").strip())
+    deepseek_draft_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL", "").strip())
+    deepseek_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL_FALLBACKS", "").strip())
+    deepseek_timeout_seconds: int = field(default_factory=lambda: _int("DEEPSEEK_TIMEOUT_SECONDS", 90))
     # Order in which backup providers are tried after Gemini: comma-separated "groq,nvidia,openrouter".
-    # Default puts the strongest verified live model first (Groq openai/gpt-oss-120b).
-    llm_backup_order: str = field(default_factory=lambda: os.environ.get("LLM_BACKUP_ORDER", "groq,nvidia,openrouter").strip() or "groq,nvidia,openrouter")
+    # Valid names: groq, nvidia, openrouter, kitani, tokenharbor, inferaft, deepseek.
+    # DeepSeek always runs last regardless of this order.
+    llm_backup_order: str = field(default_factory=lambda: os.environ.get("LLM_BACKUP_ORDER", "groq,nvidia,openrouter,deepseek").strip() or "groq,nvidia,openrouter,deepseek")
     # After this many failed Gemini attempts (429/5xx/timeout/bad key/non-JSON) in one call, switch to the
     # backup provider immediately instead of grinding through every Gemini key+model first.
     llm_backup_after_failures: int = field(default_factory=lambda: max(1, _int("LLM_BACKUP_AFTER_FAILURES", 3)))
@@ -181,9 +221,12 @@ class Settings:
     tomba_daily_cap: int = field(default_factory=lambda: _int("TOMBA_DAILY_CAP", 2))
     # Tomba requests can be slow: timeout is clamped to >= 180s (configurable, respects pipeline limits).
     tomba_timeout_seconds: int = field(default_factory=lambda: max(180, _int("TOMBA_TIMEOUT_SECONDS", 180)))
+    # Space out Tomba calls; after the first 429/cap hit Tomba is disabled until next IST day.
+    tomba_min_interval_seconds: float = field(default_factory=lambda: max(0.0, _float("TOMBA_MIN_INTERVAL_SECONDS", 2.0)))
     # SalesQL MCP server (final fallback finder #5 + fallback verifier #2; Streamable HTTP + Bearer key).
     salesql_mcp_url: str = field(default_factory=lambda: os.environ.get("SALESQL_MCP_URL", "https://mcp.salesql.com/mcp").strip() or "https://mcp.salesql.com/mcp")
     salesql_mcp_key: str = field(default_factory=lambda: os.environ.get("SALESQL_MCP_KEY", "").strip())
+    salesql_backup_mcp_key: str = field(default_factory=lambda: os.environ.get("SALESQL_BACKUP_MCP_KEY", "").strip())
     # Separate IST daily credit pools: enrichment (enrich_person) vs verification (verify_email).
     salesql_daily_cap: int = field(default_factory=lambda: _int("SALESQL_DAILY_CAP", 5))
     salesql_verify_daily_cap: int = field(default_factory=lambda: _int("SALESQL_VERIFY_DAILY_CAP", 10))
@@ -310,15 +353,15 @@ class Settings:
     def high_volume_key_pool(self) -> list[str]:
         """Keys for high-volume work (classify, extract people): key 1 + key 2, key 3 last-resort fallback."""
         out: list[str] = []
-        for k in (self.gemini_api_key, self.gemini_api_key2, self.gemini_api_key3):
+        for k in (self.gemini_api_key, self.gemini_api_key2, self.gemini_api_key3, self.gemini_api_key4):
             if k and k not in out:
                 out.append(k)
         return out
 
     def draft_key_pool(self) -> list[str]:
-        """Keys for low-volume drafting: key 3 primary, falling back to key 1 and key 2."""
+        """Keys for low-volume drafting: key 3 primary, then key 4, key 1 and key 2."""
         out: list[str] = []
-        for k in (self.gemini_api_key3, self.gemini_api_key, self.gemini_api_key2):
+        for k in (self.gemini_api_key3, self.gemini_api_key4, self.gemini_api_key, self.gemini_api_key2):
             if k and k not in out:
                 out.append(k)
         return out
