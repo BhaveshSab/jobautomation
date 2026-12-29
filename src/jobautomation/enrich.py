@@ -2587,6 +2587,32 @@ class SalesQLMCPClient:
 _KNOWN_PROVIDERS = {"post_inline", "site_inline", "hunter", "datagma", "snov", "tomba", "salesql", "pattern", "manual"}
 
 
+def _leadgen_extract_email(data) -> str:
+    """Pull the first directly usable (unmasked, non-token) email out of a leadgen search payload."""
+    if not isinstance(data, dict):
+        return ""
+
+    def _walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                lk = str(k).lower()
+                if lk in ("email", "email_address", "work_email") and isinstance(v, str):
+                    v = v.strip().lower()
+                    if "@" in v and "*" not in v and "token" not in lk:
+                        return v
+                found = _walk(v)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = _walk(item)
+                if found:
+                    return found
+        return ""
+
+    return _walk(data)
+
+
 class Enricher:
     def __init__(self, settings, db, gemini: GeminiClient | None = None):
         self.settings = settings
@@ -3102,6 +3128,27 @@ class Enricher:
                     a.get("provider") == "pattern" for a in self._finder_attempts):
                 self._note_finder("pattern", "miss", "no_email")
 
+        # --- 5b) MyEmailVerifier Lead Gen (same key; 5 credits/search; masked reveal is a human action) ---
+        if domain and people and getattr(self.settings, "myemailverifier_api_key", "") and not _named_reached():
+            self._leadgen_fallback(lead, domain, people, tried, found_named, existing_named,
+                                   max_contacts, _remember_catchall)
+            if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+                if not want_second or _named_reached():
+                    return lead
+                self._record_inline_hr_contact(lead, post_emails, site_emails, tried, found_named)
+                return lead
+
+        # --- 5c) FullEnrich / Databar (LAST resort, opt-in, at most one contact) ---
+        if domain and people and not _named_reached() and (
+                getattr(self.settings, "fullenrich_api_key", "") or getattr(self.settings, "databar_api_key", "")):
+            self._last_resort_fallback(lead, domain, people, tried, found_named, existing_named,
+                                       max_contacts, _remember_catchall)
+            if (lead.contact_email or "").strip() and lead.verify_status in self.settings.sendable_verify_statuses:
+                if not want_second or _named_reached():
+                    return lead
+                self._record_inline_hr_contact(lead, post_emails, site_emails, tried, found_named)
+                return lead
+
         # --- 6) Settle on catch-all candidate if found (held unless ALLOW_ACCEPT_ALL_SEND=1) ---
         if held_candidate is not None:
             h = held_candidate
@@ -3286,6 +3333,143 @@ class Enricher:
             self._note_finder("hunter", "error", last_err)
         else:
             self._note_finder("hunter", "miss", "no_email")
+
+    def _last_resort_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                              found_named: list[str], existing_named: int, max_contacts: int,
+                              remember_catchall, *, max_polls: int = 4, poll_seconds: float = 2.0) -> None:
+        """FullEnrich / Databar — opt-in LAST resort (called only after Hunter/SalesQL/pattern/leadgen failed).
+
+        FullEnrich: POST bulk enrich (work_emails only; 1 credit per found email, 0 on miss) -> async poll.
+        Databar:    POST waterfall run (needs DATABAR_WATERFALL_ID + DATABAR_ENRICHMENT_IDS) -> async poll.
+        Both skip cleanly when their keys/config are blank. At most ONE contact is enriched per lead.
+        Masked/catch-all results go through the same verifier + ALLOW_ACCEPT_ALL_SEND rules as any finder."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if _reached():
+            return
+        from . import last_resort as _lr
+        company = str(getattr(lead, "company", "") or "")
+        for person in people[:1]:
+            if _reached():
+                break
+            first = person.get("first") or (person.get("name") or "").split(" ")[0]
+            last = person.get("last", "") or ""
+            name = person.get("name") or f"{first} {last}".strip()
+            if not first or not last:
+                continue
+            hits = 0
+            # --- FullEnrich (Bearer) ---
+            fe_key = (getattr(self.settings, "fullenrich_api_key", "") or "").strip()
+            if fe_key:
+                try:
+                    res = _lr.fullenrich_enrich(
+                        [{"first_name": first, "last_name": last, "domain": domain,
+                          "company_name": company, "linkedin_url": person.get("linkedin_url", "")}],
+                        fe_key, db=self.db, name=f"jobautomation {name}"[:80])
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "reason": type(e).__name__}
+                eid = str((res or {}).get("enrichment_id") or "")
+                fe_data = (res or {}).get("data") or {}
+                for _ in range(max(0, int(max_polls))) if (res or {}).get("ok") and eid else []:
+                    import time as _t
+                    _t.sleep(poll_seconds)
+                    poll = _lr.fullenrich_result(eid, fe_key, db=self.db) or {}
+                    if not poll.get("ok"):
+                        continue
+                    fe_data = poll.get("data") or {}
+                    status = str((fe_data or {}).get("status") or "").strip().lower()
+                    if status in ("finished", "completed", "done"):
+                        break
+                email = _leadgen_extract_email(fe_data)
+                if email:
+                    h = {"email": email, "first": first, "last": last, "name": name,
+                         "position": person.get("role") or "", "role": person.get("role") or "unknown",
+                         "linkedin_url": person.get("linkedin_url", "")}
+                    if self._accept_finder_hit(lead, h, "fullenrich", tried, found_named, remember_catchall):
+                        hits += 1
+                else:
+                    self._note_finder("fullenrich", "miss", str((res or {}).get("reason") or "no_email")[:60])
+            # --- Databar (x-apikey; waterfall id + enrichment ids required) ---
+            if hits or _reached():
+                continue
+            db_key = (getattr(self.settings, "databar_api_key", "") or "").strip()
+            wf_id = (getattr(self.settings, "databar_waterfall_id", "") or "").strip()
+            enr_raw = (getattr(self.settings, "databar_enrichment_ids", "") or "").strip()
+            enr_ids = [int(x) for x in enr_raw.split(",") if x.strip().isdigit()]
+            verifier_raw = (getattr(self.settings, "databar_email_verifier", "") or "").strip()
+            if db_key and wf_id and enr_ids:
+                run = _lr.databar_waterfall_run(wf_id, {"full_name": name, "company": company},
+                                                enr_ids, db_key,
+                                                email_verifier=(int(verifier_raw) if verifier_raw.isdigit() else None),
+                                                db=self.db) or {}
+                task_id = str(run.get("task_id") or "")
+                db_data: dict = run.get("data") or {}
+                for _ in range(max(0, int(max_polls))) if run.get("ok") and task_id else []:
+                    import time as _t
+                    _t.sleep(poll_seconds)
+                    poll = _lr.databar_task(task_id, db_key, db=self.db) or {}
+                    db_data = poll.get("data") or db_data
+                    if str(poll.get("status") or "").lower() in ("completed", "partially_completed", "failed"):
+                        break
+                email = _leadgen_extract_email(db_data)
+                if email:
+                    h = {"email": email, "first": first, "last": last, "name": name,
+                         "position": person.get("role") or "", "role": person.get("role") or "unknown",
+                         "linkedin_url": person.get("linkedin_url", "")}
+                    if self._accept_finder_hit(lead, h, "databar", tried, found_named, remember_catchall):
+                        hits += 1
+                else:
+                    self._note_finder("databar", "miss", str(run.get("reason") or "no_email")[:60])
+            if hits:
+                self._note_finder("last_resort", "accepted", f"{hits}_contact(s)")
+
+    def _leadgen_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
+                          found_named: list[str], existing_named: int, max_contacts: int,
+                          remember_catchall) -> None:
+        """MyEmailVerifier Lead Gen (sync search, 5 credits/hit, shared daily budget with the verifier waterfall).
+
+        Runs only when MYEMAILVERIFIER_API_KEY is set and standard finders + pattern+verifier already failed.
+        Masked tokens are NEVER auto-revealed (reveal is a deliberate 10-credit human action)."""
+        def _reached() -> bool:
+            return existing_named + len(found_named) >= max_contacts
+
+        if _reached():
+            return
+        key = (getattr(self.settings, "myemailverifier_api_key", "") or "").strip()
+        if not key:
+            return
+        from . import leadgen as _leadgen
+        company = str(getattr(lead, "company", "") or "")
+        hits = 0
+        for person in people[:2]:  # bound the spend: at most 2 searches per lead
+            if _reached():
+                break
+            first = person.get("first") or (person.get("name") or "").split(" ")[0]
+            if not first:
+                continue
+            payload = {"first_name": first, "last_name": person.get("last", "") or "-",
+                       "company": company, "domain": domain}
+            try:
+                res = _leadgen.leadgen_search(payload, key, db=self.db)
+            except Exception as e:  # noqa: BLE001
+                self._note_finder("leadgen", "error", type(e).__name__)
+                return
+            if not res.get("ok"):
+                self._note_finder("leadgen", "skipped", str(res.get("reason") or "miss")[:60])
+                continue
+            email = _leadgen_extract_email(res.get("data"))
+            if not email:
+                self._note_finder("leadgen", "miss", "no_direct_email")
+                continue
+            h = {"email": email, "first": first, "last": person.get("last", ""),
+                 "name": person.get("name") or f"{first} {person.get('last', '')}".strip(),
+                 "position": person.get("role") or "", "role": person.get("role") or "unknown",
+                 "linkedin_url": person.get("linkedin_url", "")}
+            if self._accept_finder_hit(lead, h, "myemailverifier_leadgen", tried, found_named, remember_catchall):
+                hits += 1
+        if hits:
+            self._note_finder("leadgen", "accepted", f"{hits}_contact(s)")
 
     def _datagma_fallback(self, lead, domain: str, people: list[dict], tried: set[str],
                           found_named: list[str], existing_named: int, max_contacts: int,

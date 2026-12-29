@@ -105,6 +105,15 @@ def _one_verified_proof_line(facts, project: str, jd_excerpt: str) -> str:
     return _proof_line(facts, project, jd_excerpt)
 
 
+def _prospect_email(prospect) -> str:
+    try:
+        if hasattr(prospect, "keys"):
+            return str(prospect.get("email") or "").strip()
+        return str(getattr(prospect, "email", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def _clean_company(name: str) -> str:
     return re.sub(r"\s+", " ", (name or "")).strip()[:80]
 
@@ -150,8 +159,9 @@ def build_dm(profile: dict | None, prospect, campaign, *, client=None, jd_excerp
 
     lint_jd = f"{jd} {job_id} {role_title} {company} {job_url}"
     lint_facts = facts_allow_urls(facts, [job_url] if job_url else [])
+    lint_to = _prospect_email(prospect)
     errs = lint_structured(text, facts=lint_facts, jd_excerpt=lint_jd, tier=_dm_tier,
-                           question="referral dm", job_title=role_title)
+                           question="referral dm", job_title=role_title, recipient_email=lint_to or None)
     hard = [e for e in errs if e.severity == "hard"]
     needs_human = bool(hard)
     warnings = [e.message for e in errs]
@@ -162,11 +172,11 @@ def build_dm(profile: dict | None, prospect, campaign, *, client=None, jd_excerp
                 "Rewrite this LinkedIn referral DM fixing ONLY these issues, keeping every fact, URL, "
                 f"number, name, job_id and company exactly as-is; zero em-dashes; keep 65-110 words; "
                 "same tone and structure:\nISSUES: " + "; ".join(e.message for e in hard) + "\n\nDM:\n" + text,
-                temperature=0.2, max_output_tokens=400, task="draft")
+                temperature=0.2, max_output_tokens=400, task="rewrite")
             candidate = str((rewrite or {}).get("answer") or (rewrite or {}).get("text") or "").strip()
             if candidate:
                 errs2 = lint_structured(candidate, facts=lint_facts, jd_excerpt=lint_jd, tier=_dm_tier,
-                                        question="referral dm", job_title=role_title)
+                                        question="referral dm", job_title=role_title, recipient_email=lint_to or None)
                 hard2 = [e for e in errs2 if e.severity == "hard"]
                 if not hard2:
                     text, errs, hard = candidate, errs2, []
@@ -249,9 +259,10 @@ def build_email(profile: dict | None, prospect, campaign, *, client=None, jd_exc
     )
     lint_jd = f"{jd} {job_id} {role_title} {company} {job_url}"
     lint_facts = facts_allow_urls(facts, [job_url] if job_url else [])
+    lint_to = _prospect_email(prospect)
     errs = lint_structured(body, facts=lint_facts, jd_excerpt=lint_jd, tier=("email", 70, 125),
                            question="referral email", job_title=role_title,
-                           attach_resume=has_attachment, mode="email")
+                           attach_resume=has_attachment, mode="email", recipient_email=lint_to or None)
     hard = [e for e in errs if e.severity == "hard"]
     return {"text": body, "subject": f"Referral for {role_title[:48]} ({job_id})".strip(),
             "needs_human": bool(hard), "lint_warnings": [e.message for e in errs],

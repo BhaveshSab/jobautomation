@@ -232,3 +232,18 @@ gmail_alerts:
 prepnplaced_reminder: true   # weekly manual-check reminder row in manual_jobs (no public API/RSS)
 rightfit_reminder: true      # weekly MANUAL proof-of-work channel reminder (never automated/cold-emailed)
 peakxv_reminder: true        # weekly bookmark check: careers.peakxv.com (Consider board, no scraper)
+  # JSearch (OpenWeb Ninja) — SNIPER ONLY: onsite Summer-2027 MNC intern roles, <=6 req/day, <=200 req/month.
+  # Requires OPENWEBNINJA_JSEARCH_KEY in .env (blank = source skipped cleanly). NOT a general board.
+  jsearch_sniper:
+    enabled: false          # enable only with the key set; every auto-run spends from your monthly quota
+    query: "software engineer intern"
+    country: "in"
+    language: "en"
+    date_posted: "month"    # month|week|3days|today (keep "month" — sniper wants the freshest MNC cohort)
+    employment_types: "INTERN"
+    work_from_home: false   # onsite ONLY per the sniper contract
+    daily_cap: 6
+    monthly_cap: 200
+    # MNC employer allowlist (regex, case-insensitive). Override to taste.
+    mnc_regex: "tata|infosys|wipro|tech mahindra|hcl|accenture|capgemini|cognizant|l ?& ?t|\bl&t\b|ibm|oracle|sap|samsung|qualcomm|intel|microsoft|google|amazon|adobe|cisco|nvidia|honeywell|bosch|siemens|philips|deloitte|jpmorgan|goldman|american express|amex|atlassian|salesforce|schneider|abb|cisco\b|ge|general electric|reliance|mahindra|adani"
+    max_results: 10

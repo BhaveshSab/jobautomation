@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import re
+import os
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -767,6 +768,10 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
                        "rewrite sentences that have no listed issue, and never introduce a new banned word, cliché or "
                        "expanded acronym.\n")
         try:
+            if _offpeak_regen_blocked(gemini):
+                log.info("targeted regen skipped: outside DEEPSEEK_OFFPEAK_UTC window "
+                         "(off-peak draft regeneration is opt-in) — keeping the previous valid draft")
+                break
             parsed = _run(rw_prompt)
         except Exception as e:  # noqa: BLE001
             log.info("email targeted rewrite rejected (%s) — keeping the previous valid draft", e)
@@ -1663,6 +1668,21 @@ import threading as _threading
 _LLM_JOB_LOCK = _threading.Lock()
 _LLM_JOB_CALLS = 0
 _LLM_JOB_RUN_TOKEN = ""
+
+
+def _offpeak_regen_blocked(gemini_client) -> bool:
+    """Opt-in cost guard for the targeted rewrite pass (DeepSeek off-peak pricing).
+    Never triggers unless DEEPSEEK_OFFPEAK_ONLY_REGEN=1 and the window is configured and we are OUTSIDE it.
+    Fakes/tests lack the helper methods -> no gating (unchanged behaviour)."""
+    only = str(os.environ.get("DEEPSEEK_OFFPEAK_ONLY_REGEN", "")).strip().lower() in ("1", "true", "yes", "on")
+    if not only:
+        return False
+    conf = getattr(gemini_client, "_offpeak_gate_configured", None)
+    act = getattr(gemini_client, "_deepseek_offpeak_active", None)
+    try:
+        return bool(callable(conf) and conf() and callable(act) and not act())
+    except Exception:
+        return False
 
 
 def _llm_job_budget_take(settings) -> bool:

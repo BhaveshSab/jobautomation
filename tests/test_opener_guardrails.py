@@ -96,3 +96,96 @@ def test_prompt_carries_opener_source_and_metric_bleed_rules():
     p = build_draft_prompt(lead, PROF)
     assert "OPENER METRIC" in p
     assert "actually read" in p or "what you read" in p
+
+
+def test_email_name_mismatch_flags_foreign_greeting():
+    meta = dict(META, recipient_email="priya.shah@acme.com", recipient_first="Priya",
+                greeting="Hi Jordan,")
+    body = GOOD_BODY.replace("Hi Alex,", "Hi Jordan,")
+    hard, _ = _codes(body, subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    errs = lint_structured(
+        body, facts=FACTS, jd_excerpt=JD, tier=("email", 0, 500), job_title="AI Intern",
+        mode="email", email_meta=meta, attach_resume=True,
+        company_text="Scale AI builds AI systems.", subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    codes = [e.code for e in errs]
+    assert "EMAIL_NAME_MISMATCH" in codes
+    # greeting that actually matches the local-part passes cleanly
+    ok_body = GOOD_BODY.replace("Hi Alex,", "Hi Priya,")
+    errs_ok = lint_structured(
+        ok_body, facts=FACTS, jd_excerpt=JD, tier=("email", 0, 500), job_title="AI Intern",
+        mode="email", email_meta=meta, attach_resume=True,
+        company_text="Scale AI builds AI systems.", subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    assert "EMAIL_NAME_MISMATCH" not in [e.code for e in errs_ok]
+
+
+def test_role_keyword_mismatch_only_on_first_person_family_claims():
+    meta = dict(META, role_title="Backend Engineer Intern", greeting="Hi Alex,")
+    jd_be = "Backend Engineer Intern for our Node.js and PostgreSQL billing pipeline."
+
+    def _codes_for(body):
+        errs = lint_structured(
+            body, facts=FACTS, jd_excerpt=jd_be, tier=("email", 0, 500), job_title="Backend Engineer Intern",
+            mode="email", email_meta=meta, attach_resume=True,
+            company_text="Acme builds billing software.", subject="Backend intern: Node + PG")
+        return [e.code for e in errs]
+
+    # the blessed good body (backend lane) never trips it
+    assert "ROLE_KEYWORD_MISMATCH" not in _codes_for(GOOD_BODY)
+    # an explicit identity claim for a different family does trip it
+    bad = GOOD_BODY.replace("Hi Alex,\n\n", "Hi Alex,\n\nAs a frontend developer, I ship fast UIs. ")
+    assert "ROLE_KEYWORD_MISMATCH" in _codes_for(bad)
+    assert "ROLE_KEYWORD_MISMATCH" not in _codes_for(
+        GOOD_BODY + "\n\nThe stack mentions Terraform state backends for restore drills.")
+
+
+def test_terraform_backup_fluff_is_style_and_precise():
+    fluff = GOOD_BODY.replace("UI fencing that blocked", "UI fencing with Terraform backups that blocked")
+    errs = lint_structured(
+        fluff, facts=FACTS, jd_excerpt=JD, tier=("email", 0, 500), job_title="AI Intern",
+        mode="email", email_meta=META, attach_resume=True,
+        company_text="Scale AI builds AI systems.", subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    by_code = {e.code: e for e in errs}
+    assert "TERRAFORM_BACKUP" in by_code
+    assert by_code["TERRAFORM_BACKUP"].severity == "style"
+    # plain "Terraform on AWS EC2" (the real AssetFlow deployment detail) is NOT the fluff phrase
+    real = GOOD_BODY.replace("UI fencing that blocked", "UI fencing deployed with Terraform on AWS that blocked")
+    errs_real = lint_structured(
+        real, facts=FACTS, jd_excerpt=JD, tier=("email", 0, 500), job_title="AI Intern",
+        mode="email", email_meta=META, attach_resume=True,
+        company_text="Scale AI builds AI systems.", subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    assert "TERRAFORM_BACKUP" not in [e.code for e in errs_real]
+
+
+def test_availability_remote_onsite_mismatch_warns():
+    onsite_jd = "Backend Engineer Intern. 100% onsite in Bengaluru, no remote, Mon–Fri."
+    errs = lint_structured(
+        GOOD_BODY, facts=FACTS, jd_excerpt=onsite_jd, tier=("email", 0, 500), job_title="Backend Engineer Intern",
+        mode="email", email_meta=dict(META, role_title="Backend Engineer Intern"), attach_resume=True,
+        company_text="Acme is onsite-only.", subject="Backend intern: NestJS + PG")
+    codes = [e.code for e in errs]
+    assert "AVAILABILITY_REMOTE_ONSITE_MISMATCH" in codes
+    sev = {e.code: e.severity for e in errs}["AVAILABILITY_REMOTE_ONSITE_MISMATCH"]
+    assert sev == "warn"
+    # the standard remote JD does not warn
+    errs_ok = lint_structured(
+        GOOD_BODY, facts=FACTS, jd_excerpt=JD, tier=("email", 0, 500), job_title="AI Intern",
+        mode="email", email_meta=META, attach_resume=True,
+        company_text="Scale AI builds AI systems.", subject="Prompt-injection & refusal-gate evals (AI Intern)")
+    assert "AVAILABILITY_REMOTE_ONSITE_MISMATCH" not in [e.code for e in errs_ok]
+
+
+def test_draft_prompt_keeps_static_prefix_before_dynamic_target_data():
+    """DeepSeek/OpenAI prefix caching: the byte-stable system+rules block must come first;
+    <target_data> (the only per-lead-varying part) may only appear after it."""
+    lead = Lead(company="Scale AI", domain="scale.com", source="rss:Inc42", role="AI Intern",
+                contact_name="Alex", contact_role="engineering",
+                raw_text="AI intern for LLM evaluation tooling.",
+                site_text="Scale AI builds AI data services.",
+                lane="cold")
+    p = build_draft_prompt(lead, PROF)
+    sys_pos = p.find("You write concise, human-sounding outreach emails")
+    dyn_pos = p.find("<target_data>")
+    assert sys_pos != -1 and dyn_pos != -1
+    assert sys_pos < dyn_pos
+    from jobautomation.prompts import DRAFT_SYSTEM_PROMPT_COMPACT
+    assert p.startswith(DRAFT_SYSTEM_PROMPT_COMPACT)

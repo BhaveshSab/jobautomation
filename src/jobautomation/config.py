@@ -193,7 +193,10 @@ class Settings:
     # DeepSeek is ALWAYS tried last, only when every other provider gives no response.
     deepseek_api_key: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_API_KEY", "").strip())
     deepseek_base_url: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions").strip() or "https://api.deepseek.com/chat/completions")
-    deepseek_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
+    # DeepSeek's official API: deepseek-chat/deepseek-reasoner were retired 2026-07-24. The drop-in replacement is
+    # deepseek-flash (DeepSeek-V4.1-Flash); thinking defaults ON there, so short drafts must opt out explicitly
+    # (see gemini.py thinking: {type: disabled}, env DEEPSEEK_DISABLE_THINKING=0 to restore thinking).
+    deepseek_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash")
     deepseek_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL_FALLBACKS", "").strip())
     deepseek_draft_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL", "").strip())
     deepseek_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL_FALLBACKS", "").strip())
@@ -259,6 +262,9 @@ class Settings:
     fullenrich_api_key: str = field(default_factory=lambda: os.environ.get("FULLENRICH_API_KEY", "").strip())
     databar_api_key: str = field(default_factory=lambda: os.environ.get("DATABAR_API_KEY", "").strip())
     hirebase_api_key: str = field(default_factory=lambda: os.environ.get("HIREBASE_API_KEY", "").strip())
+    databar_waterfall_id: str = field(default_factory=lambda: os.environ.get("DATABAR_WATERFALL_ID", "").strip())
+    databar_enrichment_ids: str = field(default_factory=lambda: os.environ.get("DATABAR_ENRICHMENT_IDS", "").strip())
+    databar_email_verifier: str = field(default_factory=lambda: os.environ.get("DATABAR_EMAIL_VERIFIER", "").strip())
     openwebninja_jsearch_key: str = field(default_factory=lambda: os.environ.get("OPENWEBNINJA_JSEARCH_KEY", "").strip())
     # Strict fail-through waterfall order overrides (comma-separated provider names).
     finder_waterfall_order: str = field(default_factory=lambda: os.environ.get("FINDER_WATERFALL_ORDER", ",".join(FINDER_ORDER_DEFAULT)).strip())

@@ -7,6 +7,7 @@ dynamically discover a live gemini-3 flash model from /v1beta/models.
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
 import time
@@ -243,7 +244,7 @@ class GeminiClient:
         self.inferaft_timeout = max(15, int(getattr(settings, "inferaft_timeout_seconds", 60) or 60))
         self.deepseek_api_key = (getattr(settings, "deepseek_api_key", "") or "").strip()
         self.deepseek_url = (getattr(settings, "deepseek_base_url", "") or DEEPSEEK_URL).strip() or DEEPSEEK_URL
-        self.deepseek_model = (getattr(settings, "deepseek_model", "") or "deepseek-chat").strip()
+        self.deepseek_model = (getattr(settings, "deepseek_model", "") or "deepseek-flash").strip()
         self.deepseek_fallbacks = _split_models(getattr(settings, "deepseek_model_fallbacks", ""))
         self.deepseek_draft_model = (getattr(settings, "deepseek_draft_model", "") or "").strip()
         self.deepseek_draft_fallbacks = _split_models(getattr(settings, "deepseek_draft_model_fallbacks", ""))
@@ -527,13 +528,25 @@ class GeminiClient:
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
+        # DeepSeek: disable "thinking" for short structured JSON outputs (cold drafts / classifications).
+        # Mirrors DeepSeek docs (thinking: {type: disabled}); env knob DEEPSEEK_DISABLE_THINKING=0 restores it.
+        _dt = os.environ.get("DEEPSEEK_DISABLE_THINKING", "1").strip().lower()
+        if provider == "deepseek" and _dt not in ("0", "false", "no", "off"):
+            payload["thinking"] = {"type": "disabled"}
         try:
             r = http.post(url, json=payload, headers=headers, timeout=timeout)
-            if r.status_code == 400 and payload.get("response_format") is not None:
-                # Some routed models reject json_object mode (or fail JSON validation when reasoning eats the token
-                # budget) — retry once without response_format.
-                payload.pop("response_format", None)
-                r = http.post(url, json=payload, headers=headers, timeout=timeout)
+            if r.status_code == 400:
+                # Some routed models reject json_object mode / thinking (or fail JSON validation when reasoning
+                # eats the token budget) — one retry, dropping whichever optional fields may be the cause.
+                retry_note = False
+                if payload.get("response_format") is not None:
+                    payload.pop("response_format", None)
+                    retry_note = True
+                if provider == "deepseek" and payload.get("thinking") is not None:
+                    payload.pop("thinking", None)
+                    retry_note = True
+                if retry_note:
+                    r = http.post(url, json=payload, headers=headers, timeout=timeout)
         except Exception as e:  # noqa: BLE001
             log.warning("%s %s network/timeout error: %s", provider, model, redact_secrets(e))
             return "timeout", type(e).__name__
@@ -582,14 +595,21 @@ class GeminiClient:
         return "next_model", str(r.status_code)
 
     def _generate_json_backup(self, prompt: str, *, temperature: float, max_output_tokens: int,
-                              task: str) -> dict | None:
+                              task: str, regenish: bool = False) -> dict | None:
         """Try OpenRouter / Groq / NVIDIA NIM when Gemini has no usable key or every Gemini model failed.
         Groq supports up to 3 keys (GROQ_API_KEY, GROQ_API_KEY2, GROQ_API_KEY3): a 429/bad key on one
         key immediately moves to the next key for the same model before switching models/providers."""
         cands = self._backup_candidates(task)
         if not cands:
             return None
+        offpeak_regens_only = bool(os.environ.get("DEEPSEEK_OFFPEAK_ONLY_REGEN", "").strip().lower()
+                                   in ("1", "true", "yes", "on")) and self._offpeak_gate_configured()
         for provider, model in cands:
+            if provider == "deepseek" and offpeak_regens_only and regenish and not self._deepseek_offpeak_active():
+                # Opt-in (env): regenerate drafts only during the declared off-peak UTC window to ride the
+                # discounted rate. Outside the window the previous (valid) draft is kept / flagged for review.
+                log.info("deepseek regen deferred: outside DEEPSEEK_OFFPEAK_UTC window (off-peak regeneration is opt-in)")
+                continue
             keys = self._backup_keys_for(provider)
             if not keys:
                 continue
@@ -647,11 +667,12 @@ class GeminiClient:
 
     def generate_json(self, prompt: str, *, temperature: float = 0.35, max_output_tokens: int = 1200,
                       task: str = "high") -> dict | None:
-        task = "draft" if task == "draft" else "high"
+        regenish = any(tok in str(task).lower() for tok in ("rewrite", "regen"))
+        task = "draft" if (task == "draft" or regenish) else "high"
         if not (self.keys_draft if task == "draft" else self.keys_high):
             log.warning("No GEMINI_API_KEY / GEMINI_API_KEY2 / GEMINI_API_KEY3 / GEMINI_API_KEY4 set — trying backup LLM providers")
             return self._generate_json_backup(prompt, temperature=temperature,
-                                              max_output_tokens=max_output_tokens, task=task)
+                                              max_output_tokens=max_output_tokens, task=task, regenish=regenish)
         candidates = self._candidate_models(task)
         models_tried: set[str] = set()
         gemini_failures = 0
@@ -706,13 +727,13 @@ class GeminiClient:
                 log.warning("gemini failed %d time(s) — switching to backup LLM provider (%s)",
                             gemini_failures, getattr(self.settings, "llm_backup_order", "groq,nvidia,openrouter"))
                 backup = self._generate_json_backup(prompt, temperature=temperature,
-                                                    max_output_tokens=max_output_tokens, task=task)
+                                                    max_output_tokens=max_output_tokens, task=task, regenish=regenish)
                 if backup is not None:
                     return backup
                 gemini_failures = 0  # backups also failed -> keep trying remaining Gemini candidates
         # Every Gemini key/model failed or timed out -> try the backup providers (Groq / NVIDIA / OpenRouter).
         backup = self._generate_json_backup(prompt, temperature=temperature,
-                                            max_output_tokens=max_output_tokens, task=task)
+                                            max_output_tokens=max_output_tokens, task=task, regenish=regenish)
         if backup is not None:
             return backup
         return None
@@ -949,8 +970,28 @@ TEXT:
             "reason": out.get("reason", ""),
         }
 
-    def draft_email(self, prompt: str) -> dict | None:
-        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=3200, task="draft")
+    @staticmethod
+    def _offpeak_gate_configured() -> bool:
+        """True only when the user declared an off-peak window via DEEPSEEK_OFFPEAK_UTC (e.g. "0-7" = 00:00-07:00
+        UTC; wrap ranges like "22-6" allowed). Gating is entirely opt-in."""
+        return bool((os.environ.get("DEEPSEEK_OFFPEAK_UTC", "") or "").strip())
+
+    @staticmethod
+    def _deepseek_offpeak_active() -> bool:
+        """True when now (UTC) falls inside the declared DEEPSEEK_OFFPEAK_UTC window."""
+        rng = (os.environ.get("DEEPSEEK_OFFPEAK_UTC", "") or "").strip()
+        m = re.match(r"^([01]?\d|2[0-3])\s*-\s*([01]?\d|2[0-3])$", rng)
+        if not m:
+            log.warning("DEEPSEEK_OFFPEAK_UTC %r is not a valid 'H-H' range; off-peak treated as always-on", rng)
+            return True
+        start, end = int(m.group(1)), int(m.group(2))
+        hour = int(time.strftime("%H", time.gmtime()))
+        if start <= end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    def draft_email(self, prompt: str, task: str = "draft") -> dict | None:
+        out = self.generate_json(prompt, temperature=0.4, max_output_tokens=3200, task=task)
         if not isinstance(out, dict):
             return None
         out["fit"] = str(out.get("fit", "skip")).lower().strip()

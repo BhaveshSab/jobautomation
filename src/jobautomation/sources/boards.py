@@ -738,6 +738,10 @@ def fetch_boards(cfg: dict, max_age_days: int | None = None, db=None) -> list:
         run("arbeitnow", lambda: fetch_arbeitnow(cfg.get("arbeitnow", {}).get("pages", 2), age))
     if cfg.get("himalayas", {}).get("enabled", True):
         run("himalayas", lambda: fetch_himalayas(cfg.get("himalayas", {}).get("params"), age))
+    if cfg.get("jsearch_sniper", {}).get("enabled", False):
+        from . import jsearch as _jsearch
+        jcfg = cfg.get("jsearch_sniper", {})
+        run("jsearch_sniper", lambda: _jsearch.fetch_jsearch_sniper(jcfg, db=db))
     if cfg.get("themuse", {}).get("enabled", False):
         tmcfg = cfg.get("themuse", {})
         run("themuse", lambda: fetch_themuse(
