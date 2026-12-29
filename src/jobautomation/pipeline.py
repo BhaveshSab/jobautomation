@@ -1549,7 +1549,11 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             return lead.status
 
     combined = f"{lead.raw_text[:5000]}\n\n{lead.site_text[:4500]}".strip()
-    cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)
+    if _llm_job_budget_take(settings):
+        cls = gemini.classify_lead(combined, lane=lead.lane, source=lead.source, company_hint=lead.company)
+    else:
+        cls = None  # MAX_LLM_JOBS_PER_RUN reached — local heuristic only, 0 LLM tokens
+        log.info("MAX_LLM_JOBS_PER_RUN reached — classifying %s with the local heuristic", lead.company or lead.source)
     if not isinstance(cls, dict):
         cls = gemini.heuristic_classify(combined)
     _apply_classification(lead, cls)
@@ -1654,12 +1658,41 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     return lead.status
 
 
+# --- MAX_LLM_JOBS_PER_RUN: per-run budget for LLM lead classification (feeds are prefiltered in pure Python) ---
+import threading as _threading
+_LLM_JOB_LOCK = _threading.Lock()
+_LLM_JOB_CALLS = 0
+_LLM_JOB_RUN_TOKEN = ""
+
+
+def _llm_job_budget_take(settings) -> bool:
+    """One LLM-classification slot per job per run, capped by MAX_LLM_JOBS_PER_RUN (default 30).
+
+    Pure-Python prefilters still run on every collected lead; only the LLM call is budgeted.
+    Budget counts per process via a module counter; reset at every run_daily().
+    """
+    global _LLM_JOB_CALLS
+    cap = max(1, int(getattr(settings, "max_llm_jobs_per_run", 30) or 30))
+    with _LLM_JOB_LOCK:
+        if _LLM_JOB_CALLS >= cap:
+            return False
+        _LLM_JOB_CALLS += 1
+        return True
+
+
+def reset_llm_job_budget() -> None:
+    global _LLM_JOB_CALLS
+    with _LLM_JOB_LOCK:
+        _LLM_JOB_CALLS = 0
+
+
 # ----------------------- daily global pipeline -----------------------
 def run_daily(settings, db: Database, *, limit: int | None = None, dry_run: bool = False,
               notify_fn=None) -> dict:
     summary: Counter = Counter()
     warnings: list[str] = []
 
+    reset_llm_job_budget()
     leads = _call_collect(settings, db)
     summary["collected"] = len(leads)
     by_source = Counter(l.source for l in leads)

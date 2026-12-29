@@ -11,6 +11,7 @@ import re
 import json
 from datetime import datetime, timezone
 
+from .. import http
 from .base import fetch_json, fetch_text, fresh_lead, parse_iso_date, utc_now_iso, within_days
 from ..textutil import (
     canonical_company_domain, extract_emails, extract_outbound_domain,
@@ -737,8 +738,135 @@ def fetch_boards(cfg: dict, max_age_days: int | None = None, db=None) -> list:
         run("arbeitnow", lambda: fetch_arbeitnow(cfg.get("arbeitnow", {}).get("pages", 2), age))
     if cfg.get("himalayas", {}).get("enabled", True):
         run("himalayas", lambda: fetch_himalayas(cfg.get("himalayas", {}).get("params"), age))
+    if cfg.get("themuse", {}).get("enabled", False):
+        tmcfg = cfg.get("themuse", {})
+        run("themuse", lambda: fetch_themuse(
+            age, api_key=tmcfg.get("api_key", ""), pages=int(tmcfg.get("pages", 1) or 1),
+            url=tmcfg.get("url") or "https://www.themuse.com/api/public/jobs"))
+    if cfg.get("jooble", {}).get("enabled", False):
+        jbl = cfg.get("jooble", {})
+        run("jooble", lambda: fetch_jooble(
+            keywords=jbl.get("keywords", "intern software engineer"),
+            location=jbl.get("location", ""), max_age_days=age, db=db,
+            api_key=jbl.get("api_key", ""), domain=jbl.get("domain", ""),
+            daily_cap=int(jbl.get("daily_cap", _JOOBLE_DAILY_CAP) or _JOOBLE_DAILY_CAP)))
     if cfg.get("weworkremotely", {}).get("enabled", True):
         run("weworkremotely", lambda: fetch_weworkremotely(cfg.get("weworkremotely", {}), min(age, 45)))
     if cfg.get("hiredoor", {}).get("enabled", True):
         run("hiredoor", lambda: fetch_hiredoor(cfg.get("hiredoor", {}), age))
+    return out
+
+
+def fetch_themuse(max_age_days: int = 30, *, api_key: str = "", pages: int = 1,
+                  url: str = "https://www.themuse.com/api/public/jobs") -> list:
+    """The Muse public jobs API (keyless ~500 req/hr, 3,600/hr with THEMUSE_API_KEY).
+
+    20 jobs/page; api_key is passed ONLY when set. Attribution: jobs keep the Muse landing page URL.
+    """
+    key = (api_key or os.environ.get("THEMUSE_API_KEY", "") or "").strip()
+    pages = max(1, min(int(pages or 1), 3))
+    out = []
+    for page in range(1, pages + 1):
+        params = {"page": page, "descending": "true"}
+        if key:
+            params["api_key"] = key
+        data = fetch_json(url, params=params, timeout=30)
+        jobs = (data or {}).get("results", []) if isinstance(data, dict) else []
+        if not jobs:
+            break
+        for j in jobs:
+            title = str(j.get("name") or "")
+            if excluded_board_title(title):
+                continue
+            publication = str(j.get("publication_date") or "")
+            pub = parse_iso_date(publication)
+            if not within_days(pub, max_age_days):
+                continue
+            company = str(((j.get("company") or {}).get("name")) or "").strip()
+            locations = [str(l.get("name") or "") for l in (j.get("locations") or [])]
+            loc = ", ".join(l for l in locations if l)
+            refs = j.get("refs") or {}
+            listing_url = str(refs.get("landing_page") or refs.get("application") or "")
+            contents_html = str(j.get("contents") or "")
+            desc = strip_html(contents_html)
+            is_remote_job = any("remote" in l.lower() for l in locations)
+            stack_blob = f"{title} {desc}"
+            d = _company_domain("", contents_html, listing_url, desc)
+            out.append(fresh_lead(
+                company=company, domain=d, source="themuse",
+                source_url=listing_url, application_link=listing_url,
+                role=title,
+                raw_text=f"{title}. {desc} | Location: {loc} | Source: The Muse ({listing_url})"[:4000],
+                pub_date=pub, remote=is_remote_job,
+                intern=bool(re.search(r"intern", stack_blob, re.I)),
+            ))
+    return out
+
+
+_JOOBLE_DAILY_CAP = 100  # free tier: 100 requests/day, counter resets 00:00 UTC
+
+
+def fetch_jooble(keywords: str = "intern software engineer", location: str = "",
+                 max_age_days: int = 30, *, db=None, api_key: str = "", domain: str = "",
+                 url_template: str = "https://{domain}/api/{key}", daily_cap: int = _JOOBLE_DAILY_CAP) -> list:
+    """Jooble API (keyed; 100 requests/day, counter resets 00:00 UTC). Key lives in the URL path.
+
+    Skips cleanly when JOOBLE_API_KEY is blank. Keywords/location are plain text; no secrets logged.
+    """
+    key = (api_key or os.environ.get("JOOBLE_API_KEY", "") or "").strip()
+    dom = (domain or os.environ.get("JOOBLE_DOMAIN", "") or "").strip()
+    if not key:
+        return []
+    if not dom:
+        dom = "in.jooble.org"
+    url = url_template.format(domain=dom, key=key)
+    daily_key = f"jooble_calls_{datetime.now(timezone.utc).date().isoformat()}"
+    if db is not None:
+        try:
+            used = int(float(db.kv_get(daily_key, "0") or 0))
+        except (ValueError, TypeError):
+            used = 0
+        if used >= max(1, int(daily_cap or _JOOBLE_DAILY_CAP)):
+            log.info("jooble daily poll cap reached (%d/%d) — skipping until tomorrow (00:00 UTC)",
+                     used, daily_cap)
+            return []
+        db.kv_incr(daily_key, 1)
+    payload = {"keywords": keywords or "intern software engineer", "location": location or "",
+               "page": "1", "resultonpage": "30"}
+    try:
+        r = http.post(url, json=payload, timeout=30,
+                      headers={"Content-Type": "application/json"})
+    except Exception as e:  # noqa: BLE001
+        log.warning("jooble request failed: %s (skipping)", type(e).__name__)
+        return []
+    if getattr(r, "status_code", 0) != 200:
+        log.warning("jooble -> HTTP %s (skipping)", getattr(r, "status_code", "?"))
+        return []
+    try:
+        data = r.json()
+    except Exception:  # noqa: BLE001
+        return []
+    jobs = (data or {}).get("jobs", []) if isinstance(data, dict) else []
+    out = []
+    for j in jobs:
+        title = str(j.get("title") or "")
+        if excluded_board_title(title):
+            continue
+        publication = str(j.get("updated") or j.get("publication_date") or "")
+        pub = parse_iso_date(publication)
+        if pub and not within_days(pub, max_age_days):
+            continue
+        company = str(j.get("company") or "").strip()
+        snippet = strip_html(str(j.get("snippet") or ""))
+        listing_url = str(j.get("link") or "")
+        loc = str(j.get("location") or "")
+        is_remote_job = bool(re.search(r"remote", f"{title} {loc} {snippet}", re.I))
+        d = _company_domain("", snippet, listing_url, snippet)
+        out.append(fresh_lead(
+            company=company, domain=d, source="jooble",
+            source_url=listing_url, application_link=listing_url, role=title,
+            raw_text=f"{title}. {snippet} | Location: {loc} | Source: Jooble ({listing_url})"[:4000],
+            pub_date=pub, remote=is_remote_job,
+            intern=bool(re.search(r"intern", title, re.I)),
+        ))
     return out

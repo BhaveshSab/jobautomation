@@ -30,6 +30,7 @@ import threading
 import time
 
 from . import http
+from . import verifier_providers
 from .config import redact_secrets
 from .gemini import GeminiClient
 from .models import (
@@ -1620,14 +1621,15 @@ class TombaClient:
 
 # ------------------------- Reoon Email Verifier (fallback verifier #3) -------------------------
 def map_reoon_status(raw: str, *, mx_accepts_mail=None, is_role: bool = False,
-                     is_catch_all: bool = False, score=None) -> tuple[str, str]:
-    """Map a Reoon Power-Mode status to our normalized verify status + detail (no secrets).
+                     is_catch_all: bool = False, score=None, mode: str = "power") -> tuple[str, str]:
+    """Map a Reoon status to our normalized verify status + detail (no secrets).
 
     safe -> valid; invalid/disabled/disposable/inbox_full/spamtrap or mx_accepts_mail=false -> reject;
     catch_all -> catch_all; role_account -> skipped for named contacts (rejected); unknown -> inconclusive.
     """
     r = (raw or "").strip().lower().replace("-", "_").replace(" ", "_")
-    suffix = f" (power, score={score})" if score is not None else " (power)"
+    _mode = mode if mode in ("quick", "power") else "power"
+    suffix = f" ({_mode}, score={score})" if score is not None else f" ({_mode})"
     if mx_accepts_mail is False:
         return VERIFY_INVALID, f"reoon:{r or 'unknown'} mx_accepts_mail=false{suffix}"
     if r == "role_account" or is_role:
@@ -1644,9 +1646,9 @@ def map_reoon_status(raw: str, *, mx_accepts_mail=None, is_role: bool = False,
 
 
 class ReoonClient:
-    """Reoon Email Verifier fallback — ALWAYS Power Mode (never quick).
+    """Reoon Email Verifier fallback. Mode from REOON_MODE (default 'power'; 'quick' available).
 
-    GET https://emailverifier.reoon.com/api/v1/verify?email=&key=&mode=power
+    GET https://emailverifier.reoon.com/api/v1/verify?email=&key=&mode=power|quick
     - timeout clamped to >= 90s (Power Mode can exceed 1 minute); max 5 concurrent requests.
     - daily cap REOON_DAILY_CAP per IST day; credit charged ONLY when status != 'unknown'.
     - balance check once per run: remaining_daily_credits + remaining_instant_credits; both 0 -> skip Reoon.
@@ -1661,6 +1663,8 @@ class ReoonClient:
         self.key = getattr(settings, "reoon_api_key", "") or ""
         self.settings = settings
         self.db = db
+        mode = str(getattr(settings, "reoon_mode", "power") or "power").strip().lower()
+        self.mode = mode if mode in ("quick", "power") else "power"
         cap = getattr(settings, "reoon_daily_cap", 20)
         self.cap = max(0, int(cap if cap is not None else 20))
         self.timeout = max(90, int(getattr(settings, "reoon_timeout_seconds", 120) or 120))
@@ -1756,7 +1760,7 @@ class ReoonClient:
                 out["error"] = self.disabled_reason or "disabled"
                 self.last_error = out["error"]
                 return out
-        params = {"email": email, "key": self.key, "mode": "power"}  # ALWAYS Power Mode — never quick
+        params = {"email": email, "key": self.key, "mode": self.mode}
         try:
             with self._sem:
                 r = http.get(self.VERIFY_URL, params=params, timeout=self.timeout)
@@ -1816,7 +1820,8 @@ class ReoonClient:
         is_role = parse_bool(body.get("is_role_account")) is True
         is_catch = parse_bool(body.get("is_catch_all")) is True
         mapped, detail = map_reoon_status(raw, mx_accepts_mail=mx_ok, is_role=is_role,
-                                          is_catch_all=is_catch, score=body.get("overall_score"))
+                                          is_catch_all=is_catch, score=body.get("overall_score"),
+                                          mode=self.mode)
         out.update({"status": mapped, "raw_status": raw, "detail": detail, "error": ""})
         if raw != "unknown":
             if self.db.reoon_daily_used() < self.cap:
@@ -2649,9 +2654,24 @@ class Enricher:
         if rn is None:
             skip_reasons["reoon"] = self.reoon.skip_reason()
         hv = self.hunter.verify if self.hunter.available else None
+        # Part A providers: MyEmailVerifier / QuickEmailVerification / Verifalia (skip cleanly when blank)
+        mew_key = getattr(self.settings, "myemailverifier_api_key", "") or ""
+        qev_key = getattr(self.settings, "quickemailverification_api_key", "") or ""
+        ver_user = getattr(self.settings, "verifalia_user", "") or ""
+        ver_pass = getattr(self.settings, "verifalia_pass", "") or ""
+        mew = (lambda e: verifier_providers.myemailverifier_verify(e, mew_key, db=self.db)) if mew_key else None
+        if mew is None:
+            skip_reasons["myemailverifier"] = "no_key"
+        qev = (lambda e: verifier_providers.quickemailverification_verify(e, qev_key, db=self.db)) if qev_key else None
+        if qev is None:
+            skip_reasons["quickemailverification"] = "no_key"
+        verl = (lambda e: verifier_providers.verifalia_verify(e, ver_user, ver_pass, db=self.db)) if (ver_user and ver_pass) else None
+        if verl is None:
+            skip_reasons["verifalia"] = "no_key"
         return verify_email_detailed(
             email, self.settings, hunter_verifier=hv, prospeo_verifier=self.prospeo_verify,
             zerobounce_verifier=zb, salesql_verifier=sq, reoon_verifier=rn,
+            myemail_verifier=mew, qev_verifier=qev, verifalia_verifier=verl,
             attempt_sink=self._verifier_attempts, skip_reasons=skip_reasons)
 
     def _verify(self, email: str, use_hunter: bool = True) -> tuple[str, str]:

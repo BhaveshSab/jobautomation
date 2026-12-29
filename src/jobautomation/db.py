@@ -145,6 +145,72 @@ CREATE TABLE IF NOT EXISTS manual_jobs (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS referral_campaigns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  company_name TEXT NOT NULL DEFAULT '',
+  linkedin_company_slug TEXT NOT NULL DEFAULT '',
+  company_domain TEXT NOT NULL DEFAULT '',
+  role_title TEXT NOT NULL DEFAULT '',
+  job_id TEXT NOT NULL DEFAULT '',
+  job_url TEXT NOT NULL DEFAULT '',
+  jd_excerpt TEXT NOT NULL DEFAULT '',
+  pec_search_page INTEGER NOT NULL DEFAULT 1,
+  other_search_page INTEGER NOT NULL DEFAULT 1,
+  pass0_search_page INTEGER NOT NULL DEFAULT 1,
+  pec_exhausted INTEGER NOT NULL DEFAULT 0,
+  other_exhausted INTEGER NOT NULL DEFAULT 0,
+  pass0_exhausted INTEGER NOT NULL DEFAULT 0,
+  batch_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active',
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS referral_prospects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES referral_campaigns(id) ON DELETE CASCADE,
+  batch_number INTEGER NOT NULL DEFAULT 1,
+  full_name TEXT NOT NULL DEFAULT '',
+  linkedin_url TEXT NOT NULL DEFAULT '',
+  headline TEXT NOT NULL DEFAULT '',
+  current_title TEXT NOT NULL DEFAULT '',
+  school_raw TEXT NOT NULL DEFAULT '',
+  graduation_year TEXT NOT NULL DEFAULT '',
+  degree_level TEXT NOT NULL DEFAULT 'unknown',
+  is_pec_alumni INTEGER NOT NULL DEFAULT 0,
+  is_existing_connection INTEGER NOT NULL DEFAULT 0,
+  tier TEXT NOT NULL DEFAULT '3_peer',
+  priority_score INTEGER NOT NULL DEFAULT 0,
+  score_reason TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued',
+  connect_note_draft TEXT NOT NULL DEFAULT '',
+  email_lookup_status TEXT NOT NULL DEFAULT 'not_requested',
+  email TEXT NOT NULL DEFAULT '',
+  gmail_draft_id TEXT NOT NULL DEFAULT '',
+  dm_draft TEXT NOT NULL DEFAULT '',
+  followup_draft TEXT NOT NULL DEFAULT '',
+  dm_template_variant TEXT NOT NULL DEFAULT '',
+  dm_needs_human INTEGER NOT NULL DEFAULT 0,
+  has_existing_thread INTEGER NOT NULL DEFAULT 0,
+  prior_campaign_touch_at TEXT,
+  requested_at TEXT,
+  accepted_at TEXT,
+  dm_sent_at TEXT,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  UNIQUE(campaign_id, linkedin_url)
+);
+CREATE INDEX IF NOT EXISTS ix_referral_prospects_campaign ON referral_prospects(campaign_id, status);
+CREATE INDEX IF NOT EXISTS ix_referral_prospects_slug ON referral_prospects(linkedin_url);
+CREATE TABLE IF NOT EXISTS referral_action_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  prospect_id INTEGER,
+  campaign_id INTEGER,
+  action TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_referral_action_log_day ON referral_action_log(action, created_at);
 CREATE TABLE IF NOT EXISTS ats_discovered (
   ats TEXT NOT NULL,
   slug TEXT NOT NULL,
@@ -154,6 +220,19 @@ CREATE TABLE IF NOT EXISTS ats_discovered (
   discovered_at TEXT NOT NULL DEFAULT '',
   last_checked_at TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (ats, slug)
+);
+
+-- Breaker/health ledger for external providers (part of the spec's 401/402/403/429/504 handling).
+-- One row per provider (e.g. 'myemailverifier', 'jooble', 'hunter:key3'). Health survives restarts.
+CREATE TABLE IF NOT EXISTS provider_status (
+  provider TEXT PRIMARY KEY,
+  state TEXT NOT NULL DEFAULT 'ok',           -- ok | disabled | cooldown
+  cooldown_until TEXT NOT NULL DEFAULT '',    -- ISO-8601 UTC; '' = no active cooldown
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_status_code INTEGER,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_checked_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -290,6 +369,13 @@ class Database:
             import logging
             logging.getLogger("jobauto.db").warning(
                 "collapsed duplicate followups rows into UNIQUE(lead_id, stage)")
+
+        # Referral tables pre-date the last_error column on very early schemas —
+        # add it idempotently so resume_campaign/pause_campaign never hit OperationalError.
+        for _t, _c in (("referral_campaigns", "last_error"), ("referral_prospects", "last_error")):
+            existing = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({_t})").fetchall()}
+            if existing and _c not in existing:
+                self.conn.execute(f"ALTER TABLE {_t} ADD COLUMN {_c} TEXT NOT NULL DEFAULT ''")
 
         # Backfill denormalized columns on legacy rows without losing history
         rows = self.conn.execute(
@@ -686,6 +772,43 @@ class Database:
         row = self.conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
+    # ---------- provider_status (breaker ledger) ----------
+    def provider_status_get(self, provider: str) -> dict:
+        row = self.conn.execute(
+            "SELECT provider, state, cooldown_until, consecutive_failures, last_status_code, "
+            "last_error, last_checked_at, updated_at FROM provider_status WHERE provider = ?",
+            (provider,)).fetchone()
+        if not row:
+            return {"provider": provider, "state": "ok", "cooldown_until": "",
+                    "consecutive_failures": 0, "last_status_code": None,
+                    "last_error": "", "last_checked_at": "", "updated_at": ""}
+        return dict(row)
+
+    def provider_status_set(self, provider: str, *, state: str | None = None,
+                            cooldown_until: str | None = None,
+                            consecutive_failures: int | None = None,
+                            last_status_code: int | None = None,
+                            last_error: str | None = None,
+                            last_checked_at: str | None = None) -> None:
+        import datetime as _dt
+        now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+        cur = self.provider_status_get(provider)
+        self.conn.execute(
+            "INSERT INTO provider_status(provider, state, cooldown_until, consecutive_failures, "
+            "last_status_code, last_error, last_checked_at, updated_at) VALUES(?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(provider) DO UPDATE SET state=excluded.state, cooldown_until=excluded.cooldown_until, "
+            "consecutive_failures=excluded.consecutive_failures, last_status_code=excluded.last_status_code, "
+            "last_error=excluded.last_error, last_checked_at=excluded.last_checked_at, updated_at=excluded.updated_at",
+            (provider,
+             state if state is not None else cur["state"],
+             cooldown_until if cooldown_until is not None else cur["cooldown_until"],
+             int(consecutive_failures if consecutive_failures is not None else cur["consecutive_failures"]),
+             last_status_code if last_status_code is not None else cur["last_status_code"],
+             str((last_error if last_error is not None else cur["last_error"]) or "")[:300],
+             last_checked_at if last_checked_at is not None else now,
+             now))
+        self.conn.commit()
+
     def kv_set(self, key: str, value: str):
         self.conn.execute(
             "INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -894,3 +1017,173 @@ class Database:
             if em and "@" in em and not is_role_account(em):
                 n += 1
         return n
+
+
+# ---------- Referral finder helpers ----------
+def ref_create_campaign(db, *, company_name: str, role_title: str, job_url: str, job_id: str = "",
+                        company_domain: str = "", linkedin_company_slug: str = "",
+                        jd_excerpt: str = "") -> int:
+    cur = db.conn.execute(
+        "INSERT INTO referral_campaigns(company_name, linkedin_company_slug, company_domain, role_title,"
+        " job_id, job_url, jd_excerpt, status, created_at, updated_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (company_name, linkedin_company_slug, company_domain, role_title, job_id, job_url,
+         jd_excerpt[:6000], "active", utcnow(), utcnow()))
+    db.conn.commit()
+    return int(cur.lastrowid)
+
+
+def ref_get_campaign(db, campaign_id: int):
+    return db.conn.execute("SELECT * FROM referral_campaigns WHERE id=?", (int(campaign_id),)).fetchone()
+
+
+def ref_update_campaign(db, campaign_id: int, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    db.conn.execute(f"UPDATE referral_campaigns SET {cols}, updated_at=? WHERE id=?",
+                    (*fields.values(), utcnow(), int(campaign_id)))
+    db.conn.commit()
+
+
+def ref_campaigns(db, status: str | None = "active", limit: int = 10):
+    if status:
+        return db.conn.execute(
+            "SELECT * FROM referral_campaigns WHERE status=? ORDER BY id DESC LIMIT ?",
+            (status, int(limit))).fetchall()
+    return db.conn.execute("SELECT * FROM referral_campaigns ORDER BY id DESC LIMIT ?",
+                           (int(limit),)).fetchall()
+
+
+def ref_normalize_slug(url_or_slug: str) -> str:
+    """Normalize any linkedin url/slug to a bare /in/<slug> (lowercase)."""
+    import re as _re
+    s = (url_or_slug or "").strip().lower()
+    m = _re.search(r"/in/([a-z0-9\-%]+)", s)
+    slug = (m.group(1) if m else s.strip("/").split("/")[-1]).rstrip("/").split("?")[0].split("#")[0]
+    return f"/in/{slug}" if slug else ""
+
+
+def ref_seen_slugs(db, campaign_id: int) -> set[str]:
+    rows = db.conn.execute(
+        "SELECT linkedin_url FROM referral_prospects WHERE campaign_id=?", (int(campaign_id),)).fetchall()
+    return {ref_normalize_slug(r["linkedin_url"]) for r in rows if r["linkedin_url"]}
+
+
+def ref_insert_prospect(db, campaign_id: int, **fields) -> int | None:
+    """Insert a prospect; returns new id, or None when it already exists in this campaign."""
+    url = ref_normalize_slug(fields.get("linkedin_url", ""))
+    if not url:
+        return None
+    cols = {k: v for k, v in fields.items() if k not in ("linkedin_url",)}
+    cols["linkedin_url"] = url
+    keys = list(cols)
+    placeholders = ",".join("?" for _ in keys)
+    try:
+        cur = db.conn.execute(
+            f"INSERT INTO referral_prospects(campaign_id, {', '.join(keys)}, created_at, updated_at)"
+            f" VALUES (?, {placeholders}, ?, ?)",
+            (int(campaign_id), *cols.values(), utcnow(), utcnow()))
+        db.conn.commit()
+        return int(cur.lastrowid)
+    except Exception:
+        db.conn.commit()
+        return None
+
+
+def ref_update_prospect(db, prospect_id: int, **fields) -> None:
+    if not fields:
+        return
+    cols = ", ".join(f"{k}=?" for k in fields)
+    db.conn.execute(f"UPDATE referral_prospects SET {cols}, updated_at=? WHERE id=?",
+                    (*fields.values(), utcnow(), int(prospect_id)))
+    db.conn.commit()
+
+
+def ref_prospect(db, prospect_id: int):
+    return db.conn.execute("SELECT * FROM referral_prospects WHERE id=?", (int(prospect_id),)).fetchone()
+
+
+def ref_prospects(db, campaign_id: int, *, statuses: list[str] | None = None, limit: int | None = None,
+                  order_sql: str = "ORDER BY tier ASC, priority_score DESC, id ASC"):
+    sql = "SELECT * FROM referral_prospects WHERE campaign_id=?"
+    args: list = [int(campaign_id)]
+    if statuses:
+        sql += " AND status IN (" + ",".join("?" for _ in statuses) + ")"
+        args += list(statuses)
+    sql += f" {order_sql}"
+    if limit:
+        sql += " LIMIT ?"
+        args.append(int(limit))
+    return db.conn.execute(sql, args).fetchall()
+
+
+def ref_prospects_all_campaigns(db, *, statuses: list[str] | None = None):
+    sql = "SELECT * FROM referral_prospects"
+    args: list = []
+    if statuses:
+        sql += " WHERE status IN (" + ",".join("?" for _ in statuses) + ")"
+        args += list(statuses)
+    return db.conn.execute(sql, args).fetchall()
+
+
+def ref_log_action(db, action: str, *, prospect_id: int | None = None, campaign_id: int | None = None) -> None:
+    try:
+        db.conn.execute(
+            "INSERT INTO referral_action_log(prospect_id, campaign_id, action, created_at) VALUES (?,?,?,?)",
+            (prospect_id, campaign_id, action[:40], utcnow()))
+        db.conn.commit()
+    except Exception:
+        try:
+            db.conn.commit()
+        except Exception:
+            pass
+
+
+def ref_daily_connect_count(db, ist_date: str | None = None) -> int:
+    """Mark-sent connection requests today (Asia/Kolkata) across ALL campaigns."""
+    day = ist_date or ist_today()
+    rows = db.conn.execute(
+        "SELECT created_at FROM referral_action_log WHERE action='mark_sent'").fetchall()
+    count = 0
+    for r in rows:
+        try:
+            from datetime import timezone as _tz, timedelta as _td
+            dt = _parse_dt(r["created_at"])
+            if dt is None:
+                continue
+            local = dt.astimezone(IST)
+            if local.strftime("%Y-%m-%d") == day:
+                count += 1
+        except Exception:
+            continue
+    return count
+
+
+def ref_prior_touch(db, slug: str, days: int = 60):
+    """Cross-campaign: the most recent DM/email/referral touch for a slug within `days`."""
+    slug = ref_normalize_slug(slug)
+    if not slug:
+        return None
+    rows = db.conn.execute(
+        "SELECT p.id, p.campaign_id, p.status, p.dm_sent_at, p.accepted_at, p.updated_at,"
+        "       MAX(COALESCE(p.dm_sent_at, p.accepted_at, p.updated_at)) AS touched"
+        " FROM referral_prospects p WHERE p.linkedin_url=?"
+        "   AND p.status IN ('dm_sent','replied','referred','followup_drafted')"
+        " GROUP BY p.id ORDER BY touched DESC", (slug,)).fetchall()
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    now = _dt.now(_tz.utc)
+    for r in rows:
+        touched = _parse_dt(r["touched"])
+        if touched and (now - touched) <= _td(days=days):
+            return r
+    return None
+
+
+def ref_funnel(db, campaign_id: int | None = None) -> dict:
+    sql = ("SELECT status, COUNT(*) AS n FROM referral_prospects"
+           + (" WHERE campaign_id=? GROUP BY status" if campaign_id else " GROUP BY status"))
+    rows = db.conn.execute(sql, ((int(campaign_id),) if campaign_id else ())).fetchall()
+    funnel = {r["status"]: int(r["n"]) for r in rows}
+    funnel["total"] = sum(funnel.values())
+    return funnel

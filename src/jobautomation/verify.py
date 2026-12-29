@@ -139,10 +139,17 @@ def _map_hunter_status(status: str | None) -> tuple[str, str] | None:
 
 
 def verifier_order(settings) -> list[str]:
-    """Configured verifier waterfall order (default zerobounce -> salesql_verify -> reoon)."""
-    raw = getattr(settings, "verifier_waterfall_order", "") or "zerobounce,salesql_verify,reoon"
-    default = ("zerobounce", "salesql_verify", "reoon")
-    aliases = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify", "zb": "zerobounce"}
+    """Configured verifier waterfall order.
+
+    New Part A spec default: local MX fail-fast happens before this list (see verify_email_detailed);
+    then MyEmailVerifier -> QuickEmailVerification -> ZeroBounce -> SalesQL verify -> Reoon -> Verifalia.
+    An explicit VERIFIER_WATERFALL_ORDER env var still overrides completely.
+    """
+    default = ("myemailverifier", "quickemailverification", "zerobounce", "salesql_verify", "reoon", "verifalia")
+    raw = getattr(settings, "verifier_waterfall_order", "") or ",".join(default)
+    aliases = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify", "zb": "zerobounce",
+               "qev": "quickemailverification", "quickemail": "quickemailverification",
+               "mew": "myemailverifier", "myemail_verifier": "myemailverifier"}
     out: list[str] = []
     for part in str(raw).split(","):
         name = part.strip().lower().replace("-", "_")
@@ -189,6 +196,7 @@ def _parse_modern_verdict(res) -> tuple[str, str, str, str]:
 
 def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo_verifier=None,
                           zerobounce_verifier=None, salesql_verifier=None, reoon_verifier=None,
+                          myemail_verifier=None, qev_verifier=None, verifalia_verifier=None,
                           attempt_sink: list | None = None,
                           skip_reasons: dict | None = None) -> tuple[str, str, str]:
     """Returns (verify_status, detail, email_verifier_label).
@@ -196,7 +204,9 @@ def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo
     Order (strict fail-through, isolated try/except per provider):
       1. syntax + disposable (free)
       2. configured verifier waterfall (default):
-         ZeroBounce `/v2/validate` -> SalesQL MCP `verify_email` -> Reoon Email Verifier (Power Mode).
+         local MX fail-fast -> MyEmailVerifier validate_single -> QuickEmailVerification /v1/verify
+         -> ZeroBounce `/v2/validate` -> SalesQL MCP `verify_email` -> Reoon Email Verifier (Power Mode)
+         -> Verifalia Standard (Basic Auth).
          `valid`/`safe` stops immediately; definitive bad (invalid/spamtrap/...) stops immediately;
          `catch_all` marks and stops; `unknown`/missing/error falls through to the next verifier.
       3. Legacy tail when all configured verifiers are inconclusive/unavailable:
@@ -207,6 +217,15 @@ def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo
         return VERIFY_INVALID, "syntax error", "none"
     if disposable(email):
         return VERIFY_INVALID, "disposable domain", "none"
+    # --- Part A local pre-checks: DNS MX fail-fast BEFORE any paid provider call ---
+    if getattr(settings, "precheck_mx_fail_fast", True):
+        try:
+            mx_fast = has_mx(email)
+        except Exception:  # noqa: BLE001
+            mx_fast = True  # resolver failure must not hard-block; paid verifiers still fall through
+        if not mx_fast:
+            _note_attempt(attempt_sink, "mx_precheck", "rejected", "no_mx")
+            return VERIFY_INVALID, "no MX/A record for domain", "mx_only"
     skip_reasons = skip_reasons or {}
 
     for provider in verifier_order(settings):
@@ -256,6 +275,32 @@ def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo
                 _note_attempt(attempt_sink, "zerobounce", "error", "unparseable")
             else:
                 _note_attempt(attempt_sink, "zerobounce", "error", "no_result")
+            continue
+
+        if provider in ("myemailverifier", "quickemailverification", "verifalia"):
+            verify_fn = {"myemailverifier": myemail_verifier, "quickemailverification": qev_verifier,
+                         "verifalia": verifalia_verifier}[provider]
+            if verify_fn is None:
+                reason = skip_reasons.get(provider, "no_key")
+                if reason not in ("no_key", ""):
+                    _note_attempt(attempt_sink, provider, "skipped", reason)
+                continue
+            try:
+                res = verify_fn(email)
+            except Exception as e:  # noqa: BLE001
+                log.info("%s verifier raised %s — falling through", provider, type(e).__name__)
+                res = None
+            st, detail, raw, err = _parse_modern_verdict(res)
+            if st == VERIFY_VALID:
+                _note_attempt(attempt_sink, provider, "accepted", raw or "valid")
+                return VERIFY_VALID, detail or f"{provider}:{raw or 'valid'}", provider
+            if st == VERIFY_CATCH_ALL:
+                _note_attempt(attempt_sink, provider, "catch_all", raw or "catch_all")
+                return VERIFY_CATCH_ALL, detail or f"{provider}:{raw or 'catch_all'}", provider
+            if st not in (VERIFY_UNKNOWN, "", VERIFY_MX_OK) and st != "role_account":
+                _note_attempt(attempt_sink, provider, "rejected", raw or st)
+                return st, detail or f"{provider}:{raw or st}", provider
+            _note_attempt(attempt_sink, provider, "error" if err else "unknown", err or raw or "unknown")
             continue
 
         if provider == "salesql_verify":
@@ -354,12 +399,15 @@ def verify_email_detailed(email: str, settings, *, hunter_verifier=None, prospeo
 
 
 def verify_email(email: str, settings, hunter_verifier=None, prospeo_verifier=None,
-                 zerobounce_verifier=None, salesql_verifier=None, reoon_verifier=None) -> tuple[str, str]:
+                 zerobounce_verifier=None, salesql_verifier=None, reoon_verifier=None,
+                 myemail_verifier=None, qev_verifier=None, verifalia_verifier=None) -> tuple[str, str]:
     """Backward-compatible 2-tuple wrapper around verify_email_detailed."""
     st, detail, _ = verify_email_detailed(
         email, settings, hunter_verifier=hunter_verifier,
         prospeo_verifier=prospeo_verifier, zerobounce_verifier=zerobounce_verifier,
-        salesql_verifier=salesql_verifier, reoon_verifier=reoon_verifier)
+        salesql_verifier=salesql_verifier, reoon_verifier=reoon_verifier,
+        myemail_verifier=myemail_verifier, qev_verifier=qev_verifier,
+        verifalia_verifier=verifalia_verifier)
     return st, detail
 
 
