@@ -74,8 +74,8 @@ boards:
   remotive:
     enabled: true
     url: https://remotive.com/api/remote-jobs
-    # Remotive free API is delayed 24h, >2 req/min is blocked -> <=4 calls/day persisted ledger + interval guard.
-    max_daily_calls: 4
+    # Remotive free API is delayed 24h, >2 req/min is blocked -> <=2 calls/day persisted ledger + interval guard.
+    max_daily_calls: 2
     min_interval_seconds: 31
     params: { search: "intern", limit: 50 }
   himalayas:
@@ -93,6 +93,23 @@ boards:
       sort: "recent"
       limit: 20
       max_pages: 2
+  themuse:
+    enabled: true
+    # Keyless public API (~500 req/hr keyless, 3,600/hr with THEMUSE_API_KEY). 20 jobs/page.
+    # api_key is passed ONLY when THEMUSE_API_KEY is set in .env. Keep pages <= 3 (token safety).
+    url: https://www.themuse.com/api/public/jobs
+    api_key: ""
+    pages: 1
+  jooble:
+    enabled: true
+    # Optional, keyed. 100 requests/day max (counter resets 00:00 UTC, persisted in SQLite kv).
+    # Key NEVER in logs (path-auth URL is masked). Blank JOOBLE_API_KEY = fetch_jooble returns [] cleanly.
+    # JOOBLE_DOMAIN example: in.jooble.org
+    keywords: "intern software engineer"
+    location: ""
+    api_key: ""
+    domain: ""
+    daily_cap: 100
   jobicy:
     enabled: true
     url: https://jobicy.com/api/v2/remote-jobs
@@ -215,3 +232,18 @@ gmail_alerts:
 prepnplaced_reminder: true   # weekly manual-check reminder row in manual_jobs (no public API/RSS)
 rightfit_reminder: true      # weekly MANUAL proof-of-work channel reminder (never automated/cold-emailed)
 peakxv_reminder: true        # weekly bookmark check: careers.peakxv.com (Consider board, no scraper)
+  # JSearch (OpenWeb Ninja) — SNIPER ONLY: onsite Summer-2027 MNC intern roles, <=6 req/day, <=200 req/month.
+  # Requires OPENWEBNINJA_JSEARCH_KEY in .env (blank = source skipped cleanly). NOT a general board.
+  jsearch_sniper:
+    enabled: false          # enable only with the key set; every auto-run spends from your monthly quota
+    query: "software engineer intern"
+    country: "in"
+    language: "en"
+    date_posted: "month"    # month|week|3days|today (keep "month" — sniper wants the freshest MNC cohort)
+    employment_types: "INTERN"
+    work_from_home: false   # onsite ONLY per the sniper contract
+    daily_cap: 6
+    monthly_cap: 200
+    # MNC employer allowlist (regex, case-insensitive). Override to taste.
+    mnc_regex: "tata|infosys|wipro|tech mahindra|hcl|accenture|capgemini|cognizant|l ?& ?t|\bl&t\b|ibm|oracle|sap|samsung|qualcomm|intel|microsoft|google|amazon|adobe|cisco|nvidia|honeywell|bosch|siemens|philips|deloitte|jpmorgan|goldman|american express|amex|atlassian|salesforce|schneider|abb|cisco\b|ge|general electric|reliance|mahindra|adani"
+    max_results: 10

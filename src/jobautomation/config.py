@@ -103,9 +103,15 @@ def redact_secrets(text: str) -> str:
 
 
 FINDER_ORDER_DEFAULT = ("hunter", "datagma", "snov", "tomba", "salesql")
-VERIFIER_ORDER_DEFAULT = ("zerobounce", "salesql_verify", "reoon")
+# New Part A spec order (active providers first): MyEmailVerifier -> QuickEmailVerification ->
+# ZeroBounce(disabled by default) -> SalesQL verify -> Reoon -> Verifalia.
+VERIFIER_ORDER_DEFAULT = ("myemailverifier", "quickemailverification", "zerobounce",
+                          "salesql_verify", "reoon", "verifalia")
 _FINDER_ORDER_ALIASES = {"salesql_mcp": "salesql", "salesql_verify": "salesql"}
-_VERIFIER_ORDER_ALIASES = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify", "zb": "zerobounce"}
+_VERIFIER_ORDER_ALIASES = {"salesql": "salesql_verify", "salesql_verify_email": "salesql_verify",
+                           "zb": "zerobounce", "qev": "quickemailverification",
+                           "quickemail": "quickemailverification", "mew": "myemailverifier",
+                           "myemail_verifier": "myemailverifier"}
 
 
 def parse_provider_order(raw: str, default: tuple[str, ...], aliases: dict | None = None) -> list[str]:
@@ -196,7 +202,10 @@ class Settings:
     # DeepSeek is ALWAYS tried last, only when every other provider gives no response.
     deepseek_api_key: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_API_KEY", "").strip())
     deepseek_base_url: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com/chat/completions").strip() or "https://api.deepseek.com/chat/completions")
-    deepseek_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat")
+    # DeepSeek's official API: deepseek-chat/deepseek-reasoner were retired 2026-07-24. The drop-in replacement is
+    # deepseek-flash (DeepSeek-V4.1-Flash); thinking defaults ON there, so short drafts must opt out explicitly
+    # (see gemini.py thinking: {type: disabled}, env DEEPSEEK_DISABLE_THINKING=0 to restore thinking).
+    deepseek_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL", "deepseek-flash").strip() or "deepseek-flash")
     deepseek_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_MODEL_FALLBACKS", "").strip())
     deepseek_draft_model: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL", "").strip())
     deepseek_draft_model_fallbacks: str = field(default_factory=lambda: os.environ.get("DEEPSEEK_DRAFT_MODEL_FALLBACKS", "").strip())
@@ -244,6 +253,28 @@ class Settings:
     reoon_daily_cap: int = field(default_factory=lambda: _int("REOON_DAILY_CAP", 20))
     reoon_timeout_seconds: int = field(default_factory=lambda: max(90, _int("REOON_TIMEOUT_SECONDS", 120)))
     reoon_concurrency: int = field(default_factory=lambda: max(1, min(5, _int("REOON_CONCURRENCY", 5))))
+    # Reoon verify mode (Part A spec: Quick is cheaper but the other AI ships Power by default;
+    # user sign-off kept Power as default). Set REOON_MODE=quick to opt into Quick Mode.
+    reoon_mode: str = field(default_factory=lambda: os.environ.get("REOON_MODE", "power").strip().lower() or "power")
+    # Local DNS MX fail-fast BEFORE any paid provider call (Part A local pre-check).
+    precheck_mx_fail_fast: bool = field(default_factory=lambda: _bool("PRECHECK_MX_FAIL_FAST", True))
+    # Cap on jobs fed to the LLM classifier per run (token safety).
+    max_llm_jobs_per_run: int = field(default_factory=lambda: max(1, _int("MAX_LLM_JOBS_PER_RUN", 30)))
+    # --- New optional providers (Part A) — all skip cleanly when blank ---
+    myemailverifier_api_key: str = field(default_factory=lambda: os.environ.get("MYEMAILVERIFIER_API_KEY", "").strip())
+    quickemailverification_api_key: str = field(default_factory=lambda: os.environ.get("QUICKEMAILVERIFICATION_API_KEY", "").strip())
+    verifalia_user: str = field(default_factory=lambda: os.environ.get("VERIFALIA_USER", "").strip())
+    verifalia_pass: str = field(default_factory=lambda: os.environ.get("VERIFALIA_PASS", "").strip())
+    themuse_api_key: str = field(default_factory=lambda: os.environ.get("THEMUSE_API_KEY", "").strip())
+    jooble_api_key: str = field(default_factory=lambda: os.environ.get("JOOBLE_API_KEY", "").strip())
+    jooble_domain: str = field(default_factory=lambda: os.environ.get("JOOBLE_DOMAIN", "").strip())
+    fullenrich_api_key: str = field(default_factory=lambda: os.environ.get("FULLENRICH_API_KEY", "").strip())
+    databar_api_key: str = field(default_factory=lambda: os.environ.get("DATABAR_API_KEY", "").strip())
+    hirebase_api_key: str = field(default_factory=lambda: os.environ.get("HIREBASE_API_KEY", "").strip())
+    databar_waterfall_id: str = field(default_factory=lambda: os.environ.get("DATABAR_WATERFALL_ID", "").strip())
+    databar_enrichment_ids: str = field(default_factory=lambda: os.environ.get("DATABAR_ENRICHMENT_IDS", "").strip())
+    databar_email_verifier: str = field(default_factory=lambda: os.environ.get("DATABAR_EMAIL_VERIFIER", "").strip())
+    openwebninja_jsearch_key: str = field(default_factory=lambda: os.environ.get("OPENWEBNINJA_JSEARCH_KEY", "").strip())
     # Strict fail-through waterfall order overrides (comma-separated provider names).
     finder_waterfall_order: str = field(default_factory=lambda: os.environ.get("FINDER_WATERFALL_ORDER", ",".join(FINDER_ORDER_DEFAULT)).strip())
     verifier_waterfall_order: str = field(default_factory=lambda: os.environ.get("VERIFIER_WATERFALL_ORDER", ",".join(VERIFIER_ORDER_DEFAULT)).strip())

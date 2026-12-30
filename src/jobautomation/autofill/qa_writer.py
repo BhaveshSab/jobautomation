@@ -763,6 +763,26 @@ def load_facts(profile: dict) -> Facts:
     return facts
 
 
+def facts_allow_urls(facts: Facts, urls: list[str]) -> Facts:
+    """Return a shallow copy of facts with the given user-provided URLs allowlisted.
+
+    Referral DMs/emails legitimately quote the posting URL the user asked about;
+    that URL is context (like jd_excerpt), not a fabricated claim, so it must not
+    trip the unverified-URL gate.
+    """
+    if not urls:
+        return facts
+    import copy
+    out = copy.copy(facts)
+    verified = dict(facts.verified_urls or {})
+    for raw in urls:
+        key = _norm_url(raw)
+        if key and key not in verified:
+            verified[key] = {"kind": "context", "project": "", "requires_login": False, "raw": (raw or "").strip()}
+    out.verified_urls = verified
+    return out
+
+
 # ---------------------------------------------------------------------------
 # length tiers
 # ---------------------------------------------------------------------------
@@ -930,6 +950,8 @@ NEW_SHARED_CODES = {
     "NEEDS_HUMAN_REVIEW", "MISSING_RESUME_OFFER", "ORPHAN_ORDINAL_LABEL",
     "OPENER_METRIC_BLEED", "MISSING_PROJECT_REPO_URL", "REPEATED_SENTENCE_STEM",
     "DUPLICATE_WORD_GUARD", "INTERNAL_PROJECT_IN_SUBJECT",
+    "EMAIL_NAME_MISMATCH", "ROLE_KEYWORD_MISMATCH", "TERRAFORM_BACKUP",
+    "AVAILABILITY_REMOTE_ONSITE_MISMATCH",
 }
 
 
@@ -1229,7 +1251,7 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                     email_meta: dict | None = None, role_match: dict | None = None,
                     docs: dict | None = None, attach_resume: bool | None = None,
                     company_text: str = "", subject: str = "",
-                    answers_map: dict | None = None) -> list[LintError]:
+                    answers_map: dict | None = None, recipient_email: str | None = None) -> list[LintError]:
     """Stage B — strict linter. Every rule returns a structured LintError."""
     t = text or ""
     errs: list[LintError] = []
@@ -1607,7 +1629,7 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                     add("MISSING_PROJECT_REPO_URL", "hard", (0, len(t)),
                         f"{pname} is named but its exact repo URL {gh} is missing from the draft — "
                         f"add {pname}: {gh}")
-        role_title = str((email_meta or {}).get("role_title") or "")
+        role_title = str((email_meta or {}).get("role_title") or job_title or "")
         role_is_placeholder = bool(re.search(r"\((?:post|role|job|linkedin)\)\s*$", role_title, re.I)
                                     or re.search(r"hiring now|cold internship pitch|remote internship \(post\)",
                                                  role_title, re.I))
@@ -1656,6 +1678,48 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                             f"opener uses your own project metric {nm.group(0)!r} without naming your project — "
                             "never attribute proof-bank numbers to the company's research; keep them in project lines")
                         break
+            # hard: the greeting must address the actual recipient (never Hi <name> on a foreign local-part)
+            rec_em = str(recipient_email or (email_meta or {}).get("recipient_email") or "").strip().lower()
+            # role inboxes (careers@, hr@, jobs@, ...) have no person — a first name can never be "mismatched"
+            if "@" in rec_em and not is_role_inbox(rec_em):
+                local = rec_em.split("@", 1)[0]
+                m_g = re.match(r"^\s*(?:hi|hello|dear|hey)\s+([A-Za-z][A-Za-z'\-]{1,30})\b", body_lines[0], re.I) if body_lines else None
+                if m_g:
+                    name = m_g.group(1).lower()
+                    local_tokens = [tok for tok in re.split(r"[._\-+0-9]+", local) if len(tok) >= 3]
+                    if local_tokens and not any(name.startswith(tok) or tok.startswith(name) for tok in local_tokens):
+                        add("EMAIL_NAME_MISMATCH", "hard", (0, m_g.end()),
+                            f"greeting addresses {m_g.group(1)!r} but the recipient email local-part is {local!r} — "
+                            "do not send a note addressed to the wrong person")
+            # hard: do not sell yourself as a different role-family than the target role
+            role_family = _role_family(role_title)
+            if role_family:
+                other = _first_other_role_family(t, role_family)
+                if other:
+                    fam_alt = _FAMILY_RX.get(other, re.compile(r"(?!x)x"))
+                    fm = fam_alt.search(t)
+                    if fm:
+                        add("ROLE_KEYWORD_MISMATCH", "hard", fm.span(),
+                            f"draft reads as a {other} pitch but the target role is {role_title!r} — "
+                            "swap the mismatched role keywords for the actual role")
+            # style: banned fluff phrase
+            m_tf = re.search(r"\bterraform\s+backups?\b", t, re.I)
+            if m_tf:
+                add("TERRAFORM_BACKUP", "style", m_tf.span(),
+                    "'Terraform backup(s)' is fluff — name the mechanism (state backends, versioned restore drills, "
+                    "the verified 14 s row-verified S3 restore)")
+            # warn: body claims remote availability but the JD says the role is strictly onsite/in-office
+            jd_txt = f"{jd_excerpt}\n{company_text}"
+            body_remote = re.search(r"\bremote(?:ly|\s+intern|\s+role|\s+work)?\b", t, re.I)
+            jd_onsite_hard = re.search(
+                r"(?:100%|fully|strictly|only)\s*on[- ]?site|on[- ]?site\s+only|no\s+remote|in[- ]?office\s+(?:full[- ]?time|only|5\s*days)|must\s+(?:be\s+)?(?:based|located|work|present)\s+(?:in|at|from)\b",
+                jd_txt, re.I)
+            # an affirmative remote offer in the JD (remote-friendly / work remote), not a negation ("no remote")
+            jd_remote_ok = re.search(r"(?<!no\s)(?<!not\s)(?<!non-)(?<!without\s)\bremote\b", jd_txt, re.I)
+            if body_remote and jd_onsite_hard and not jd_remote_ok:
+                add("AVAILABILITY_REMOTE_ONSITE_MISMATCH", "warn", body_remote.span(),
+                    "body claims remote availability but the posting reads strictly onsite/in-office — switch this "
+                    "to the onsite-Summer-2027 intro instead of a remote one")
             # hard: consecutive sentences must not start with the same 3+ words; no adjacent root repeats
             sent_list = [s.strip() for s in _sentences(t) if s.strip()]
             prev_words: list[str] = []
@@ -1938,7 +2002,7 @@ def audit_text(text: str, *, facts: Facts, mode: str = "fill", jd_excerpt: str =
                sub_questions: list | None = None, email_meta: dict | None = None,
                role_match: dict | None = None, docs: dict | None = None,
                company_text: str = "", subject: str = "", attach_resume: bool | None = None,
-               answers_map: dict | None = None) -> AuditResult:
+               answers_map: dict | None = None, recipient_email: str | None = None) -> AuditResult:
     """Single shared deterministic audit used by the email drafter and the /fill writer."""
     subqs = [s for s in (sub_questions or []) if isinstance(s, dict) and s.get("id")]
     cov = (question_parser.check_subquestion_coverage(text, subqs, answers_map=answers_map) if subqs
@@ -1949,7 +2013,8 @@ def audit_text(text: str, *, facts: Facts, mode: str = "fill", jd_excerpt: str =
         text, facts=facts, jd_excerpt=jd_excerpt, tier=tier, ctx=ctx, question=question,
         job_title=job_title, maxlength=maxlength, mode=mode, sub_questions=subqs, coverage=cov,
         email_meta=email_meta, role_match=role_match, docs=docs, attach_resume=attach_resume,
-        company_text=company_text, subject=subject, answers_map=answers_map)
+        company_text=company_text, subject=subject, answers_map=answers_map,
+        recipient_email=recipient_email)
     return AuditResult(mode=mode, errors=errs, coverage=cov)
 
 

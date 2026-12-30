@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__
 from .config import load_settings
 from .db import Database
+from .referrals import cli_impl as _ref
 
 
 def _db(settings) -> Database:
@@ -989,6 +990,46 @@ def cmd_stats(args):
     return 0
 
 
+def cmd_refer(args):
+    return _ref.cmd_refer(args)
+
+
+def cmd_ref_more(args):
+    return _ref.cmd_ref_more(args)
+
+
+def cmd_ref_queue(args):
+    return _ref.cmd_ref_queue(args)
+
+
+def cmd_ref_email(args):
+    return _ref.cmd_ref_email(args)
+
+
+def cmd_ref_sync(args):
+    return _ref.cmd_ref_sync(args)
+
+
+def cmd_ref_review(args):
+    return _ref.cmd_ref_review(args)
+
+
+def cmd_ref_mark(args):
+    return _ref.cmd_ref_mark(args)
+
+
+def cmd_ref_status(args):
+    return _ref.cmd_ref_status(args)
+
+
+def cmd_ref_resume(args):
+    return _ref.cmd_ref_resume(args)
+
+
+def cmd_ref_import(args):
+    return _ref.cmd_ref_import(args)
+
+
 def cmd_doctor(args):
     import os
     from .config import REPO_ROOT
@@ -1281,6 +1322,27 @@ def cmd_doctor(args):
             print("       browser-use fallback: disabled (default; enable with AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true only if you know you need it)")
     except Exception as e:  # noqa: BLE001
         print(f"  [!] autofill doctor checks could not run: {e}")
+
+    # Referral finder — informational only, never flips doctor's exit code
+    try:
+        from .referrals.env import ReferralConfig
+        rcfg = ReferralConfig.from_env()
+        print("\n  Referral finder (hard no-auto-send — connect / DM / email are assist-only):")
+        print(f"       REFERRAL_ENABLED={int(rcfg.enabled)} | queue_size={rcfg.queue_size} | daily_connect_cap={rcfg.daily_connect_cap} (IST) | max_search_pages={rcfg.max_search_pages}/call | note_mode={rcfg.note_mode} | review_port={rcfg.review_port}")
+        print(f"       browser profile: {rcfg.profile_dir} (visible Chrome, never headless; login is always manual)")
+        try:
+            p3 = load_profile()
+            ref = p3.get("referrals") or {}
+            schools = ref.get("primary_alumni_schools") or []
+            check("profile.yaml referrals.primary_alumni_schools set", bool(schools),
+                  "add referrals.primary_alumni_schools (PEC / PEC Chandigarh / PEC University of Technology)",
+                  required=False)
+        except Exception as e:  # noqa: BLE001
+            print(f"  [!] referrals profile check skipped: {e}")
+        print("       commands: refer | ref-more | ref-queue | ref-email | ref-sync | ref-review | ref-mark | ref-status | ref-import | ref-resume")
+        print(f"       dashboard: `jobauto ref-review` -> http://127.0.0.1:{rcfg.review_port}/dm-review (loopback only)")
+    except Exception as e:  # noqa: BLE001
+        print(f"  [!] referrals doctor checks could not run: {e}")
 
     print(f"\nsend mode: {settings.send_mode} (approve → Gmail draft by default; SEND_MODE=send sends directly on your tap).")
     print(f"Repository root: {REPO_ROOT}")
@@ -1601,6 +1663,59 @@ def main(argv=None):
 
     p = sub.add_parser("stats", help="counts, daily caps, Hunter credit usage")
     p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("refer", help="LinkedIn referral finder: parse a job URL, fast-track 1st-degree connections, queue PEC-first prospects (assist-only)")
+    p.add_argument("url", help="job posting URL (Workday/Greenhouse/Lever/Ashby/SmartRecruiters/Google Careers/…)")
+    p.add_argument("--company", default="", help="override company name (used when the URL can't be parsed)")
+    p.add_argument("--role", default="", help="override role title")
+    p.add_argument("--job-id", dest="job_id", default="", help="override job id")
+    p.add_argument("--jd", default="", help="paste the JD excerpt inline")
+    p.add_argument("--jd-file", dest="jd_file", default="", help="path to a JD text file (better DM proof-line matching)")
+    p.set_defaults(func=cmd_refer)
+
+    p = sub.add_parser("ref-more", help="Get Next 25: resume the ranked search and queue the next batch (PEC first)")
+    p.add_argument("--campaign", type=int, default=None, help="campaign id (default: latest active)")
+    p.set_defaults(func=cmd_ref_more)
+
+    p = sub.add_parser("ref-queue", help="show the current referral queue (PEC-first) + fast-tracked 1st-degree drafts")
+    p.add_argument("--campaign", type=int, default=None)
+    p.add_argument("--all", action="store_true", help="show ALL queued rows, not just the latest batch")
+    p.set_defaults(func=cmd_ref_queue)
+
+    p = sub.add_parser("ref-email", help="on-demand referral email for one prospect: ONE finder lookup + ONE Gmail draft (never sends)")
+    p.add_argument("prospect_id", type=int, help="referral_prospects.id (see ref-queue)")
+    p.set_defaults(func=cmd_ref_email)
+
+    p = sub.add_parser("ref-sync", help="detect newly accepted referral connections and draft their DMs (never sends)")
+    p.add_argument("--deep", action="store_true", help="also re-check requested rows older than 7 days (profile-by-profile, budget 10)")
+    p.set_defaults(func=cmd_ref_sync)
+
+    p = sub.add_parser("ref-review", help="open the referral DM review dashboard on 127.0.0.1 (editable drafts, lint badge, Mark Sent)")
+    p.add_argument("--campaign", type=int, default=None)
+    p.add_argument("--demo", action="store_true", help="seed 3 synthetic [DEMO] drafts (zero DB writes)")
+    p.add_argument("--port", type=int, default=None, help="override REFERRAL_REVIEW_PORT (default 8765)")
+    p.set_defaults(func=cmd_ref_review)
+
+    p = sub.add_parser("ref-mark", help="record a referral action manually: sent | accepted | dm-sent | skip | referred")
+    p.add_argument("prospect_id", type=int)
+    p.add_argument("action", choices=["sent", "accepted", "dm-sent", "skip", "referred"])
+    p.set_defaults(func=cmd_ref_mark)
+
+    p = sub.add_parser("ref-status", help="referral funnel + today's Connect count/cap (IST)")
+    p.add_argument("--campaign", type=int, default=None)
+    p.set_defaults(func=cmd_ref_status)
+
+    p = sub.add_parser("ref-resume", help="resume a paused referral campaign (after a circuit breaker)")
+    p.add_argument("campaign_id", type=int)
+    p.set_defaults(func=cmd_ref_resume)
+
+    p = sub.add_parser("ref-import", help="manual fallback: import prospects from CSV (name, linkedin_url, headline?, school?) or a single LinkedIn URL — bypasses scraping")
+    p.add_argument("source", help="path to .csv, or one linkedin.com/in/<slug> URL")
+    p.add_argument("--campaign", type=int, default=None)
+    p.add_argument("--name", default="", help="(URL mode) prospect's full name")
+    p.add_argument("--headline", default="", help="(URL mode) headline/title")
+    p.add_argument("--school", default="", help="(URL mode) school")
+    p.set_defaults(func=cmd_ref_import)
 
     p = sub.add_parser("doctor", help="verify your setup step by step")
     p.add_argument("--ping", action="store_true", help="also make real Gemini/Telegram ping calls (Datagma/ZeroBounce balances are checked whenever keys are set)")

@@ -20,8 +20,8 @@ class TelegramBot:
     def available(self) -> bool:
         return bool(self.token and self.chat_id)
 
-    def api(self, method: str, **params):
-        r = requests.post(f"{self.base}/{method}", json=params, timeout=35)
+    def api(self, method: str, *, http_timeout: int = 35, **params):
+        r = requests.post(f"{self.base}/{method}", json=params, timeout=http_timeout)
         if r.status_code != 200:
             log.warning("telegram %s -> HTTP %s: %s", method, r.status_code, r.text[:200])
             return None
@@ -64,5 +64,7 @@ class TelegramBot:
         params = {"timeout": timeout}
         if offset is not None:
             params["offset"] = offset
-        res = self.api("getUpdates", **params)
+        # Read timeout must exceed the Telegram long-poll window (18 connect errors / 5 read
+        # timeouts were observed) — give the long poll generous headroom.
+        res = self.api("getUpdates", http_timeout=max(35, int(timeout) + 15), **params)
         return res or []

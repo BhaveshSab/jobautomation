@@ -158,6 +158,15 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 - Optional, off by default: `--agent` browser-use fallback (`AUTOFILL_ENABLE_BROWSER_USE_FALLBACK=true`, `browser-use==1.0.12`).
 - Setup: `pip install -e '.[autofill]' && python -m playwright install chromium` (Chrome is the default browser; legacy `msedge` values are normalised to Chrome). See MANUAL_STEPS.md §13.
 
+## Referral finder (`jobauto refer` / `/ref` in Telegram) — assist-only, never auto-sends
+
+- PEC-first referral discovery on LinkedIn for a specific job posting: give it the job URL (Workday/Greenhouse/Lever/Ashby/SmartRecruiters/Google Careers…), and it builds a campaign, fast-tracks your **1st-degree connections** at that company (drafted DM, zero LinkedIn actions), then searches people across the company (up to 4 result pages per batch) and queues **ranked batches of 25** — ALL PEC Chandigarh alumni first (Tier 1), then other engineering-college prospects matching engineering roles (Tier 2), then relevant peers (Tier 3). The ranker is pure and deterministic (no LLM); avoid-role keywords (sales/marketing/HR/leadership…) are excluded by default.
+- **Nothing is ever sent by the tool**: connection notes, DMs and referral emails are drafted only; a code-level guard blocks clicks/Enter on LinkedIn Send/Send-invitation/Send-message buttons and Enter inside composers; Gmail referral mail uses `draft_only=True` (a draft, never a message — even with `SEND_MODE=send`). The human clicks Send, always.
+- Search page budget per batch: Tier-1-first ordering across passes — `connections/1st` pass 0 (fast track), PEC-alumni pass 1, broader engineering pass 2; empty pages short-circuit. State (pass, page, slug seen) is persisted, so `ref-more` ("Get Next 25") resumes exactly where the last batch stopped and never re-queues the same person twice.
+- `ref-sync` detects which requested prospects accepted (recent-connections scan + weekly deep re-check of stale requested rows) and drafts their DMs; `ref-email <id>` does exactly ONE Hunter-family finder lookup (your configured finder order, no fail-over to extra lookups) and creates ONE Gmail draft with the matching resume attached; `ref-review` opens a loopback DM-review dashboard (edit drafts, lint badge, Mark Sent); `ref-status` shows the funnel and today's Connect count vs the **daily cap of 12 per IST day** (shared across campaigns); a **circuit breaker** pauses the campaign and saves its cursor on any login wall/checkpoint/weekly-limit/CAPTCHA/restriction signal — it resumes only via `jobauto ref-resume`.
+- Telegram: `/ref <job-url> [--company X] [--role Y] [--job-id Z]` (or `/refer <url> --flags…`), `/ref-review`, `/ref-status` (cards include per-prospect buttons and "Open Queue"/"Get Next 25"; new-acceptance sync: `jobauto ref-sync` CLI or the card button). `/refer` without `--` flags belongs to the built-in dry-run outreach command.
+- Setup: `REFERRAL_*` knobs are in `.env.example` (queue 25, cap 12/IST-day, 45 s min delay, review port 8765); resumes for `ref-email` come from your existing `resumes/*.pdf`; see MANUAL_STEPS.md §14. Tests: `pytest tests/test_referrals.py` (offline).
+
 ## Commands
 
 | Command | What it does |
@@ -179,6 +188,7 @@ jobauto add-text --file post.txt --source-url "https://www.linkedin.com/posts/..
 | `jobauto discover-slugs [--max N] [--query Q]` | Run ATS slug discovery now (Google CSE / Brave / Bing `site:` queries, validated via public ATS JSON) and store new slugs in `ats_discovered` |
 | `jobauto gullyhire [--city remote] [--limit N] [--max-jobs N]` | Pull GullyHire MCP (`search_jobs`) startup roles for Indian interns/freshers |
 | `jobauto fill <url> [--dry-run] [--no-hold]` | Google Chrome visible autofill (`AUTOFILL_CHROME_CHANNEL=chrome` is the default; set it empty to use Playwright's bundled Chromium); fills known fields, never submits; keeps the window open until you close it (or press Enter) so you can review and submit |
+| `jobauto refer <job-url> [--company X] [--role Y]` / `ref-more` / `ref-queue` / `ref-email <id>` / `ref-sync` / `ref-review` / `ref-status` / `ref-import` | LinkedIn referral finder — PEC-first ranked batches, drafted-only connection notes/DMs/emails (Gmail draft), daily Connect cap, circuit breaker, loopback review dashboard; never auto-sends |
 
 ## Granular lifecycle states & migrations
 

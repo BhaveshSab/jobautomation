@@ -880,7 +880,7 @@ def test_config_waterfall_order_defaults_and_overrides(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     s = config.Settings()
     assert s.finder_order == ["hunter", "datagma", "snov", "tomba", "salesql"]
-    assert s.verifier_order == ["zerobounce", "salesql_verify", "reoon"]
+    assert s.verifier_order == ["myemailverifier", "quickemailverification", "zerobounce", "salesql_verify", "reoon", "verifalia"]
     assert s.salesql_mcp_url == "https://mcp.salesql.com/mcp"
     assert s.salesql_daily_cap == 5 and s.salesql_verify_daily_cap == 10
     assert s.reoon_daily_cap == 20 and s.reoon_timeout_seconds >= 90
