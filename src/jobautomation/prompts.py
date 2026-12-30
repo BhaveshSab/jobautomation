@@ -8,6 +8,7 @@ from .draft_rules import (
     classify_role_kind, cold_opening_line, intro_line, role_probabilities, recipient_kind,
     effective_intern_mode, is_india_company, normalize_intern_mode,
     pick_closer, is_role_inbox, greeting_first_name, opener_tier, technical_artifact, jd_only_text,
+    is_placeholder_role,
 )
 from .jobpost import application_instructions
 
@@ -74,7 +75,7 @@ Project presentation:
 - OPENER METRIC BLEED BAN (HARD): sentence 1 must contain ZERO numbers or metrics from your own projects/proof bank (e.g. 153, 558, 62, 17, 451, 692, 14, 3, 0). Never attribute your own eval numbers to the company's paper, note, or research. Your metrics belong only in the project lines, next to the project name.
 - MANDATORY INTRO LINE: ALWAYS include the exact intro sentence from the HARD FORMAT RULES right after sentence 1, never dropped. Supported forms:
   remote only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship."
-  remote or onsite Summer 2027: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship (depends upon the company), or an onsite role for Summer 2027."
+  remote or onsite Summer 2027: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship, or an onsite role for Summer 2027."
   summer only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a {role} internship for Summer 2027."
   Replace {role} with the intern role this company is MOST LIKELY to hire for, based on the company's product/stack and the role: e.g. "AI" (AI/ML/LLM/RAG/agent startup or role), "frontend", "full-stack", "backend", "software engineering", "data", "mobile", "DevOps". NEVER default to "backend" when the company/role points to another area; the prompt's HARD FORMAT RULES give you the exact sentence to use for this lead.
 - Many-Companies Test: if the opener or subject could go to 500 startups by only swapping the company name, rewrite it.
@@ -605,7 +606,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         f"Source lane(s): {sources} | Source URL: {lead.source_url}\n"
         f"Work mode: {lead.work_mode or ('remote' if lead.remote else 'unclear')} | Pay status: {pay_line}\n"
         f"Funding context (untrusted metadata): {funding_line}\n"
-        f"Role in post/description: {req_role or lead.role}\n"
+        f"Role in post/description: {req_role or (lead.role if not is_placeholder_role(lead.role) else '(not stated — infer the intern role area from the post and site context)')}\n"
         f"Post/article/full-text content:\n{post_text[:(1800 if compact else 6500)]}\n\n"
         f"Company site context (technical page / homepage excerpt):\n{_site_context}\n"
         f"Stack signals spotted locally: {', '.join(lead.stack_hits or []) or 'unknown'}"
@@ -723,7 +724,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         why = ("This company is Indian or has an India office" if (is_india_company(lead) and not explicit_mode)
                else "Bhavesh requested remote and summer")
         work_lines.append(
-            f"- WORK TYPE: {why}. Ask for a remote internship (depends upon the company) or an onsite role for "
+            f"- WORK TYPE: {why}. Ask for a remote internship or an onsite role for "
             "Summer 2027 (remote AND summer availability); the intro sentence below already says this. "
             "Mention that Bhavesh is open to a remote role or an onsite role for Summer 2027.")
     elif intern_mode == "summer_only":
@@ -873,7 +874,7 @@ ORIGINAL OUTREACH CONTEXT:
 - Company: {lead.company} ({lead.domain})
 - Contact first name: {first or 'unknown'}
 - Original matched project: {lead.matched_project or 'the matched project'}
-- Original role / why now: {lead.role or lead.funding_summary or 'remote internship'}
+- Original role / why now: {lead.role if not is_placeholder_role(lead.role) else ''}{'' if not is_placeholder_role(lead.role) else (lead.funding_summary or 'remote internship')}
 - Original subject: {lead.subject}
 - Original body:
 {lead.body}

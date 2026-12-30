@@ -159,6 +159,8 @@ def _strong_ai_company(company_text: str) -> bool:
 
 def classify_role_kind(role_title: str = "", raw_text: str = "", company_text: str = "") -> str:
     """Pick the most likely intern role kind for this company/role (never hard-coded to backend)."""
+    if is_placeholder_role(role_title):
+        role_title = ""
     scores = _role_scores(role_title, raw_text, company_text)
     if max(scores.values(), default=0.0) <= 0.0:
         return DEFAULT_ROLE_KIND
@@ -184,6 +186,117 @@ def classify_role_kind(role_title: str = "", raw_text: str = "", company_text: s
     return best
 
 
+# Subject role wording must match the role kind used in the intro line and closer
+# (e.g. subject "Backend infra for lending APIs" with a "remote AI internship" intro is a mismatch).
+_SUBJECT_ROLE_LABELS = {
+    "ai": "AI", "fullstack": "Full-stack", "frontend": "Frontend", "backend": "Backend",
+    "data": "Data", "mobile": "Mobile", "devops": "DevOps", "software": "Software",
+}
+# Only role-context words count: a kind word right before a role noun ("backend intern", "AI role") or
+# a role-ish word ("backend infra", "frontend work"). Plain tech/domain mentions ("React 19", "AI agents",
+# "data pipelines") are never rewritten, so subjects never turn into nonsense.
+_SUBJECT_ROLE_CTX = (r"(?:intern(?:ship)?s?|role|roles|position|opening|opportunity|engineer(?:ing)?|"
+                     r"developer|analyst|scientist|specialist|associate|infra(?:structure)?|work|team|track)")
+_SUBJECT_KIND_RXS: tuple[tuple[str, re.Pattern], ...] = tuple(
+    (kind, re.compile(r"\b(?:" + toks + r")\b(?=(?:\s+[A-Za-z0-9+#./-]+){0,2}\s+" + _SUBJECT_ROLE_CTX + r"\b)", re.I))
+    for kind, toks in (
+        ("fullstack", r"full[- ]?stack|fullstack"),
+        ("frontend", r"front[- ]?end"),
+        ("backend", r"back[- ]?end|server[- ]side"),
+        ("mobile", r"mobile"),
+        ("devops", r"devops|dev ops|sre|site reliability"),
+        ("ai", r"artificial intelligence|machine learning|deep learning|generative ai|gen ?ai|"
+               r"ai\s*/\s*ml|ml\s*/\s*ai|llms?|ml|ai"),
+        ("data", r"data (?:science|engineer(?:ing)?|analyst|analytics|scientist|intern(?:ship)?)|data|"
+                 r"analytics|business intelligence"),
+        ("software", r"software|sde|swe"),
+    )
+)
+_SUBJECT_MODIFIER_TAIL_RX = re.compile(r"^\s*(?:-| )(?:driven|powered|based|first|native|focused|enabled)\b", re.I)
+
+
+def _subject_matches(subj: str, company: str = "") -> list[tuple[int, int, str]]:
+    """(start, end, kind) for every role-context kind word in the subject, skipping the company name."""
+    protected = []
+    comp = (company or "").strip()
+    if comp:
+        protected = [(m.start(), m.end()) for m in re.finditer(re.escape(comp), subj, re.I)]
+    found: list[tuple[int, int, str]] = []
+    for kind, rx in _SUBJECT_KIND_RXS:
+        for m in rx.finditer(subj):
+            s, e = m.start(), m.end()
+            if any(s < pe and e > ps for ps, pe in protected):
+                continue
+            if _SUBJECT_MODIFIER_TAIL_RX.match(subj[e:]):
+                continue
+            found.append((s, e, kind))
+    found.sort()
+    return found
+
+
+def subject_role_kind(subject: str, company: str = "") -> str:
+    """Role kind explicitly named in the subject (ignores the company name); '' when none is named."""
+    subj = str(subject or "")
+    if not subj.strip():
+        return ""
+    hits = _subject_matches(subj, company)
+    return hits[0][2] if hits else ""
+
+
+def align_subject_role(subject: str, role_kind: str, company: str = "") -> str:
+    """Rewrite role words in a cold-email subject so they name the SAME role kind as the intro/closer.
+
+    'Backend infra for lending APIs' + kind 'ai' -> 'AI infra for lending APIs';
+    'ML intern: RAG and evals' + kind 'ai' -> 'AI intern: RAG and evals'.
+    Only role-context words are touched; company names, tech mentions and modifiers stay intact.
+    """
+    subj = str(subject or "").strip()
+    kind = (role_kind or "").strip().lower()
+    if not subj or kind not in ROLE_PHRASES or kind not in _SUBJECT_ROLE_LABELS:
+        return subject
+    if re.match(r"^\s*application\s*:", subj, re.I):
+        return subject                   # direct applications keep the exact role title in the subject
+    label = _SUBJECT_ROLE_LABELS[kind]
+    lab_low = label.lower()
+    acronym = label in ("AI", "DevOps")
+    hits = _subject_matches(subj, company)
+    if not hits:
+        return subject
+    label_present = False
+    edits: list[tuple[int, int, str]] = []
+    for s, e, k in hits:
+        orig = subj[s:e]
+        low = orig.strip().lower()
+        if k == kind and (low == lab_low or low.startswith(lab_low + " ")):
+            label_present = True
+            continue                         # already names the right role area
+        if label_present:
+            edits.append((s, e, ""))         # drop the conflicting duplicate role word, keep the role noun
+        else:
+            repl = label if (acronym or s == 0 or orig.isupper() or orig[:1].isupper()) else lab_low
+            edits.append((s, e, repl))
+            label_present = True
+    if not edits:
+        return subject
+    out: list[str] = []
+    last = 0
+    for s, e, repl in edits:
+        if s < last:
+            continue
+        out.append(subj[last:s])
+        out.append(repl)
+        last = e
+    out.append(subj[last:])
+    new = "".join(out)
+    new = re.sub(r"\b(" + re.escape(label) + r")\s+\1\b", r"\1", new, flags=re.I)   # "AI AI intern" -> "AI intern"
+    new = re.sub(r"\s{2,}", " ", new).strip()
+    new = re.sub(r"\s+([:;,.)])", r"\1", new)
+    new = re.sub(r"^[\s:;,.\-]+", "", new)
+    if 8 <= len(new) <= 58:
+        return new
+    return subject
+
+
 def normalize_intern_mode(mode: str) -> str:
     """Normalize a work-type request to remote_only | summer_only | both (or '' when unknown)."""
     m = re.sub(r"[\s\-]+", "_", str(mode or "").strip().lower())
@@ -207,7 +320,7 @@ def intro_line(role_kind: str = "", mode: str = "remote_only") -> str:
     m = normalize_intern_mode(mode) or "remote_only"
     role = ROLE_PHRASES[kind]
     if m == "both":
-        return (INTRO_PREFIX_BASE + f"remote {role} internship (depends upon the company), "
+        return (INTRO_PREFIX_BASE + f"remote {role} internship, "
                 "or an onsite role for Summer 2027.")
     if m == "summer_only":
         article = "an" if role[:1].lower() in "aeiou" else "a"
@@ -696,7 +809,12 @@ def _shingles(words: list[str], n: int = 3) -> set[tuple]:
     return {tuple(words[i:i + n]) for i in range(0, max(0, len(words) - n + 1))}
 
 
-def is_company_summary_opener(sentence: str, company: str = "", company_text: str = "") -> bool:
+def is_company_summary_opener(sentence: str, company: str = "", company_text: str = "",
+                              technical: bool = False) -> bool:
+    """True when sentence 1 just summarizes what the company sells/builds.
+
+    technical=True (Tier-1 opener quoting the fetched technical page) skips the company_text overlap test,
+    because the technical page snippet is stored inside company_text and overlap there is expected."""
     s = (sentence or "").strip()
     if not s:
         return False
@@ -727,7 +845,7 @@ def is_company_summary_opener(sentence: str, company: str = "", company_text: st
         return True
     if _GENERIC_COMPANY_VERB_RX.match(s):
         return True
-    if company_text:
+    if company_text and not technical:
         sw = _content_words(s)
         if len(sw) >= 3:
             comp_sh = _shingles(_content_words(company_text), 3)
@@ -883,6 +1001,20 @@ _SIGNOFF_LINE_RX = re.compile(
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role", "unknown company",
                       "cold startup", "startup", "cold", "cold outreach", "general", "any"}
+# Role fields that are really notes/labels scraped from a post, not an actual role title
+# (e.g. "YC company hiring now (cold internship pitch)") must never be quoted in an email.
+_ROLE_PLACEHOLDER_RX = re.compile(
+    r"\(\s*cold\b|\bcold (?:internship|outreach|pitch|email)\b|\bhiring now\b|\byc company\b|"
+    r"\bremote internship \(post\)\b|\bgeneral (?:internship|application|role)\b|\bunknown\b|"
+    r"\bno role\b|\bnot stated\b|\bopen application\b", re.I)
+
+
+def is_placeholder_role(role: str = "") -> bool:
+    """True when the stored role is empty or a scraped label/note rather than a real role title."""
+    r = re.sub(r"\s+", " ", str(role or "")).strip(" .,-")
+    if not r or r.lower() in _ROLE_PLACEHOLDERS:
+        return True
+    return bool(_ROLE_PLACEHOLDER_RX.search(r))
 _NUMBERED_START_RX = re.compile(r"^\s*\d{1,2}[a-z]?[.)]\s+", re.I)
 _OLD_INTRO_RX = _ANY_INTRO_RX
 
@@ -1149,7 +1281,10 @@ def opener_is_acceptable(sentence: str, *, tier: int, company: str = "", company
         return False
     if _OPENER_BANNED_RX.search(s):
         return False
-    if is_company_summary_opener(s, company, company_text):
+    if _ROLE_PLACEHOLDER_RX.search(s):
+        return False                      # scraped label / note quoted as the role ("cold internship pitch")
+    if is_company_summary_opener(s, company, company_text,
+                                 technical=(tier == 1 and bool(_TECH_OPENER_RX.search(s)))):
         return False
     if len(s.split()) > OPENER_MAX_WORDS + 4:
         return False
@@ -1165,7 +1300,7 @@ def cold_opening_line(company: str = "", role: str = "", role_kind: str = "") ->
     'Reaching out about the <role> role at <Company>.' — zero flattery, zero site summary."""
     comp = re.sub(r"\s+", " ", str(company or "")).strip(" .,-")
     r = re.sub(r"\s+", " ", str(role or "")).strip(" .,-")
-    if r and r.lower() not in _ROLE_PLACEHOLDERS and len(r) <= 60 and _ROLE_LIKE_RX.search(r):
+    if not is_placeholder_role(r) and len(r) <= 60 and _ROLE_LIKE_RX.search(r):
         return f"{COLD_OPENING_PREFIX} the {r} role at {comp}." if comp else f"{COLD_OPENING_PREFIX} the {r} role."
     kind = (role_kind or "").strip().lower()
     phrase = ROLE_PHRASES.get(kind, ROLE_PHRASES[DEFAULT_ROLE_KIND])
@@ -1222,7 +1357,8 @@ def _ensure_cold_opening(text: str, *, is_linkedin: bool, is_application: bool, 
         first = ""
     else:
         opening = cold_opening_line(comp, role, role_kind)
-        if is_company_summary_opener(first, comp, company_text) or _COLD_REDUNDANT_ASK_RX.match(first):
+        if (is_company_summary_opener(first, comp, company_text) or _COLD_REDUNDANT_ASK_RX.match(first)
+                or _ROLE_PLACEHOLDER_RX.search(first)):
             first = ""
     tail = f"{first} {rest}".strip() if first else rest.strip()
     return f"{opening} {tail}".strip() if tail else opening
@@ -1273,7 +1409,9 @@ def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str =
     if has_valid_intro(first) or first == intro_line(_lead_role_kind(lead, role_title, role_kind, company_text),
                                                      effective_intern_mode(lead)):
         return text
-    if is_company_summary_opener(first, getattr(lead, "company", "") or "", company_text):
+    tier = opener_tier(lead, company_text, _lead_role_kind(lead, role_title, role_kind, company_text))["tier"]
+    if is_company_summary_opener(first, getattr(lead, "company", "") or "", company_text,
+                                 technical=(tier == 1 and bool(_TECH_OPENER_RX.search(first)))):
         opener = _role_opener(lead, role_title, role_kind=role_kind, company_text=company_text)
         return opener + (f" {rest}" if rest else "")
     return text

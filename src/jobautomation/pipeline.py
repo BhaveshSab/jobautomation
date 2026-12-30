@@ -31,7 +31,7 @@ from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .jobpost import application_instructions, looks_like_role_title
 from . import project_ranker
 from .draft_rules import (
-    INTRO_TEMPLATE, RESUME_SHARE_LINE, classify_role_kind, has_valid_intro, postprocess_body,
+    INTRO_TEMPLATE, RESUME_SHARE_LINE, align_subject_role, classify_role_kind, has_valid_intro, postprocess_body,
     detect_human_review_items, recipient_kind, greeting_line, greeting_first_name, is_role_inbox,
     first_name_from_email, pick_closer, normalize_copy, is_hr_inbox,
 )
@@ -687,6 +687,10 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
                 exact_subject = _clean_emdashes(f"Application: {role_title}")
                 if len(exact_subject) <= 100:
                     parsed["subject"] = exact_subject
+        if not is_application and not posted_subject:
+            # Cold subjects must name the SAME role area as the intro line / closer (never backend in the
+            # subject with an "AI internship" intro, or "ML intern" with an "AI internship" intro).
+            parsed["subject"] = align_subject_role(parsed.get("subject", ""), role_kind, lead.company or "")
         cold_mode = "linkedin" if is_li else "cold"
         parsed = validate_draft(parsed, is_linkedin=is_li, cold_mode=cold_mode, questions=questions,
                                 subject_max=80 if posted_subject else None, attach_resume=attach_resume)
