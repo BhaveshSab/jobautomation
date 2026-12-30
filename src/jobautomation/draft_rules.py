@@ -448,9 +448,15 @@ def availability_question(work_mode_ask: str) -> str:
 
 # Trailing line(s) of a pasted message that are instructions to the bot, not part of the post.
 _INSTRUCTION_LINE_RX = re.compile(
-    r"^\s*(?:ask|tell|mention|say|note|please|pls|make\s+sure|check|write|apply\s+for|target|instruction|ps|p\.s\.|also)\b",
-    re.I)
-_INSTRUCTION_CUE_RX = re.compile(r"\b(?:ask|tell|mention|say|check|note|instruction|make\s+sure|write)\b", re.I)
+    r"^\s*(?:ask|tell|mention|say|note|please|pls|make\s+sure|check|write|apply\s+for|target|instruction|ps|p\.s\.|also|"
+    r"send\s+(?:my|the|a|an|backend|ai|devops|frontend|tailored)\s+(?:resume|cv)|"
+    r"use\s+(?:the\s+)?(?:backend|ai|devops|frontend|tailored)\s+(?:resume|cv)|"
+    r"attach\s+(?:the\s+)?(?:backend|ai|devops|frontend|tailored)\s+(?:resume|cv))\b", re.I)
+_INSTRUCTION_CUE_RX = re.compile(
+    r"\b(?:ask|tell|mention|say|check|note|instruction|make\s+sure|write|apply\s+for|"
+    r"send\s+(?:my|the|a|an|backend|ai|devops|frontend|tailored)\s+(?:resume|cv)|"
+    r"use\s+(?:the\s+)?(?:backend|ai|devops|frontend|tailored)\s+(?:resume|cv)|"
+    r"attach\s+(?:the\s+)?(?:backend|ai|devops|frontend|tailored)\s+(?:resume|cv))\b", re.I)
 _INLINE_INSTRUCTION_RX = re.compile(
     r"(?:^|[.!?]\s+)((?:ask\s+(?:them|him|her)|tell\s+(?:them|him|her)|mention\s+that|please\s+ask|"
     r"also\s+ask|and\s+ask\s+(?:them|for))\b[^.!?\n]{3,160})", re.I)
@@ -501,7 +507,7 @@ def split_post_and_instruction(text: str) -> tuple[str, str]:
 
 
 _ROLE_PHRASE_RX = re.compile(
-    r"\b((?:[A-Za-z][A-Za-z0-9+#/.-]*\s+){0,3}?(?:intern(?:ship)?|engineer|developer|analyst|designer|scientist|"
+    r"\b((?:[A-Za-z][A-Za-z0-9+#/.-]*\s+){0,3}?(?:intern(?:ship)?|engineer(?:ing)?|developer|analyst|designer|scientist|"
     r"manager|architect|consultant|specialist|sde|swe))\b", re.I)
 _ROLE_STOPWORDS = {
     "remote", "hybrid", "onsite", "on-site", "on", "site", "for", "the", "a", "an", "ask", "them", "him", "her",
@@ -536,11 +542,29 @@ def _role_from_instruction(phrase: str) -> str:
     return role if len(role) >= 3 else ""
 
 
+_APPLY_FOR_ROLE_RX = re.compile(
+    r"\b(?:apply\s+for|target(?:ing)?|for\s+the)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9+#/& -]{2,60}?)"
+    r"(?=\s+(?:and|with|using|send|attach|use|role|position|internship|at|in|only)\b|[.,;!?]|$)", re.I)
+_RESUME_TRACK_RX = re.compile(
+    r"\b(?:send|attach|use|submit|pick|choose|with)\s+(?:(?:my|the|a|an|tailored|relevant|matching)\s+)*"
+    r"(ai|backend|devops|frontend)\s+(?:resume|cv)\b"
+    r"|\b(ai|backend|devops|frontend)\s+(?:resume|cv)\b", re.I)
+
+
+def parse_resume_track(text: str) -> str:
+    """Explicit CV/resume track requested by the user: 'send backend resume' -> 'backend' (or '')."""
+    m = _RESUME_TRACK_RX.search(str(text or ""))
+    if not m:
+        return ""
+    return str(m.group(1) or m.group(2) or "").strip().lower()
+
+
 def parse_user_instruction(text: str) -> tuple[str, str, str]:
     """Parse Bhavesh's explicit instruction attached to a pasted post.
 
     Returns (target_role, work_mode_ask, extra_note):
       'ask them for remote AI intern available' -> ('AI Intern', 'remote', 'ask them for remote AI intern available')
+      'apply for Product Engineering and send backend resume' -> ('Product Engineering', '', ...)
       'Backend Intern Remote Only'               -> ('Backend Intern', '', 'Backend Intern Remote Only')
       'focus on backend'                         -> ('', '', 'focus on backend')
     """
@@ -548,8 +572,14 @@ def parse_user_instruction(text: str) -> tuple[str, str, str]:
     if not raw:
         return "", "", ""
     target_role, mode = parse_role_mode_request(raw)
-    if re.match(r"^\s*(?:ask|check|tell|mention|please|pls|make\s+sure|note|find\s+out)\b", raw, re.I):
+    if re.match(r"^\s*(?:ask|check|tell|mention|please|pls|make\s+sure|note|find\s+out|apply\s+for)\b", raw, re.I):
         target_role = ""      # an instruction sentence is not itself a role title
+    # Explicit "apply for <role/domain>" (e.g. "apply for Product Engineering and send backend resume")
+    m_apply = _APPLY_FOR_ROLE_RX.search(raw)
+    if m_apply:
+        cand = _role_from_instruction(m_apply.group(1))
+        if cand:
+            target_role = cand
     work_mode_ask = ""
     # Explicit availability ask: "ask them for remote ...", "check if they are open to hybrid", "ask about remote"
     ask_phrase = ""
@@ -595,6 +625,9 @@ def apply_user_instruction(lead, instruction: str, *, raw_post_text: str = ""):
         lead.intern_mode = req_mode
     if work_mode_ask:
         lead.work_mode_ask = work_mode_ask
+    track = parse_resume_track(raw)
+    if track:
+        lead.requested_resume_track = track
     return lead
 
 

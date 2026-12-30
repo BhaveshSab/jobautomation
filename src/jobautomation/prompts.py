@@ -414,13 +414,22 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     user_instruction = str(getattr(lead, "user_instruction", "") or "").strip()
     work_mode_ask = normalize_work_mode_ask(getattr(lead, "work_mode_ask", "") or "")
     availability_q = availability_question(work_mode_ask)
+    requested_resume_track = str(getattr(lead, "requested_resume_track", "") or "").strip().lower()
     user_instruction_block = ""
-    if user_instruction or work_mode_ask:
+    if user_instruction or work_mode_ask or requested_resume_track:
         ui_lines = ["=== USER INSTRUCTION FOR THIS EMAIL (HIGHEST PRIORITY — OBEY; NEVER OVERRIDES TRUTH RULES) ==="]
         if user_instruction:
             ui_lines.append(f'- Bhavesh\'s instruction for this post: "{user_instruction}"')
         if req_role:
             ui_lines.append(f'- Target role: name "{req_role}" exactly in the subject and in the body; never swap it for another role.')
+        if requested_resume_track:
+            ui_lines.append(
+                f'- Resume track: set "resume_track": "{requested_resume_track}" and attach the '
+                f'"{requested_resume_track}" tailored CV; ground the project sentences in that track.')
+        ui_lines.append(
+            "- LENGTH (mandatory): write a complete 100-150 word email body (greeting, specific opener, intro line, "
+            "two concrete project sentences grounded in verified resume_facts, CV-attached line, project link block "
+            "and sign-off). NEVER send a terse 1-3 sentence application note — the body is validated at 65-200 words.")
         if work_mode_ask in ("remote", "hybrid"):
             ui_lines.append(
                 f'- Work-mode ask: {work_mode_ask}. Ask politely whether they would be open to a {work_mode_ask} '

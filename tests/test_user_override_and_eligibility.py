@@ -412,3 +412,93 @@ def test_pasted_post_low_score_still_drafts_while_discovered_lead_is_rejected(se
     d_status = pl.process_lead(discovered, settings, db, gem, enricher, _min_profile(), skip_cap=True, force=False)
     assert d_status == "rejected_score"
     assert "post-enrichment score 40 <" in (discovered.last_error or "")
+
+
+# ---------------------------------------------------------------------------
+# 6) "apply for <role> and send <track> resume" pasted instruction
+# ---------------------------------------------------------------------------
+
+KANINI_POST = (
+    "KANINI is inviting applications for its 2027 and 2028 graduating batches for internship opportunities "
+    "in the following domains: Product Engineering, Data Analytics & AI. Eligibility: Students pursuing "
+    "B.E./B.Tech, graduating in 2027 or 2028. Application Dates: January 1 - January 8, 2027. How to Apply: "
+    "Share your updated resume at internships@kanini.com within the application window."
+)
+KANINI_MSG = KANINI_POST + "\napply for Product Engineering and send backend resume"
+
+
+def test_apply_for_role_and_send_backend_resume_instruction():
+    post, instr = dr.split_post_and_instruction(KANINI_MSG)
+    assert instr == "apply for Product Engineering and send backend resume"
+    assert post == KANINI_POST
+    assert dr.parse_user_instruction(instr)[:2] == ("Product Engineering", "")
+    assert dr.parse_resume_track(instr) == "backend"
+    # a post line that merely tells candidates to apply is NOT an instruction
+    p2, i2 = dr.split_post_and_instruction("Backend Intern at Acme.\nApply for this role here: https://acme.example/j/1")
+    assert i2 == "" and "Apply for this role" in p2
+
+
+def test_apply_for_role_and_resume_track_draft_recovers_from_short_body(settings, db):
+    from jobautomation import pipeline as pl
+    from jobautomation.prompts import build_draft_prompt
+    from jobautomation.profile import load_profile
+
+    post, instr = dr.split_post_and_instruction(KANINI_MSG)
+    from jobautomation.sources import collect_paste_text
+    lead, _ = collect_paste_text(post)
+    lead.raw_post_text = post
+    lead.lane = "paste"
+    dr.apply_user_instruction(lead, instr, raw_post_text=post)
+    assert lead.role == "Product Engineering" and lead.requested_role == "Product Engineering"
+    assert lead.requested_resume_track == "backend"
+
+    prompt = build_draft_prompt(lead, load_profile())
+    i0 = prompt.index("=== USER INSTRUCTION FOR THIS EMAIL")
+    i1 = prompt.index("=== VERIFIED CANDIDATE PROFILE & RULES ===")
+    block = prompt[i0:i1]
+    assert "apply for Product Engineering and send backend resume" in block
+    assert '"resume_track": "backend"' in block
+    assert "write a complete 100-150 word email body" in block
+    assert "apply for Product Engineering" not in prompt[prompt.rindex("<target_data>"):prompt.rindex("</target_data>")]
+
+    short_body = (
+        "Hi team,\n\nI'm applying for the Product Engineering internship at KANINI. My CV is attached.\n\n"
+        "Thanks,\nBhavesh Sabnani"
+    )
+    full_body = (
+        "Hi team,\n\n"
+        "Reaching out about the Product Engineering internship at KANINI. I'm a 3rd-year EE student at "
+        "PEC Chandigarh looking for a remote internship. The 2027 and 2028 internship opening caught my "
+        "attention because I have spent the last year building backend systems end to end, including a "
+        "ledger ERP where row locks and double-entry checks keep duplicate payments from posting, and an "
+        "audit platform where a refusal gate and verbatim citations keep wrong answers at zero, checked by "
+        "a 62-case harness. I would be glad to contribute to Product Engineering with that backend focus. "
+        "My CV is attached.\n\n"
+        "Thanks,\nBhavesh Sabnani"
+    )
+
+    class FakeGem:
+        def __init__(self):
+            self.prompts = []
+
+        def draft_email(self, p):
+            self.prompts.append(p)
+            body = short_body if len(self.prompts) == 1 else full_body
+            return {
+                "fit": "backend", "subject": "Application: Product Engineering", "body": body,
+                "matched_project": "VendorBridge", "resume_track": "ai", "one_line_hook": "backend",
+                "attach_resume": True, "personalization_evidence": "2027 and 2028 graduating batches",
+                "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "",
+                "linkedin_connect_note": "", "reason": "pasted post",
+            }
+
+    gem = FakeGem()
+    out = pl._draft_with_retry(lead, settings, db, gem, _min_profile())
+    assert len(gem.prompts) >= 3
+    assert any("words outside allowed range" in p for p in gem.prompts)
+    assert any("COMPLETE 100-150 word email" in p for p in gem.prompts)
+    assert "Product Engineering" in out.subject and "Product Engineering" in out.body
+    assert out.resume_track == "backend"
+    codes = json.loads(out.audit_json).get("hard", [])
+    assert "ROLE_KEYWORD_MISMATCH" not in codes
+    assert "AVAILABILITY_REMOTE_ONSITE_MISMATCH" not in codes

@@ -60,6 +60,7 @@ class Lead:
     raw_post_text: str = ""      # the pasted post itself (raw_text may additionally carry the instruction line)
     user_instruction: str = ""   # Bhavesh's explicit note for this draft, not persisted to DB
     work_mode_ask: str = ""      # explicit work-mode ask from the note: remote | hybrid | onsite (asked as a question)
+    requested_resume_track: str = ""  # explicit CV track from the note: ai | backend | devops | frontend
     remote: bool = False
     stipend_signal: bool = False    # paid/stipend signal present (local)
     unpaid_signal: bool = False

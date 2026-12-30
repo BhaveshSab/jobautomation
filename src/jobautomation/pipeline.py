@@ -687,6 +687,9 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         parsed = gemini.draft_email(prompt_text)
         if parsed is None:
             raise DraftValidationError("gemini returned unparseable JSON")
+        req_track = str(getattr(lead, "requested_resume_track", "") or "").strip().lower()
+        if req_track in VALID_RESUME_TRACKS:
+            parsed["resume_track"] = req_track
         body_clean = _strip_banned_url_and_utc(str(parsed.get("body") or "").strip())
         body_clean = _clean_emdashes(body_clean)
         body_clean = _scrub_banned_fluff(body_clean)
@@ -725,7 +728,7 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         lead.body = parsed["body"]
         lead.matched_project = str(parsed.get("matched_project", ""))[:200]
         lead.one_line_hook = str(parsed.get("one_line_hook", ""))[:300]
-        lead.resume_track = parsed.get("resume_track", "ai")
+        lead.resume_track = req_track or parsed.get("resume_track", "ai")
         lead.attach_resume = bool(attach_resume)
         if is_li:
             lead.linkedin_comment = _clean_emdashes(parsed.get("linkedin_comment", ""))[:600]
@@ -849,15 +852,22 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
 
 def _draft_with_retry(lead: Lead, settings, db: Database, gemini: GeminiClient, profile: dict,
                       note: str = "", **kwargs) -> Lead:
-    try:
-        return _draft_for_lead(lead, settings, db, gemini, profile, note=note, **kwargs)
-    except DraftValidationError as first_err:
-        # One corrective retry — costs only free Gemini tokens, never re-spends Hunter/Datagma
-        retry_note = (f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and "
-                      "obey every length, URL, zero-em-dash, and banned-phrase rule strictly.")
-        if note:
-            retry_note = f"{note}\n{retry_note}"
-        return _draft_for_lead(lead, settings, db, gemini, profile, note=retry_note, **kwargs)
+    # Up to 2 corrective retries — costs only LLM tokens, never re-spends Hunter/Datagma enrichment credits.
+    cur_note = note
+    for attempt in range(3):
+        try:
+            return _draft_for_lead(lead, settings, db, gemini, profile, note=cur_note, **kwargs)
+        except DraftValidationError as first_err:
+            if attempt == 2:
+                raise
+            extra = (
+                " Write a COMPLETE 100-150 word email: keep the specific opener, the mandatory intro line, two "
+                "concrete project sentences grounded in verified resume_facts, the CV-attached line, the project "
+                "link block and the sign-off. Never reply with a terse 1-3 sentence application note."
+            ) if "words outside allowed range" in str(first_err) else ""
+            retry_note = (f"A previous draft was rejected for this exact reason: {first_err}. Fix ONLY that violation and "
+                          f"obey every length, URL, zero-em-dash, and banned-phrase rule strictly.{extra}")
+            cur_note = f"{note}\n{retry_note}" if note else retry_note
 
 
 def _draft_extra_contacts(lead: Lead, lead_id: int | None, settings, db: Database,
