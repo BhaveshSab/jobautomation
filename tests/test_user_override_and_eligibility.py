@@ -348,3 +348,67 @@ def test_user_instruction_comes_after_static_prefix_and_target_data_order_intact
     keys = lambda td: [ln.split(":", 1)[0] for ln in td.splitlines() if ":" in ln and not ln.startswith("<")]  # noqa: E731
     assert keys(td_a)[:6] == keys(td_b)[:6]
     assert "focus on backend" not in td_a
+
+
+# ---------------------------------------------------------------------------
+# 5) manual pasted posts bypass discovery score gates (but discovered leads do not)
+# ---------------------------------------------------------------------------
+
+def test_pasted_post_low_score_still_drafts_while_discovered_lead_is_rejected(settings, db, monkeypatch):
+    from jobautomation import pipeline as pl
+    from jobautomation import review
+
+    monkeypatch.setattr(pl, "fetch_site_text_detailed", lambda *a, **k: ("", {}))
+    monkeypatch.setattr(pl, "_apply_careers_instructions", lambda *a, **k: False)
+    monkeypatch.setattr(pl, "score_lead", lambda lead, settings: 40)
+    monkeypatch.setattr(review, "ensure_gmail_draft", lambda *a, **k: None)
+
+    body = (
+        "Hi team,\n\n"
+        "Reaching out about the AI Intern role at Ambitio. I'm a 3rd-year EE student at PEC Chandigarh "
+        "looking for a remote AI internship. Your note about AIRA caught my attention because I have spent "
+        "the last year building retrieval and agent workflows end to end, including an audit platform where "
+        "a refusal gate and verbatim citations keep wrong answers at zero, and a computer-use agent where "
+        "intent and UI fencing stopped stray clicks mid-stream. I enjoy owning the backend surface of AI "
+        "products: API design, data integrity and grounded retrieval, and I would be glad to share what I "
+        "have built. My CV is attached.\n\n"
+        "Thanks,\nBhavesh Sabnani"
+    )
+
+    class FakeGem:
+        available = True
+
+        def classify_lead(self, combined, **kw):
+            if kw.get("source") == "paste":
+                # zero-JD founder post: no work mode stated, so the availability question must be added
+                return {"work_mode": "unclear", "pay_status": "unknown"}
+            return {"work_mode": "remote", "remote_india_eligible": True, "pay_status": "unknown"}
+
+        def draft_email(self, p):
+            return {
+                "fit": "ai", "subject": "AI Intern application", "body": body,
+                "matched_project": "VendorBridge", "resume_track": "ai", "one_line_hook": "AI intern",
+                "attach_resume": True, "personalization_evidence": "AIRA, our AI agent",
+                "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "",
+                "linkedin_connect_note": "", "reason": "pasted post",
+            }
+
+    class FakeEnricher:
+        def enrich(self, lead):
+            pass
+
+    gem, enricher = FakeGem(), FakeEnricher()
+    lead = _ambitio_lead()
+    status = pl.process_lead(lead, settings, db, gem, enricher, _min_profile(), skip_cap=True, force=False)
+    assert status != "rejected_score"
+    assert "post-enrichment score" not in (lead.last_error or "")
+    assert lead.status == "drafted"
+    assert "AI Intern" in lead.subject and "Would you be open to a remote arrangement?" in lead.body
+
+    # A discovered lead with the same low score is still rejected by the discovery gate.
+    discovered = Lead(company="OtherCo", domain="otherco.io", source="hiredoor", role="AI Intern",
+                      raw_text=AMBITIO_POST, contact_email="dk@ambitio.in", verify_status="valid",
+                      work_mode="remote", remote_india_eligible=True)
+    d_status = pl.process_lead(discovered, settings, db, gem, enricher, _min_profile(), skip_cap=True, force=False)
+    assert d_status == "rejected_score"
+    assert "post-enrichment score 40 <" in (discovered.last_error or "")

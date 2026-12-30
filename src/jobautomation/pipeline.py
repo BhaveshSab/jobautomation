@@ -1520,6 +1520,11 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
     domain = canonical_company_domain(lead.domain or lead.company_domain) or lead.domain
     lead.domain = domain
     lead.company_domain = canonical_company_domain(domain) if domain else ""
+    manual_paste = is_paste_like(lead.source) or (lead.lane or "") == "paste"
+    draft_auto = (settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True))
+    # A manually pasted post goes into a human-reviewed Gmail Draft; discovery score floors must not
+    # silently skip a post the user explicitly asked us to draft. Safety/policy checks still run.
+    paste_draft_relaxed = draft_auto and manual_paste
     existing_id = None
     stale_draft_id = ""
     if not force and lead.company_domain:
@@ -1602,7 +1607,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
             _persist(db, lead, existing_id)
             return lead.status
         pre_floor = _pre_score_floor(lead, settings)
-        if lead.score < pre_floor:
+        if lead.score < pre_floor and not paste_draft_relaxed:
             lead.status = STATUS_REJECTED_SCORE
             lead.last_error = f"post-site score {lead.score} below pre-enrichment floor {pre_floor}"
             _persist(db, lead, existing_id)
@@ -1612,8 +1617,6 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
         lead.status = STATUS_ENRICHED  # nothing persisted yet for unpaid? Don't insert; caller checks return
         return "daily_cap"
 
-    draft_auto = (settings.send_mode == "draft" and getattr(settings, "auto_gmail_drafts", True))
-    paste_draft_relaxed = draft_auto and is_paste_like(lead.source)
     enricher.enrich(lead)
     if paste_draft_relaxed:
         # Explicit user-supplied post link: human reviews every draft in Gmail before hitting Send.
@@ -1643,7 +1646,7 @@ def process_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, enric
 
     lead.score = score_lead(lead, settings)
     final_threshold = _final_score_threshold(lead, settings)
-    if lead.score < final_threshold and not force:
+    if lead.score < final_threshold and not force and not paste_draft_relaxed:
         lead.status = STATUS_REJECTED_SCORE
         lead.last_error = f"post-enrichment score {lead.score} < {final_threshold}"
         _persist(db, lead, existing_id)
