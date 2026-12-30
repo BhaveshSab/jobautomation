@@ -51,8 +51,11 @@ class TelegramBot:
     def answer(self, callback_query_id: str, text: str = ""):
         self.api("answerCallbackQuery", callback_query_id=callback_query_id, text=text[:180])
 
-    def edit(self, message_id: int, text: str):
-        self.api("editMessageText", chat_id=self.chat_id, message_id=message_id, text=text[:4000])
+    def edit(self, message_id: int, text: str, reply_markup=None):
+        params = {"chat_id": self.chat_id, "message_id": message_id, "text": text[:4000]}
+        if reply_markup is not None:
+            params["reply_markup"] = reply_markup
+        self.api("editMessageText", **params)
 
     def send_text(self, text: str):
         self.api("sendMessage", chat_id=self.chat_id, text=text[:4000])
