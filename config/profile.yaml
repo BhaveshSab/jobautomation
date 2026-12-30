@@ -44,6 +44,16 @@ candidate_context:
     - "n8n"
     - "SQLite"
 
+# Job-search eligibility preferences — the ONLY place discovery filters (boards, ATS discovery,
+# JSearch, Gmail-alert / sourcing policy gates) read work-mode and region preferences from.
+# Env overrides: PREFERRED_WORK_MODES, ELIGIBLE_REGIONS, ELIGIBLE_TIMEZONES (comma-separated),
+# INDIA_DUAL_MODE_DEFAULT=1|0. Edit these values (or set the env vars) for another buyer's search.
+job_search:
+  preferred_work_modes: ["remote"]          # remote | hybrid | onsite (list)
+  eligible_regions: ["india"]               # e.g. ["usa"] or ["europe"] — worldwide/anywhere always pass
+  eligible_timezones: ["UTC+05:30"]         # timezone-restricted boards must include one of these
+  india_dual_mode_default: true             # Indian-company cold leads ask remote OR onsite Summer 2027
+
 resume_facts: |
   VERIFIED CANDIDATE FACTS (never invent anything beyond these):
   - Bhavesh Sabnani: 3rd-year B.Tech Electrical Engineering student at Punjab Engineering College (PEC) Chandigarh.

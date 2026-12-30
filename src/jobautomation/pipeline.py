@@ -29,7 +29,7 @@ from .db import Database, IST, utcnow
 from .enrich import Enricher, fetch_careers_page_text, fetch_site_text_detailed
 from .gemini import GeminiClient, contains_banned_phrase, has_placeholder
 from .jobpost import application_instructions, looks_like_role_title
-from . import project_ranker
+from . import eligibility, project_ranker
 from .draft_rules import (
     INTRO_TEMPLATE, RESUME_SHARE_LINE, align_subject_role, classify_role_kind, has_valid_intro, postprocess_body,
     detect_human_review_items, recipient_kind, greeting_line, greeting_first_name, is_role_inbox,
@@ -158,8 +158,13 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
         if getattr(settings, "require_explicit_paid_on_jobs", False) and pay != "paid" and not looks_paid(text):
             reasons.append("job pay_status not explicitly paid (REQUIRE_EXPLICIT_PAID_ON_JOBS=1)")
 
-    # 4) Remote & India geo gate (REQUIRE_REMOTE) — AI's work_mode / remote_india_eligible verdict is authoritative
-    if getattr(settings, "require_remote", True):
+    # 4) Remote & geo gate (REQUIRE_REMOTE + config job_search.preferred_work_modes / eligible_regions).
+    #    Work-mode and region preferences come ONLY from config (eligibility.py: env > profile.yaml job_search).
+    #    This filter is an AUTO-DISCOVERY rule (leads found from Gmail job alerts and sourcing). A post the user
+    #    pasted manually is drafted as-is for human review, never rejected by it.
+    manual_paste = is_paste_like(lead.source) or (lead.lane or "") == "paste"
+    want_remote = ("remote" in eligibility.preferred_work_modes()) and bool(getattr(settings, "require_remote", True))
+    if want_remote and not manual_paste:
         ai_classified = bool(lead.classification_json)
         wm = (lead.work_mode or "unclear").lower()
         full_remote_text = f"{text} {(lead.site_text or '')[:3000]}"
@@ -175,7 +180,7 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
             # AI left unclear but explicit remote / WFH phrase exists in post or company site -> treat as remote
             wm = "remote"
         rie = lead.remote_india_eligible
-        if rie is None and not ai_classified:
+        if rie is None and not ai_classified and eligibility.india_selected():
             # A pasted post is judged on the post itself: the fetched careers page may list OTHER roles
             # (e.g. a "USA only" co-founder role next to the India internship the user pasted).
             geo_text = (_post_body(snippet) + " " + (lead.role or "")) if is_paste_like(lead.source) else text
@@ -183,7 +188,7 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
             if geo_local is False:
                 rie = False
 
-        if rie is False:
+        if rie is False and eligibility.india_selected():
             reasons.append("remote/geo restrictions exclude India (remote_india_eligible=false)")
         elif wm in ("onsite", "hybrid"):
             reasons.append(f"work_mode is {wm} (REQUIRE_REMOTE=1; AI-classified or explicit onsite/hybrid)")
@@ -193,6 +198,22 @@ def policy_violations(lead: Lead, settings, classification: dict | None = None) 
                 if not lead.remote and not looks_remote(full_remote_text):
                     reasons.append("not marked remote (work_mode unclear on non-cold-pitch lane)")
     return reasons
+
+
+def _post_work_mode(lead: Lead) -> str:
+    """Work mode stated by the POST itself (remote | hybrid | onsite | unclear), used by the linter to block
+    false 'your remote role' claims on strictly onsite postings. The user's work_mode_ask is NOT included here."""
+    wm = str(getattr(lead, "work_mode", "") or "").strip().lower()
+    if wm in ("remote", "hybrid", "onsite"):
+        return wm
+    text = str(getattr(lead, "raw_post_text", "") or getattr(lead, "raw_text", "") or "")
+    if looks_onsite(text) and not looks_remote(text):
+        return "onsite"
+    if looks_hybrid(text) and not looks_remote(text):
+        return "hybrid"
+    if getattr(lead, "remote", False) or looks_remote(text):
+        return "remote"
+    return "unclear"
 
 
 def age_violation(lead: Lead, settings, db_first_seen: str = "", now: datetime | None = None) -> str:
@@ -732,6 +753,12 @@ def _draft_for_lead(lead: Lead, settings, db: Database, gemini: GeminiClient, pr
         email_meta = {
             "kind": "linkedin" if is_li else ("application" if is_application else "cold"),
             "role_title": role_title or (lead.role or ""),
+            # Explicit user override on pasted / zero-JD posts: target_role must be named in subject + body,
+            # and a work_mode_ask must stay a question (never a false 'your remote role' claim).
+            "target_role": req_role or "",
+            "explicit_target_role": bool(req_role),
+            "work_mode_ask": getattr(lead, "work_mode_ask", "") or "",
+            "jd_work_mode": _post_work_mode(lead),
             "greeting": pinfo.get("greeting") or greeting_line(lead),
             "featured_project": str((ranked[0].name if ranked else role_match.get("featured_project")) or ""),
             "attach_resume": bool(attach_resume),
@@ -1092,7 +1119,10 @@ _AI_STARTUP_RX = re.compile(
 
 
 def is_indian_startup(lead: Lead) -> bool:
-    """True when the lead is an Indian startup (Indian boards/media, .in domain, or Indian city/location)."""
+    """True when the lead is an Indian startup (Indian boards/media, .in domain, or Indian city/location).
+    India is only a preference when config (job_search.eligible_regions / ELIGIBLE_REGIONS) includes India."""
+    if not eligibility.india_selected():
+        return False
     src = (getattr(lead, "source", "") or "").strip().lower()
     if src in _INDIA_SOURCES:
         return True

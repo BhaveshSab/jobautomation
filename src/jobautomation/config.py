@@ -64,6 +64,15 @@ def _float(name: str, default: float) -> float:
         return default
 
 
+def _india_region_selected() -> bool:
+    """True when the configured job-search regions include India (profile.yaml job_search / ELIGIBLE_REGIONS)."""
+    try:
+        from . import eligibility
+        return bool(eligibility.india_selected())
+    except Exception:  # noqa: BLE001
+        return True
+
+
 _SECRET_ENV_KEYS = (
     "GEMINI_API_KEY", "GEMINI_API_KEY2", "GEMINI_API_KEY3", "GEMINI_API_KEY4",
     "HUNTER_API_KEY", "HUNTER_API_KEY2", "HUNTER_API_KEY3",
@@ -260,6 +269,9 @@ class Settings:
 
     # Hard & hybrid policy knobs
     reject_unpaid: bool = field(default_factory=lambda: _bool("REJECT_UNPAID", True))
+    # REQUIRE_REMOTE=1 keeps the remote gate on sourced leads; the actual work-mode / region preferences
+    # live in config/profile.yaml -> job_search (overridable via PREFERRED_WORK_MODES / ELIGIBLE_REGIONS /
+    # ELIGIBLE_TIMEZONES env vars, see eligibility.py). A pasted post is never rejected by this gate.
     require_remote: bool = field(default_factory=lambda: _bool("REQUIRE_REMOTE", True))
     require_explicit_paid_on_jobs: bool = field(default_factory=lambda: _bool("REQUIRE_EXPLICIT_PAID_ON_JOBS", False))
     paste_require_stipend: bool = field(default_factory=lambda: _bool("PASTE_REQUIRE_STIPEND", False))
@@ -288,8 +300,10 @@ class Settings:
     funded_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("FUNDED_DAILY_RESERVED_SLOTS", 4)))
     # Daily India + AI startup guarantee (counted in COMPANIES): at least 3 Indian startups every day,
     # including at least 1 AI startup (Indian AI startup preferred first, then any Indian startup).
-    india_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_DAILY_RESERVED_SLOTS", 3)))
-    india_ai_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_AI_DAILY_RESERVED_SLOTS", 1)))
+    # Driven by config: when profile.yaml job_search.eligible_regions (or ELIGIBLE_REGIONS) does not
+    # include India, the reserved India slots default to 0 instead of hardcoding an India preference.
+    india_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_DAILY_RESERVED_SLOTS", 3 if _india_region_selected() else 0)))
+    india_ai_daily_reserved_slots: int = field(default_factory=lambda: max(0, _int("INDIA_AI_DAILY_RESERVED_SLOTS", 1 if _india_region_selected() else 0)))
     max_candidates_per_run: int = field(default_factory=lambda: _int("MAX_CANDIDATES_PER_RUN", 80))
     max_site_pages: int = field(default_factory=lambda: _int("MAX_SITE_PAGES", 3))
     # Resolve missing company website from funding-news headlines / job boards via web search

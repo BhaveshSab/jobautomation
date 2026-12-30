@@ -198,8 +198,11 @@ def _report_draft_result(lead_id, status, fallback_url, settings, db, bot: Teleg
         send_msg(bot, "ℹ️ Daily draft cap reached — try again tomorrow, or run with --force locally.")
         return status
     reason = (row["last_error"] if row else "") or status
+    from . import eligibility
+    modes_txt = ", ".join(sorted(eligibility.preferred_work_modes())) or "remote"
     send_msg(bot, f"⚠️ Skipped drafting this one.\nReason: {reason}\nLink: {fallback_url}\n\n"
-                  f"(Rules enforced: remote-only, no unpaid/equity-only, no scams/paid programs, non-senior fit.)")
+                  f"(Rules enforced: preferred work modes = {modes_txt} (config job_search), no unpaid/equity-only, "
+                  f"no scams/paid programs, non-senior fit.)")
     return status or "skipped"
 
 
@@ -213,6 +216,7 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
                       "Just paste the full post text here in Telegram and I'll draft it right away.")
         return "fetch_failed"
 
+    raw_post = text
     if extra_note.strip():
         text = f"{text}\n\n[Instructions from Bhavesh for this email]: {extra_note.strip()}"
 
@@ -221,13 +225,10 @@ def draft_from_linkedin_url(url: str, extra_note: str, settings, db, bot: Telegr
     lead.source = "linkedin"
     lead.sources = "linkedin"
     lead.lane = "paste"
-    from .draft_rules import parse_role_mode_request
-    req_role, req_mode = parse_role_mode_request(extra_note)
-    if req_role:
-        lead.role = req_role
-        lead.requested_role = req_role
-    if req_mode:
-        lead.intern_mode = req_mode
+    lead.raw_post_text = raw_post
+    # Separate the post from Bhavesh's instruction: target_role, work_mode_ask (asked as a question) + raw note.
+    from .draft_rules import apply_user_instruction
+    apply_user_instruction(lead, extra_note, raw_post_text=raw_post)
     if author_name:
         parts = author_name.split()
         lead.contact_name = author_name
@@ -318,6 +319,7 @@ def web_lead_from_page(url: str, lines: list[str], emails: list[str], extra_note
     raw_text = role_text
     if apply_text:
         raw_text = role_text.rstrip() + "\n\n--- careers page ---\n" + apply_text
+    raw_post = raw_text
     if extra_note.strip():
         raw_text = raw_text.rstrip() + f"\n\n[Instructions from Bhavesh for this email]: {extra_note.strip()}"
 
@@ -330,8 +332,11 @@ def web_lead_from_page(url: str, lines: list[str], emails: list[str], extra_note
     lead.sources = "paste"
     lead.lane = "paste"
     lead.source_url = final_url or url
+    lead.raw_post_text = raw_post
+    from .draft_rules import apply_user_instruction
+    apply_user_instruction(lead, extra_note, raw_post_text=raw_post)
     role = (sl.get("role") or "").strip()
-    if role and (not lead.role or lead.role == "Remote internship (post)"):
+    if role and not getattr(lead, "requested_role", "") and (not lead.role or lead.role == "Remote internship (post)"):
         lead.role = role[:90]
     return lead
 
@@ -642,6 +647,7 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
             return draft_from_web_url(wurl, rest, settings, db, bot, **deps)
 
     if len(t) >= 40:
+        from .draft_rules import apply_user_instruction, split_post_and_instruction
         from .enrich import Enricher
         from .gemini import GeminiClient
         from .profile import load_profile
@@ -649,7 +655,13 @@ def handle_text_message(text: str, settings, db, bot: TelegramBot, **deps) -> st
         st.paste_require_email = False
         st.auto_gmail_drafts = True
         st.send_mode = "draft"
-        lead, note = collect_paste_text(t)
+        # Separate the pasted post from Bhavesh's own instruction (e.g. a trailing "ask them for remote AI
+        # intern available" line): the post is judged as data, the instruction as a high-priority user override.
+        post_text, instruction = split_post_and_instruction(t)
+        lead, note = collect_paste_text(post_text)
+        lead.raw_post_text = post_text
+        lead.lane = "paste"
+        apply_user_instruction(lead, instruction, raw_post_text=post_text)
         send_msg(bot, "📝 Got your pasted post — drafting an email and saving to Gmail Drafts…")
         gemini = deps.get("gemini") or GeminiClient(st)
         enricher = deps.get("enricher") or Enricher(st, db, gemini=gemini)

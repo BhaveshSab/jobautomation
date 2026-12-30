@@ -17,17 +17,26 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
-from . import http
+from . import eligibility, http
 from .company_search import parse_bing_results
 
 log = logging.getLogger("jobauto.ats_discovery")
 
-DEFAULT_QUERIES = [
-    'site:jobs.ashbyhq.com ("software engineer intern" OR "backend intern" OR "AI intern") ("India" OR "Remote")',
-    'site:job-boards.greenhouse.io ("intern") ("Node" OR "NestJS" OR "FastAPI" OR "RAG") ("India" OR "Remote")',
-    'site:boards.greenhouse.io ("software engineer intern" OR "backend intern") ("India" OR "Remote")',
-    'site:jobs.ashbyhq.com ("full stack intern" OR "frontend intern" OR "founding engineer intern") remote',
-]
+
+def default_queries() -> list[str]:
+    """ATS search operators built from config job_search (eligible_regions + preferred_work_modes).
+    Default config ('india' + 'remote') yields '("India" OR "Remote")' — no hardcoded region/mode."""
+    loc = eligibility.region_query_terms()
+    mode = eligibility.primary_mode_word()
+    return [
+        f'site:jobs.ashbyhq.com ("software engineer intern" OR "backend intern" OR "AI intern") ({loc})',
+        f'site:job-boards.greenhouse.io ("intern") ("Node" OR "NestJS" OR "FastAPI" OR "RAG") ({loc})',
+        f'site:boards.greenhouse.io ("software engineer intern" OR "backend intern") ({loc})',
+        f'site:jobs.ashbyhq.com ("full stack intern" OR "frontend intern" OR "founding engineer intern") {mode}',
+    ]
+
+
+DEFAULT_QUERIES = default_queries()
 
 _ASHBY_RE = re.compile(r"jobs\.ashbyhq\.com/([A-Za-z0-9][A-Za-z0-9_-]{1,60})", re.I)
 _GREENHOUSE_RE = re.compile(

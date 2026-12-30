@@ -8,7 +8,7 @@ from .draft_rules import (
     classify_role_kind, cold_opening_line, intro_line, role_probabilities, recipient_kind,
     effective_intern_mode, is_india_company, normalize_intern_mode,
     pick_closer, is_role_inbox, greeting_first_name, opener_tier, technical_artifact, jd_only_text,
-    is_placeholder_role,
+    is_placeholder_role, normalize_work_mode_ask, availability_question,
 )
 from .jobpost import application_instructions
 
@@ -410,6 +410,26 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     explicit_mode = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
     intern_mode = effective_intern_mode(lead)
     intro_for_prompt = intro_line(role_kind, intern_mode)
+    # Explicit user instruction on copy-pasted / zero-JD posts (kept out of <target_data> as trusted instruction).
+    user_instruction = str(getattr(lead, "user_instruction", "") or "").strip()
+    work_mode_ask = normalize_work_mode_ask(getattr(lead, "work_mode_ask", "") or "")
+    availability_q = availability_question(work_mode_ask)
+    user_instruction_block = ""
+    if user_instruction or work_mode_ask:
+        ui_lines = ["=== USER INSTRUCTION FOR THIS EMAIL (HIGHEST PRIORITY — OBEY; NEVER OVERRIDES TRUTH RULES) ==="]
+        if user_instruction:
+            ui_lines.append(f'- Bhavesh\'s instruction for this post: "{user_instruction}"')
+        if req_role:
+            ui_lines.append(f'- Target role: name "{req_role}" exactly in the subject and in the body; never swap it for another role.')
+        if work_mode_ask in ("remote", "hybrid"):
+            ui_lines.append(
+                f'- Work-mode ask: {work_mode_ask}. Ask politely whether they would be open to a {work_mode_ask} '
+                f'arrangement, for example: "{availability_q}". Frame it strictly as a question about availability; '
+                f'NEVER state or imply that the posted role, job or company is {work_mode_ask}.')
+        ui_lines.append(
+            "- If this instruction conflicts with a style rule below, follow the instruction, but never invent facts, "
+            "never claim the post says something it does not, and keep the mandatory intro line and sign-off.")
+        user_instruction_block = "\n".join(ui_lines) + "\n\n"
     role_probs = role_probabilities(lead.role or "", lead.raw_text or "", getattr(lead, "site_text", "") or "")
     role_prob_top = ", ".join(f"{k}: {round(v * 100)}%" for k, v in sorted(role_probs.items(), key=lambda kv: -kv[1])[:3])
     if closer is None and not is_li:
@@ -597,7 +617,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
                              "for Tier 3.)")
     else:
         _site_context = site_excerpt or "(no site text fetched — if this is a funding-only lead, apply the stealth rule)"
-    post_text = jd_only_text(lead.raw_text or "")
+    post_text = jd_only_text(getattr(lead, "raw_post_text", "") or lead.raw_text or "")
 
     # Everything scraped or pasted from outside lives inside <target_data> as untrusted data.
     target_data_inner = (
@@ -720,6 +740,11 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         work_lines.append(
             f'- TARGET ROLE (explicitly requested by Bhavesh in Telegram): "{req_role}". '
             "Use this exact role in the subject and body; never swap it for another role from the post.")
+    if work_mode_ask in ("remote", "hybrid"):
+        work_lines.append(
+            f"- WORK-MODE ASK (explicit user instruction): ask politely whether they would be open to a {work_mode_ask} "
+            f'arrangement (for example: "{availability_q}"). This is an availability QUESTION, never an assertion that the '
+            f"posted role is {work_mode_ask}.")
     if intern_mode == "both":
         why = ("This company is Indian or has an India office" if (is_india_company(lead) and not explicit_mode)
                else "Bhavesh requested remote and summer")
@@ -814,7 +839,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
                         "problem/failure mode, a specific public technical artifact/stack area, or the exact open role.")
     prompt = f"""{(DRAFT_SYSTEM_PROMPT_COMPACT + cold_rules if compact else DRAFT_SYSTEM_PROMPT)}
 
-=== VERIFIED CANDIDATE PROFILE & RULES ===
+{user_instruction_block}=== VERIFIED CANDIDATE PROFILE & RULES ===
 {facts}
 
 === LANE TEMPLATE GUIDANCE ===

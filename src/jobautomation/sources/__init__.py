@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from ..config import REPO_ROOT
+from .. import eligibility
 from . import ats, bluesky, boards, gullyhire, hn, rss, yc
 
 log = logging.getLogger("jobauto.sources")
@@ -81,7 +82,8 @@ def collect_all(settings, db=None) -> list:
     if hn_cfg.get("who_is_hiring", True):
         def _wh():
             try:
-                return hn.fetch_who_is_hiring(min(hn_days, max_post_age), remote_only=True,
+                return hn.fetch_who_is_hiring(min(hn_days, max_post_age),
+                                              remote_only=eligibility.work_mode_allowed("remote"),
                                               max_age_days=min(hn_days, max_post_age))
             except TypeError:
                 return hn.fetch_who_is_hiring(min(hn_days, max_post_age))
@@ -159,9 +161,9 @@ def collect_all(settings, db=None) -> list:
                 merged.append(e)
         stage("ats-discovered", lambda: ats.fetch_watchlist(merged[len(watchlist_cfg.get("watchlist", []) or []):]))
 
-    # ---- GullyHire (Indian startup intern/fresher roles via public MCP) ----
+    # ---- GullyHire (Indian startup intern/fresher roles via public MCP) — only when config regions include India ----
     gh_cfg = feeds_cfg.get("gullyhire", {}) or {}
-    if gh_cfg.get("enabled", True):
+    if gh_cfg.get("enabled", True) and eligibility.india_selected():
         def _gh():
             got = gullyhire.fetch_gullyhire(settings, gh_cfg)
             if db is not None:

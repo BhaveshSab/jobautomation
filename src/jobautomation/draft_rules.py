@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import re
 
+from . import eligibility
+
 # ---------------------------------------------------------------------------
 # role-aware intro line (AI / frontend / full-stack / backend / ... picked from the company + role)
 # ---------------------------------------------------------------------------
@@ -348,12 +350,17 @@ def is_india_company(lead) -> bool:
 
 
 def effective_intern_mode(lead, *, include_india: bool = True) -> str:
-    """Explicit Telegram work type wins; else India-linked companies ask for remote + summer (cold emails only);
-    else remote only."""
+    """Explicit Telegram work type wins. The 'remote + Summer 2027' default for Indian companies is an
+    AUTO-DISCOVERY rule (Gmail job alerts / sourced leads) gated by config (job_search.india_dual_mode_default
+    and eligible_regions containing India); a post the user pastes manually follows the post itself and asks
+    for a remote internship unless Bhavesh explicitly requested another work type."""
     m = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
     if m:
         return m
-    if include_india and is_india_company(lead):
+    src = str(getattr(lead, "source", "") or "").strip().lower()
+    manual_paste = src in ("paste", "linkedin", "wellfound") or str(getattr(lead, "lane", "") or "").lower() == "paste"
+    if (include_india and not manual_paste and is_india_company(lead)
+            and eligibility.india_dual_mode_default() and eligibility.india_selected()):
         return "both"
     return "remote_only"
 
@@ -399,6 +406,196 @@ def parse_role_mode_request(text: str) -> tuple[str, str]:
     if len(cleaned) > 80 or len(cleaned.split()) > 8:
         return "", mode
     return cleaned[:80], mode
+
+
+# ---------------------------------------------------------------------------
+# Explicit user instruction on copy-pasted / zero-JD posts
+#   raw_post_text  = the pasted post itself (what the company wrote)
+#   user_instruction = Bhavesh's own note/ask typed with the post (never shown to the model as post data)
+#   target_role (= lead.requested_role) and work_mode_ask are parsed from that instruction.
+# ---------------------------------------------------------------------------
+
+_WORK_MODE_ASK_SYNONYMS = {
+    "remote": "remote", "wfh": "remote", "work from home": "remote", "work-from-home": "remote",
+    "hybrid": "hybrid", "on-site": "onsite", "onsite": "onsite", "in-office": "onsite", "in office": "onsite",
+}
+
+
+def normalize_work_mode_ask(value: str) -> str:
+    """Normalize a work-mode ask to remote | hybrid | onsite (or '' when unknown)."""
+    v = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    if not v:
+        return ""
+    if v in _WORK_MODE_ASK_SYNONYMS:
+        return _WORK_MODE_ASK_SYNONYMS[v]
+    for key, mode in _WORK_MODE_ASK_SYNONYMS.items():
+        if re.search(r"\b" + re.escape(key) + r"\b", v):
+            return mode
+    return ""
+
+
+def availability_question(work_mode_ask: str) -> str:
+    """Polite availability question for an explicit user work-mode ask (never an assertion about the JD)."""
+    m = normalize_work_mode_ask(work_mode_ask)
+    if m == "hybrid":
+        return "Would you be open to a hybrid arrangement?"
+    if m == "remote":
+        return "Would you be open to a remote arrangement?"
+    if m == "onsite":
+        return "Would an onsite arrangement be possible for this role?"
+    return ""
+
+
+# Trailing line(s) of a pasted message that are instructions to the bot, not part of the post.
+_INSTRUCTION_LINE_RX = re.compile(
+    r"^\s*(?:ask|tell|mention|say|note|please|pls|make\s+sure|check|write|apply\s+for|target|instruction|ps|p\.s\.|also)\b",
+    re.I)
+_INSTRUCTION_CUE_RX = re.compile(r"\b(?:ask|tell|mention|say|check|note|instruction|make\s+sure|write)\b", re.I)
+_INLINE_INSTRUCTION_RX = re.compile(
+    r"(?:^|[.!?]\s+)((?:ask\s+(?:them|him|her)|tell\s+(?:them|him|her)|mention\s+that|please\s+ask|"
+    r"also\s+ask|and\s+ask\s+(?:them|for))\b[^.!?\n]{3,160})", re.I)
+
+
+def split_post_and_instruction(text: str) -> tuple[str, str]:
+    """Split a pasted Telegram message into (post_text, instruction).
+
+    'Hiring a AI Intern ... There's no JD. Email me at dk@ambitio.in ...\\nask them for remote AI intern available'
+      -> post_text = the post, instruction = 'ask them for remote AI intern available'
+    Only trailing instruction-looking lines (or a trailing 'ask them ...' sentence on the last line) are split off;
+    normal post lines such as 'Apply for this role' stay in the post.
+    """
+    raw = str(text or "")
+    lines = raw.splitlines()
+    # 1) trailing instruction line(s)
+    idx = len(lines)
+    found: list[str] = []
+    for i in range(len(lines) - 1, -1, -1):
+        s = lines[i].strip()
+        if not s:
+            if found:
+                break
+            continue
+        if _INSTRUCTION_LINE_RX.match(s) and len(s) <= 200:
+            found.insert(0, s)
+            idx = i
+            continue
+        break
+    if found:
+        instr = " ".join(found).strip()
+        looks_like_post_line = bool(re.match(r"^\s*apply\s+for\s+(?:this|the)\b", instr, re.I))
+        if _INSTRUCTION_CUE_RX.search(instr) and not looks_like_post_line:
+            post = "\n".join(lines[:idx]).rstrip()
+            if len(post) >= 40:
+                return post, instr
+    # 2) trailing 'ask them ...' sentence at the end of the last non-empty line
+    m_instr = None
+    for m in _INLINE_INSTRUCTION_RX.finditer(raw):
+        m_instr = m
+    if m_instr:
+        start = m_instr.start(1)
+        post = raw[:start].rstrip()
+        instr = raw[start:].strip()
+        if len(post) >= 40 and len(instr) <= 200:
+            return post, instr
+    return raw, ""
+
+
+_ROLE_PHRASE_RX = re.compile(
+    r"\b((?:[A-Za-z][A-Za-z0-9+#/.-]*\s+){0,3}?(?:intern(?:ship)?|engineer|developer|analyst|designer|scientist|"
+    r"manager|architect|consultant|specialist|sde|swe))\b", re.I)
+_ROLE_STOPWORDS = {
+    "remote", "hybrid", "onsite", "on-site", "on", "site", "for", "the", "a", "an", "ask", "them", "him", "her",
+    "about", "if", "whether", "role", "position", "opening", "available", "availability", "hiring", "open", "to",
+    "any", "please", "and", "or", "only", "summer", "is", "are", "have", "has", "they", "with", "this", "that",
+    "intern", "internship",
+}
+
+
+def _role_from_instruction(phrase: str) -> str:
+    """Extract a role title from a free-form instruction: 'ask them for remote AI intern available' -> 'AI Intern'."""
+    s = re.sub(r"\s+", " ", str(phrase or "")).strip()
+    if not s:
+        return ""
+    m = _ROLE_PHRASE_RX.search(s)
+    if not m:
+        return ""
+    tokens = [t for t in m.group(1).split() if t]
+    while tokens and tokens[0].strip(".,;:").lower() in _ROLE_STOPWORDS:
+        tokens.pop(0)
+    if not tokens:
+        return ""
+    if all(t.strip(".,;:").lower() in _ROLE_STOPWORDS for t in tokens):
+        return ""
+    out = []
+    for t in tokens[:5]:
+        t = t.strip(".,;:")
+        if not t:
+            continue
+        out.append(t if (t.isupper() and len(t) <= 4) else t[:1].upper() + t[1:])
+    role = " ".join(out).strip()
+    return role if len(role) >= 3 else ""
+
+
+def parse_user_instruction(text: str) -> tuple[str, str, str]:
+    """Parse Bhavesh's explicit instruction attached to a pasted post.
+
+    Returns (target_role, work_mode_ask, extra_note):
+      'ask them for remote AI intern available' -> ('AI Intern', 'remote', 'ask them for remote AI intern available')
+      'Backend Intern Remote Only'               -> ('Backend Intern', '', 'Backend Intern Remote Only')
+      'focus on backend'                         -> ('', '', 'focus on backend')
+    """
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return "", "", ""
+    target_role, mode = parse_role_mode_request(raw)
+    if re.match(r"^\s*(?:ask|check|tell|mention|please|pls|make\s+sure|note|find\s+out)\b", raw, re.I):
+        target_role = ""      # an instruction sentence is not itself a role title
+    work_mode_ask = ""
+    # Explicit availability ask: "ask them for remote ...", "check if they are open to hybrid", "ask about remote"
+    ask_phrase = ""
+    m = re.search(r"\b(?:ask|check|inquire|find\s+out)\b[^.\n]{0,40}?\b(?:for|about|if|whether|regarding|on)\b\s+(.{2,90})",
+                  raw, re.I)
+    if not m:
+        m = re.search(r"\b(?:ask|tell)\s+(?:them|him|her|the\s+\w+)\s+(.{2,90})", raw, re.I)
+    if m:
+        ask_phrase = m.group(1)
+    elif re.search(r"\b(?:ask|check)\b[^.\n]{0,30}\b(?:remote|hybrid|on[- ]?site|wfh|work\s+from\s+home)\b", raw, re.I):
+        ask_phrase = raw
+    if ask_phrase:
+        work_mode_ask = normalize_work_mode_ask(ask_phrase)
+        if not target_role:
+            cand = _role_from_instruction(ask_phrase)
+            if cand:
+                target_role = cand
+    if not target_role and not mode:
+        # A bare role mention ("for the AI Intern role") without an ask cue
+        if re.search(r"\b(?:role|position|intern|internship|engineer|developer|analyst|designer|scientist)\b", raw, re.I):
+            target_role = _role_from_instruction(raw)
+    if mode and not work_mode_ask and mode in ("remote_only", "both", "summer_only"):
+        # "Remote Only" style note is an explicit request, not an availability question
+        work_mode_ask = ""
+    return target_role, work_mode_ask, raw
+
+
+def apply_user_instruction(lead, instruction: str, *, raw_post_text: str = ""):
+    """Attach a pasted post's explicit user instruction to the lead (target role, work-mode ask, raw note)."""
+    raw = re.sub(r"[ \t]+", " ", str(instruction or "")).strip()
+    if raw_post_text and not getattr(lead, "raw_post_text", ""):
+        lead.raw_post_text = raw_post_text
+    if not raw:
+        return lead
+    target_role, work_mode_ask, extra_note = parse_user_instruction(raw)
+    req_role, req_mode = parse_role_mode_request(raw)
+    target_role = target_role or req_role
+    lead.user_instruction = extra_note or raw
+    if target_role:
+        lead.requested_role = target_role
+        lead.role = target_role
+    if req_mode:
+        lead.intern_mode = req_mode
+    if work_mode_ask:
+        lead.work_mode_ask = work_mode_ask
+    return lead
 
 
 def has_valid_intro(text: str) -> bool:
@@ -1396,6 +1593,30 @@ def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", r
     return _insert_intro_after_first_sentence(t, line)
 
 
+_AVAILABILITY_ASK_RX = re.compile(
+    r"\b(?:open\s+to|consider|considering|possible|okay\s+with|ok\s+with|fine\s+with|flexible\s+(?:on|with|about)|"
+    r"scope\s+for|chance\s+of|opportunit(?:y|ies)\s+for|whether)\b[^?\n]{0,70}\b(?:remote|hybrid|work\s+from\s+home|wfh|on[- ]?site)\b"
+    r"|\b(?:remote|hybrid|work\s+from\s+home|wfh)\b[^?\n]{0,50}\?",
+    re.I)
+
+
+def _ensure_availability_ask(text: str, *, lead, is_linkedin: bool = False) -> str:
+    """When Bhavesh explicitly asked to check a work mode (work_mode_ask) and the post itself is not remote,
+    make sure the draft asks about it as a polite availability QUESTION instead of asserting the role is remote."""
+    q = availability_question(getattr(lead, "work_mode_ask", "") or "")
+    if not q:
+        return text
+    wm = str(getattr(lead, "work_mode", "") or "").strip().lower()
+    if wm == "remote" or (getattr(lead, "remote", False) and wm != "onsite"):
+        return text                      # the post itself is remote: no need to ask about remote availability
+    t = (text or "").rstrip()
+    if _AVAILABILITY_ASK_RX.search(t):
+        return text
+    if not t:
+        return q
+    return t + (" " if is_linkedin else " ") + q
+
+
 def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str = "", company_text: str = "",
                         role_kind: str = "") -> str:
     if is_linkedin:
@@ -1498,6 +1719,7 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
                                company_text=company_text, role_kind=rk)
     rest = _ensure_intro(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title, role_kind=rk,
                          company_text=company_text, is_application=is_application)
+    rest = _ensure_availability_ask(rest, lead=lead, is_linkedin=is_linkedin)
 
     include_closer = (not is_linkedin) and (not is_application)
     kind = recipient_kind(str(getattr(lead, "contact_role", "") or ""))
@@ -1555,7 +1777,8 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     return out, {"closer_key": closer_key or "", "closer": closer or "", "greeting": greeting,
                  "recipient_kind": kind, "role_kind": rk,
                  "intern_mode": effective_intern_mode(lead, include_india=not is_application),
-                 "intro_line": intro_line(rk, effective_intern_mode(lead, include_india=not is_application))}
+                 "intro_line": intro_line(rk, effective_intern_mode(lead, include_india=not is_application)),
+                 "work_mode_ask": normalize_work_mode_ask(getattr(lead, "work_mode_ask", "") or "")}
 
 
 # ---------------------------------------------------------------------------
