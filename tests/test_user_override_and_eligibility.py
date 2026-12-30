@@ -502,3 +502,68 @@ def test_apply_for_role_and_resume_track_draft_recovers_from_short_body(settings
     codes = json.loads(out.audit_json).get("hard", [])
     assert "ROLE_KEYWORD_MISMATCH" not in codes
     assert "AVAILABILITY_REMOTE_ONSITE_MISMATCH" not in codes
+
+
+def test_repaste_with_explicit_role_matches_old_post_under_company_cooldown(settings, db, monkeypatch):
+    """An earlier failed paste stored the instruction inside raw_text and scraped a broader role;
+    re-pasting the same post with the now-split instruction must regenerate that row, not hit cooldown."""
+    from jobautomation import pipeline as pl
+    from jobautomation import review
+    from jobautomation.sources import collect_paste_text
+
+    monkeypatch.setattr(pl, "fetch_site_text_detailed", lambda *a, **k: ("", {}))
+    monkeypatch.setattr(pl, "_apply_careers_instructions", lambda *a, **k: False)
+    monkeypatch.setattr(review, "ensure_gmail_draft", lambda *a, **k: None)
+
+    old = Lead(company="Kanini", domain="kanini.com", company_domain="kanini.com", source="paste",
+               role="Product Engineering Data Analytics & AI",
+               raw_text=KANINI_MSG, contact_email="internships@kanini.com", verify_status="valid",
+               status="enriched", last_error="draft failed validation after retry: body 57 words outside allowed range")
+    old_id = db.insert_lead(old)
+
+    post, instr = dr.split_post_and_instruction(KANINI_MSG)
+    lead, _ = collect_paste_text(post)
+    lead.raw_post_text = post
+    lead.lane = "paste"
+    dr.apply_user_instruction(lead, instr, raw_post_text=post)
+    assert lead.role == "Product Engineering" and lead.requested_role == "Product Engineering"
+    assert pl._same_post_lead_id(db, lead) == old_id
+
+    body = (
+        "Hi team,\n\n"
+        "Reaching out about the Product Engineering internship at KANINI. I'm a 3rd-year EE student at "
+        "PEC Chandigarh looking for a remote internship. The 2027 and 2028 internship opening caught my "
+        "attention because I have spent the last year building backend systems end to end, including a "
+        "ledger ERP where row locks and double-entry checks keep duplicate payments from posting, and an "
+        "audit platform where a refusal gate and verbatim citations keep wrong answers at zero, checked by "
+        "a 62-case harness. I would be glad to contribute to Product Engineering with that backend focus. "
+        "My CV is attached.\n\n"
+        "Thanks,\nBhavesh Sabnani"
+    )
+
+    class FakeGem:
+        available = True
+
+        def classify_lead(self, combined, **kw):
+            return {"work_mode": "unclear", "pay_status": "unknown"}
+
+        def draft_email(self, p):
+            return {
+                "fit": "backend", "subject": "Application: Product Engineering", "body": body,
+                "matched_project": "VendorBridge", "resume_track": "backend", "one_line_hook": "backend",
+                "attach_resume": True, "personalization_evidence": "2027 and 2028 graduating batches",
+                "apply_deadline": "", "linkedin_comment": "", "linkedin_dm": "",
+                "linkedin_connect_note": "", "reason": "pasted post",
+            }
+
+    class FakeEnricher:
+        def enrich(self, lead):
+            pass
+
+    status = pl.process_lead(lead, settings, db, FakeGem(), FakeEnricher(), _min_profile(),
+                             skip_cap=True, force=False)
+    assert status != "duplicate"
+    assert lead.id == old_id
+    assert status == "drafted"
+    assert lead.resume_track == "backend"
+    assert "Product Engineering" in lead.subject

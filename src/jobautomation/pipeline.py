@@ -1485,12 +1485,15 @@ def _same_post_lead_id(db: Database, lead: Lead) -> int | None:
         if sig and _post_signature(rraw) == sig:
             return int(row["id"])
         r_role = _norm_role(row["role"] or "")
-        if new_role and r_role and new_role != r_role:
-            continue  # clearly a different role at the same company
         r_tokens = _post_tokens(rraw)
         if not r_tokens:
             continue
         overlap = len(new_tokens & r_tokens) / max(1, min(len(new_tokens), len(r_tokens)))
+        # An explicit user target_role (e.g. "Product Engineering") can differ from the role scraped
+        # from the old pasted post ("Product Engineering Data Analytics & AI"): high post overlap wins.
+        if (new_role and r_role and new_role != r_role
+                and not (getattr(lead, "requested_role", "") and overlap >= 0.6)):
+            continue  # clearly a different role at the same company
         if overlap >= 0.5 and fuzzy_id is None:
             fuzzy_id = int(row["id"])
     return fuzzy_id
