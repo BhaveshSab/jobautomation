@@ -338,11 +338,29 @@ def _bot_lock_is_held() -> bool:
 _SUPERVISOR_LOCK_HANDLE = None
 
 
+def _supervisor_exit_reason(rc, stop_flag: bool) -> str:
+    """What the supervisor does after the child exited.
+
+    'stop'    — the owner pressed ⏹ Stop bot / sent /stop on Telegram (stop flag or STOP_EXIT_CODE): exit, never
+                restart (the pythonw redirector can mask the child's real exit code with 0, hence the flag).
+    'reload'  — source/config changed (RELOAD_EXIT_CODE): start a fresh interpreter with the new code right away.
+    'restart' — crash or normal exit: restart after a short pause.
+    """
+    from .bot import RELOAD_EXIT_CODE, STOP_EXIT_CODE
+    if stop_flag or rc == STOP_EXIT_CODE:
+        return "stop"
+    if rc == RELOAD_EXIT_CODE:
+        return "reload"
+    return "restart"
+
+
 def _cmd_bot_supervisor(args) -> int:
     """Supervisor: keeps ONE `jobauto bot --child` process alive and restarts it with the newest code.
 
     * child exits with RELOAD_EXIT_CODE (42) because src/config changed -> restart immediately (fresh interpreter
       imports the new code; os.execv is NOT usable on Windows because argv paths contain spaces);
+    * child exits after the owner pressed ⏹ Stop bot / sent /stop (STOP_EXIT_CODE or data/bot_stop.flag) -> the
+      supervisor exits too and does NOT restart the daemon until the launcher is run again;
     * child crashes -> log the exit code and restart after 5s (the daemon can no longer die silently).
     The supervisor itself holds data/bot_supervisor.lock so double-clicks never stack supervisors.
     """
@@ -352,7 +370,7 @@ def _cmd_bot_supervisor(args) -> int:
     import sys
     import time as _time
     from .config import REPO_ROOT
-    from .bot import RELOAD_EXIT_CODE
+    from .bot import clear_stop_flag, stop_flag_set
     _ensure_console_streams()
     lock_path = Path(REPO_ROOT) / "data" / "bot_supervisor.lock"
     _SUPERVISOR_LOCK_HANDLE = _lock_file_nonblocking(lock_path)
@@ -367,6 +385,7 @@ def _cmd_bot_supervisor(args) -> int:
     if _SUPERVISOR_LOCK_HANDLE is None:
         print("jobauto bot supervisor already running — exiting (it keeps the daemon alive).")
         return 0
+    clear_stop_flag()   # a stale flag from an earlier Telegram stop must never block this fresh start
     log_path = Path(REPO_ROOT) / "bot.log"
 
     def _note(level: str, msg: str) -> None:
@@ -425,7 +444,12 @@ def _cmd_bot_supervisor(args) -> int:
             _time.sleep(1.0)
         if getattr(args, "once", False):
             return int(rc or 0)
-        if rc == RELOAD_EXIT_CODE:
+        action = _supervisor_exit_reason(rc, stop_flag_set())
+        if action == "stop":
+            clear_stop_flag()
+            _note("INFO", "bot stopped from Telegram — supervisor exiting (launch the bot again to restart)")
+            return 0
+        if action == "reload":
             _note("INFO", "source code changed — supervisor starting the daemon with the new code")
             _time.sleep(0.5)
         else:
@@ -472,7 +496,7 @@ def cmd_bot(args):
         faulthandler.enable(file=_crash_fh, all_threads=True)
     except Exception:  # noqa: BLE001
         _crash_fh = None
-    from .bot import RELOAD_EXIT_CODE, run_bot
+    from .bot import RELOAD_EXIT_CODE, STOP_EXIT_CODE, run_bot
     try:
         out = run_bot(settings, db, max_cycles=1 if args.once else None)
     except KeyboardInterrupt:
@@ -482,6 +506,8 @@ def cmd_bot(args):
         return 1
     if out == RELOAD_EXIT_CODE:
         return RELOAD_EXIT_CODE
+    if out == STOP_EXIT_CODE:
+        return STOP_EXIT_CODE
     return 0
 
 

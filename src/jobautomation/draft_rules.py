@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import re
 
+from . import eligibility
+
 # ---------------------------------------------------------------------------
 # role-aware intro line (AI / frontend / full-stack / backend / ... picked from the company + role)
 # ---------------------------------------------------------------------------
@@ -159,6 +161,8 @@ def _strong_ai_company(company_text: str) -> bool:
 
 def classify_role_kind(role_title: str = "", raw_text: str = "", company_text: str = "") -> str:
     """Pick the most likely intern role kind for this company/role (never hard-coded to backend)."""
+    if is_placeholder_role(role_title):
+        role_title = ""
     scores = _role_scores(role_title, raw_text, company_text)
     if max(scores.values(), default=0.0) <= 0.0:
         return DEFAULT_ROLE_KIND
@@ -184,6 +188,117 @@ def classify_role_kind(role_title: str = "", raw_text: str = "", company_text: s
     return best
 
 
+# Subject role wording must match the role kind used in the intro line and closer
+# (e.g. subject "Backend infra for lending APIs" with a "remote AI internship" intro is a mismatch).
+_SUBJECT_ROLE_LABELS = {
+    "ai": "AI", "fullstack": "Full-stack", "frontend": "Frontend", "backend": "Backend",
+    "data": "Data", "mobile": "Mobile", "devops": "DevOps", "software": "Software",
+}
+# Only role-context words count: a kind word right before a role noun ("backend intern", "AI role") or
+# a role-ish word ("backend infra", "frontend work"). Plain tech/domain mentions ("React 19", "AI agents",
+# "data pipelines") are never rewritten, so subjects never turn into nonsense.
+_SUBJECT_ROLE_CTX = (r"(?:intern(?:ship)?s?|role|roles|position|opening|opportunity|engineer(?:ing)?|"
+                     r"developer|analyst|scientist|specialist|associate|infra(?:structure)?|work|team|track)")
+_SUBJECT_KIND_RXS: tuple[tuple[str, re.Pattern], ...] = tuple(
+    (kind, re.compile(r"\b(?:" + toks + r")\b(?=(?:\s+[A-Za-z0-9+#./-]+){0,2}\s+" + _SUBJECT_ROLE_CTX + r"\b)", re.I))
+    for kind, toks in (
+        ("fullstack", r"full[- ]?stack|fullstack"),
+        ("frontend", r"front[- ]?end"),
+        ("backend", r"back[- ]?end|server[- ]side"),
+        ("mobile", r"mobile"),
+        ("devops", r"devops|dev ops|sre|site reliability"),
+        ("ai", r"artificial intelligence|machine learning|deep learning|generative ai|gen ?ai|"
+               r"ai\s*/\s*ml|ml\s*/\s*ai|llms?|ml|ai"),
+        ("data", r"data (?:science|engineer(?:ing)?|analyst|analytics|scientist|intern(?:ship)?)|data|"
+                 r"analytics|business intelligence"),
+        ("software", r"software|sde|swe"),
+    )
+)
+_SUBJECT_MODIFIER_TAIL_RX = re.compile(r"^\s*(?:-| )(?:driven|powered|based|first|native|focused|enabled)\b", re.I)
+
+
+def _subject_matches(subj: str, company: str = "") -> list[tuple[int, int, str]]:
+    """(start, end, kind) for every role-context kind word in the subject, skipping the company name."""
+    protected = []
+    comp = (company or "").strip()
+    if comp:
+        protected = [(m.start(), m.end()) for m in re.finditer(re.escape(comp), subj, re.I)]
+    found: list[tuple[int, int, str]] = []
+    for kind, rx in _SUBJECT_KIND_RXS:
+        for m in rx.finditer(subj):
+            s, e = m.start(), m.end()
+            if any(s < pe and e > ps for ps, pe in protected):
+                continue
+            if _SUBJECT_MODIFIER_TAIL_RX.match(subj[e:]):
+                continue
+            found.append((s, e, kind))
+    found.sort()
+    return found
+
+
+def subject_role_kind(subject: str, company: str = "") -> str:
+    """Role kind explicitly named in the subject (ignores the company name); '' when none is named."""
+    subj = str(subject or "")
+    if not subj.strip():
+        return ""
+    hits = _subject_matches(subj, company)
+    return hits[0][2] if hits else ""
+
+
+def align_subject_role(subject: str, role_kind: str, company: str = "") -> str:
+    """Rewrite role words in a cold-email subject so they name the SAME role kind as the intro/closer.
+
+    'Backend infra for lending APIs' + kind 'ai' -> 'AI infra for lending APIs';
+    'ML intern: RAG and evals' + kind 'ai' -> 'AI intern: RAG and evals'.
+    Only role-context words are touched; company names, tech mentions and modifiers stay intact.
+    """
+    subj = str(subject or "").strip()
+    kind = (role_kind or "").strip().lower()
+    if not subj or kind not in ROLE_PHRASES or kind not in _SUBJECT_ROLE_LABELS:
+        return subject
+    if re.match(r"^\s*application\s*:", subj, re.I):
+        return subject                   # direct applications keep the exact role title in the subject
+    label = _SUBJECT_ROLE_LABELS[kind]
+    lab_low = label.lower()
+    acronym = label in ("AI", "DevOps")
+    hits = _subject_matches(subj, company)
+    if not hits:
+        return subject
+    label_present = False
+    edits: list[tuple[int, int, str]] = []
+    for s, e, k in hits:
+        orig = subj[s:e]
+        low = orig.strip().lower()
+        if k == kind and (low == lab_low or low.startswith(lab_low + " ")):
+            label_present = True
+            continue                         # already names the right role area
+        if label_present:
+            edits.append((s, e, ""))         # drop the conflicting duplicate role word, keep the role noun
+        else:
+            repl = label if (acronym or s == 0 or orig.isupper() or orig[:1].isupper()) else lab_low
+            edits.append((s, e, repl))
+            label_present = True
+    if not edits:
+        return subject
+    out: list[str] = []
+    last = 0
+    for s, e, repl in edits:
+        if s < last:
+            continue
+        out.append(subj[last:s])
+        out.append(repl)
+        last = e
+    out.append(subj[last:])
+    new = "".join(out)
+    new = re.sub(r"\b(" + re.escape(label) + r")\s+\1\b", r"\1", new, flags=re.I)   # "AI AI intern" -> "AI intern"
+    new = re.sub(r"\s{2,}", " ", new).strip()
+    new = re.sub(r"\s+([:;,.)])", r"\1", new)
+    new = re.sub(r"^[\s:;,.\-]+", "", new)
+    if 8 <= len(new) <= 58:
+        return new
+    return subject
+
+
 def normalize_intern_mode(mode: str) -> str:
     """Normalize a work-type request to remote_only | summer_only | both (or '' when unknown)."""
     m = re.sub(r"[\s\-]+", "_", str(mode or "").strip().lower())
@@ -207,7 +322,7 @@ def intro_line(role_kind: str = "", mode: str = "remote_only") -> str:
     m = normalize_intern_mode(mode) or "remote_only"
     role = ROLE_PHRASES[kind]
     if m == "both":
-        return (INTRO_PREFIX_BASE + f"remote {role} internship (depends upon the company), "
+        return (INTRO_PREFIX_BASE + f"remote {role} internship, "
                 "or an onsite role for Summer 2027.")
     if m == "summer_only":
         article = "an" if role[:1].lower() in "aeiou" else "a"
@@ -235,12 +350,17 @@ def is_india_company(lead) -> bool:
 
 
 def effective_intern_mode(lead, *, include_india: bool = True) -> str:
-    """Explicit Telegram work type wins; else India-linked companies ask for remote + summer (cold emails only);
-    else remote only."""
+    """Explicit Telegram work type wins. The 'remote + Summer 2027' default for Indian companies is an
+    AUTO-DISCOVERY rule (Gmail job alerts / sourced leads) gated by config (job_search.india_dual_mode_default
+    and eligible_regions containing India); a post the user pastes manually follows the post itself and asks
+    for a remote internship unless Bhavesh explicitly requested another work type."""
     m = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
     if m:
         return m
-    if include_india and is_india_company(lead):
+    src = str(getattr(lead, "source", "") or "").strip().lower()
+    manual_paste = src in ("paste", "linkedin", "wellfound") or str(getattr(lead, "lane", "") or "").lower() == "paste"
+    if (include_india and not manual_paste and is_india_company(lead)
+            and eligibility.india_dual_mode_default() and eligibility.india_selected()):
         return "both"
     return "remote_only"
 
@@ -286,6 +406,196 @@ def parse_role_mode_request(text: str) -> tuple[str, str]:
     if len(cleaned) > 80 or len(cleaned.split()) > 8:
         return "", mode
     return cleaned[:80], mode
+
+
+# ---------------------------------------------------------------------------
+# Explicit user instruction on copy-pasted / zero-JD posts
+#   raw_post_text  = the pasted post itself (what the company wrote)
+#   user_instruction = Bhavesh's own note/ask typed with the post (never shown to the model as post data)
+#   target_role (= lead.requested_role) and work_mode_ask are parsed from that instruction.
+# ---------------------------------------------------------------------------
+
+_WORK_MODE_ASK_SYNONYMS = {
+    "remote": "remote", "wfh": "remote", "work from home": "remote", "work-from-home": "remote",
+    "hybrid": "hybrid", "on-site": "onsite", "onsite": "onsite", "in-office": "onsite", "in office": "onsite",
+}
+
+
+def normalize_work_mode_ask(value: str) -> str:
+    """Normalize a work-mode ask to remote | hybrid | onsite (or '' when unknown)."""
+    v = re.sub(r"\s+", " ", str(value or "").strip().lower())
+    if not v:
+        return ""
+    if v in _WORK_MODE_ASK_SYNONYMS:
+        return _WORK_MODE_ASK_SYNONYMS[v]
+    for key, mode in _WORK_MODE_ASK_SYNONYMS.items():
+        if re.search(r"\b" + re.escape(key) + r"\b", v):
+            return mode
+    return ""
+
+
+def availability_question(work_mode_ask: str) -> str:
+    """Polite availability question for an explicit user work-mode ask (never an assertion about the JD)."""
+    m = normalize_work_mode_ask(work_mode_ask)
+    if m == "hybrid":
+        return "Would you be open to a hybrid arrangement?"
+    if m == "remote":
+        return "Would you be open to a remote arrangement?"
+    if m == "onsite":
+        return "Would an onsite arrangement be possible for this role?"
+    return ""
+
+
+# Trailing line(s) of a pasted message that are instructions to the bot, not part of the post.
+_INSTRUCTION_LINE_RX = re.compile(
+    r"^\s*(?:ask|tell|mention|say|note|please|pls|make\s+sure|check|write|apply\s+for|target|instruction|ps|p\.s\.|also)\b",
+    re.I)
+_INSTRUCTION_CUE_RX = re.compile(r"\b(?:ask|tell|mention|say|check|note|instruction|make\s+sure|write)\b", re.I)
+_INLINE_INSTRUCTION_RX = re.compile(
+    r"(?:^|[.!?]\s+)((?:ask\s+(?:them|him|her)|tell\s+(?:them|him|her)|mention\s+that|please\s+ask|"
+    r"also\s+ask|and\s+ask\s+(?:them|for))\b[^.!?\n]{3,160})", re.I)
+
+
+def split_post_and_instruction(text: str) -> tuple[str, str]:
+    """Split a pasted Telegram message into (post_text, instruction).
+
+    'Hiring a AI Intern ... There's no JD. Email me at dk@ambitio.in ...\\nask them for remote AI intern available'
+      -> post_text = the post, instruction = 'ask them for remote AI intern available'
+    Only trailing instruction-looking lines (or a trailing 'ask them ...' sentence on the last line) are split off;
+    normal post lines such as 'Apply for this role' stay in the post.
+    """
+    raw = str(text or "")
+    lines = raw.splitlines()
+    # 1) trailing instruction line(s)
+    idx = len(lines)
+    found: list[str] = []
+    for i in range(len(lines) - 1, -1, -1):
+        s = lines[i].strip()
+        if not s:
+            if found:
+                break
+            continue
+        if _INSTRUCTION_LINE_RX.match(s) and len(s) <= 200:
+            found.insert(0, s)
+            idx = i
+            continue
+        break
+    if found:
+        instr = " ".join(found).strip()
+        looks_like_post_line = bool(re.match(r"^\s*apply\s+for\s+(?:this|the)\b", instr, re.I))
+        if _INSTRUCTION_CUE_RX.search(instr) and not looks_like_post_line:
+            post = "\n".join(lines[:idx]).rstrip()
+            if len(post) >= 40:
+                return post, instr
+    # 2) trailing 'ask them ...' sentence at the end of the last non-empty line
+    m_instr = None
+    for m in _INLINE_INSTRUCTION_RX.finditer(raw):
+        m_instr = m
+    if m_instr:
+        start = m_instr.start(1)
+        post = raw[:start].rstrip()
+        instr = raw[start:].strip()
+        if len(post) >= 40 and len(instr) <= 200:
+            return post, instr
+    return raw, ""
+
+
+_ROLE_PHRASE_RX = re.compile(
+    r"\b((?:[A-Za-z][A-Za-z0-9+#/.-]*\s+){0,3}?(?:intern(?:ship)?|engineer|developer|analyst|designer|scientist|"
+    r"manager|architect|consultant|specialist|sde|swe))\b", re.I)
+_ROLE_STOPWORDS = {
+    "remote", "hybrid", "onsite", "on-site", "on", "site", "for", "the", "a", "an", "ask", "them", "him", "her",
+    "about", "if", "whether", "role", "position", "opening", "available", "availability", "hiring", "open", "to",
+    "any", "please", "and", "or", "only", "summer", "is", "are", "have", "has", "they", "with", "this", "that",
+    "intern", "internship",
+}
+
+
+def _role_from_instruction(phrase: str) -> str:
+    """Extract a role title from a free-form instruction: 'ask them for remote AI intern available' -> 'AI Intern'."""
+    s = re.sub(r"\s+", " ", str(phrase or "")).strip()
+    if not s:
+        return ""
+    m = _ROLE_PHRASE_RX.search(s)
+    if not m:
+        return ""
+    tokens = [t for t in m.group(1).split() if t]
+    while tokens and tokens[0].strip(".,;:").lower() in _ROLE_STOPWORDS:
+        tokens.pop(0)
+    if not tokens:
+        return ""
+    if all(t.strip(".,;:").lower() in _ROLE_STOPWORDS for t in tokens):
+        return ""
+    out = []
+    for t in tokens[:5]:
+        t = t.strip(".,;:")
+        if not t:
+            continue
+        out.append(t if (t.isupper() and len(t) <= 4) else t[:1].upper() + t[1:])
+    role = " ".join(out).strip()
+    return role if len(role) >= 3 else ""
+
+
+def parse_user_instruction(text: str) -> tuple[str, str, str]:
+    """Parse Bhavesh's explicit instruction attached to a pasted post.
+
+    Returns (target_role, work_mode_ask, extra_note):
+      'ask them for remote AI intern available' -> ('AI Intern', 'remote', 'ask them for remote AI intern available')
+      'Backend Intern Remote Only'               -> ('Backend Intern', '', 'Backend Intern Remote Only')
+      'focus on backend'                         -> ('', '', 'focus on backend')
+    """
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not raw:
+        return "", "", ""
+    target_role, mode = parse_role_mode_request(raw)
+    if re.match(r"^\s*(?:ask|check|tell|mention|please|pls|make\s+sure|note|find\s+out)\b", raw, re.I):
+        target_role = ""      # an instruction sentence is not itself a role title
+    work_mode_ask = ""
+    # Explicit availability ask: "ask them for remote ...", "check if they are open to hybrid", "ask about remote"
+    ask_phrase = ""
+    m = re.search(r"\b(?:ask|check|inquire|find\s+out)\b[^.\n]{0,40}?\b(?:for|about|if|whether|regarding|on)\b\s+(.{2,90})",
+                  raw, re.I)
+    if not m:
+        m = re.search(r"\b(?:ask|tell)\s+(?:them|him|her|the\s+\w+)\s+(.{2,90})", raw, re.I)
+    if m:
+        ask_phrase = m.group(1)
+    elif re.search(r"\b(?:ask|check)\b[^.\n]{0,30}\b(?:remote|hybrid|on[- ]?site|wfh|work\s+from\s+home)\b", raw, re.I):
+        ask_phrase = raw
+    if ask_phrase:
+        work_mode_ask = normalize_work_mode_ask(ask_phrase)
+        if not target_role:
+            cand = _role_from_instruction(ask_phrase)
+            if cand:
+                target_role = cand
+    if not target_role and not mode:
+        # A bare role mention ("for the AI Intern role") without an ask cue
+        if re.search(r"\b(?:role|position|intern|internship|engineer|developer|analyst|designer|scientist)\b", raw, re.I):
+            target_role = _role_from_instruction(raw)
+    if mode and not work_mode_ask and mode in ("remote_only", "both", "summer_only"):
+        # "Remote Only" style note is an explicit request, not an availability question
+        work_mode_ask = ""
+    return target_role, work_mode_ask, raw
+
+
+def apply_user_instruction(lead, instruction: str, *, raw_post_text: str = ""):
+    """Attach a pasted post's explicit user instruction to the lead (target role, work-mode ask, raw note)."""
+    raw = re.sub(r"[ \t]+", " ", str(instruction or "")).strip()
+    if raw_post_text and not getattr(lead, "raw_post_text", ""):
+        lead.raw_post_text = raw_post_text
+    if not raw:
+        return lead
+    target_role, work_mode_ask, extra_note = parse_user_instruction(raw)
+    req_role, req_mode = parse_role_mode_request(raw)
+    target_role = target_role or req_role
+    lead.user_instruction = extra_note or raw
+    if target_role:
+        lead.requested_role = target_role
+        lead.role = target_role
+    if req_mode:
+        lead.intern_mode = req_mode
+    if work_mode_ask:
+        lead.work_mode_ask = work_mode_ask
+    return lead
 
 
 def has_valid_intro(text: str) -> bool:
@@ -696,7 +1006,12 @@ def _shingles(words: list[str], n: int = 3) -> set[tuple]:
     return {tuple(words[i:i + n]) for i in range(0, max(0, len(words) - n + 1))}
 
 
-def is_company_summary_opener(sentence: str, company: str = "", company_text: str = "") -> bool:
+def is_company_summary_opener(sentence: str, company: str = "", company_text: str = "",
+                              technical: bool = False) -> bool:
+    """True when sentence 1 just summarizes what the company sells/builds.
+
+    technical=True (Tier-1 opener quoting the fetched technical page) skips the company_text overlap test,
+    because the technical page snippet is stored inside company_text and overlap there is expected."""
     s = (sentence or "").strip()
     if not s:
         return False
@@ -727,7 +1042,7 @@ def is_company_summary_opener(sentence: str, company: str = "", company_text: st
         return True
     if _GENERIC_COMPANY_VERB_RX.match(s):
         return True
-    if company_text:
+    if company_text and not technical:
         sw = _content_words(s)
         if len(sw) >= 3:
             comp_sh = _shingles(_content_words(company_text), 3)
@@ -883,6 +1198,20 @@ _SIGNOFF_LINE_RX = re.compile(
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
 _ROLE_PLACEHOLDERS = {"", "remote internship (post)", "unknown", "unknown role", "unknown company",
                       "cold startup", "startup", "cold", "cold outreach", "general", "any"}
+# Role fields that are really notes/labels scraped from a post, not an actual role title
+# (e.g. "YC company hiring now (cold internship pitch)") must never be quoted in an email.
+_ROLE_PLACEHOLDER_RX = re.compile(
+    r"\(\s*cold\b|\bcold (?:internship|outreach|pitch|email)\b|\bhiring now\b|\byc company\b|"
+    r"\bremote internship \(post\)\b|\bgeneral (?:internship|application|role)\b|\bunknown\b|"
+    r"\bno role\b|\bnot stated\b|\bopen application\b", re.I)
+
+
+def is_placeholder_role(role: str = "") -> bool:
+    """True when the stored role is empty or a scraped label/note rather than a real role title."""
+    r = re.sub(r"\s+", " ", str(role or "")).strip(" .,-")
+    if not r or r.lower() in _ROLE_PLACEHOLDERS:
+        return True
+    return bool(_ROLE_PLACEHOLDER_RX.search(r))
 _NUMBERED_START_RX = re.compile(r"^\s*\d{1,2}[a-z]?[.)]\s+", re.I)
 _OLD_INTRO_RX = _ANY_INTRO_RX
 
@@ -1149,7 +1478,10 @@ def opener_is_acceptable(sentence: str, *, tier: int, company: str = "", company
         return False
     if _OPENER_BANNED_RX.search(s):
         return False
-    if is_company_summary_opener(s, company, company_text):
+    if _ROLE_PLACEHOLDER_RX.search(s):
+        return False                      # scraped label / note quoted as the role ("cold internship pitch")
+    if is_company_summary_opener(s, company, company_text,
+                                 technical=(tier == 1 and bool(_TECH_OPENER_RX.search(s)))):
         return False
     if len(s.split()) > OPENER_MAX_WORDS + 4:
         return False
@@ -1165,7 +1497,7 @@ def cold_opening_line(company: str = "", role: str = "", role_kind: str = "") ->
     'Reaching out about the <role> role at <Company>.' — zero flattery, zero site summary."""
     comp = re.sub(r"\s+", " ", str(company or "")).strip(" .,-")
     r = re.sub(r"\s+", " ", str(role or "")).strip(" .,-")
-    if r and r.lower() not in _ROLE_PLACEHOLDERS and len(r) <= 60 and _ROLE_LIKE_RX.search(r):
+    if not is_placeholder_role(r) and len(r) <= 60 and _ROLE_LIKE_RX.search(r):
         return f"{COLD_OPENING_PREFIX} the {r} role at {comp}." if comp else f"{COLD_OPENING_PREFIX} the {r} role."
     kind = (role_kind or "").strip().lower()
     phrase = ROLE_PHRASES.get(kind, ROLE_PHRASES[DEFAULT_ROLE_KIND])
@@ -1222,7 +1554,8 @@ def _ensure_cold_opening(text: str, *, is_linkedin: bool, is_application: bool, 
         first = ""
     else:
         opening = cold_opening_line(comp, role, role_kind)
-        if is_company_summary_opener(first, comp, company_text) or _COLD_REDUNDANT_ASK_RX.match(first):
+        if (is_company_summary_opener(first, comp, company_text) or _COLD_REDUNDANT_ASK_RX.match(first)
+                or _ROLE_PLACEHOLDER_RX.search(first)):
             first = ""
     tail = f"{first} {rest}".strip() if first else rest.strip()
     return f"{opening} {tail}".strip() if tail else opening
@@ -1260,6 +1593,30 @@ def _ensure_intro(text: str, *, is_linkedin: bool, lead, role_title: str = "", r
     return _insert_intro_after_first_sentence(t, line)
 
 
+_AVAILABILITY_ASK_RX = re.compile(
+    r"\b(?:open\s+to|consider|considering|possible|okay\s+with|ok\s+with|fine\s+with|flexible\s+(?:on|with|about)|"
+    r"scope\s+for|chance\s+of|opportunit(?:y|ies)\s+for|whether)\b[^?\n]{0,70}\b(?:remote|hybrid|work\s+from\s+home|wfh|on[- ]?site)\b"
+    r"|\b(?:remote|hybrid|work\s+from\s+home|wfh)\b[^?\n]{0,50}\?",
+    re.I)
+
+
+def _ensure_availability_ask(text: str, *, lead, is_linkedin: bool = False) -> str:
+    """When Bhavesh explicitly asked to check a work mode (work_mode_ask) and the post itself is not remote,
+    make sure the draft asks about it as a polite availability QUESTION instead of asserting the role is remote."""
+    q = availability_question(getattr(lead, "work_mode_ask", "") or "")
+    if not q:
+        return text
+    wm = str(getattr(lead, "work_mode", "") or "").strip().lower()
+    if wm == "remote" or (getattr(lead, "remote", False) and wm != "onsite"):
+        return text                      # the post itself is remote: no need to ask about remote availability
+    t = (text or "").rstrip()
+    if _AVAILABILITY_ASK_RX.search(t):
+        return text
+    if not t:
+        return q
+    return t + (" " if is_linkedin else " ") + q
+
+
 def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str = "", company_text: str = "",
                         role_kind: str = "") -> str:
     if is_linkedin:
@@ -1273,7 +1630,9 @@ def _fix_summary_opener(text: str, *, is_linkedin: bool, lead, role_title: str =
     if has_valid_intro(first) or first == intro_line(_lead_role_kind(lead, role_title, role_kind, company_text),
                                                      effective_intern_mode(lead)):
         return text
-    if is_company_summary_opener(first, getattr(lead, "company", "") or "", company_text):
+    tier = opener_tier(lead, company_text, _lead_role_kind(lead, role_title, role_kind, company_text))["tier"]
+    if is_company_summary_opener(first, getattr(lead, "company", "") or "", company_text,
+                                 technical=(tier == 1 and bool(_TECH_OPENER_RX.search(first)))):
         opener = _role_opener(lead, role_title, role_kind=role_kind, company_text=company_text)
         return opener + (f" {rest}" if rest else "")
     return text
@@ -1360,6 +1719,7 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
                                company_text=company_text, role_kind=rk)
     rest = _ensure_intro(rest, is_linkedin=is_linkedin, lead=lead, role_title=role_title, role_kind=rk,
                          company_text=company_text, is_application=is_application)
+    rest = _ensure_availability_ask(rest, lead=lead, is_linkedin=is_linkedin)
 
     include_closer = (not is_linkedin) and (not is_application)
     kind = recipient_kind(str(getattr(lead, "contact_role", "") or ""))
@@ -1417,7 +1777,8 @@ def postprocess_body(body: str, *, lead, profile: dict | None = None, ranked=Non
     return out, {"closer_key": closer_key or "", "closer": closer or "", "greeting": greeting,
                  "recipient_kind": kind, "role_kind": rk,
                  "intern_mode": effective_intern_mode(lead, include_india=not is_application),
-                 "intro_line": intro_line(rk, effective_intern_mode(lead, include_india=not is_application))}
+                 "intro_line": intro_line(rk, effective_intern_mode(lead, include_india=not is_application)),
+                 "work_mode_ask": normalize_work_mode_ask(getattr(lead, "work_mode_ask", "") or "")}
 
 
 # ---------------------------------------------------------------------------

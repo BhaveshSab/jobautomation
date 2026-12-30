@@ -45,11 +45,13 @@ def collect_jsearch(settings) -> list[dict]:
     if not key:
         return []
     rows: list[dict] = []
+    from .. import eligibility
     try:
         r = http.get(
             "https://jsearch.p.rapidapi.com/search",
-            params={"query": "software engineer internship remote in India", "page": "1", "num_pages": "1",
-                    "country": "in", "date_posted": "month"},
+            params={"query": eligibility.jsearch_query("software engineer internship"), "page": "1", "num_pages": "1",
+                    "country": (str(os.environ.get("JSEARCH_COUNTRY", "") or "").strip().lower()
+                                or eligibility.jsearch_country()), "date_posted": "month"},
             headers={"X-RapidAPI-Key": key, "X-RapidAPI-Host": "jsearch.p.rapidapi.com"},
             timeout=25,
         )

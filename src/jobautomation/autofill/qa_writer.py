@@ -11,7 +11,8 @@ Two-stage post-processing (never silently rewrites factual claims):
     EXPANDED_ACRONYM, SPELLED_NUMBER, AI_CLICHE (stem/inflection aware), WEAK_OPENER,
     CANNED_CLOSER, REDUNDANT_RECAP, ROBOTIC_LINK_INTRO, REPEATED_OPENER,
     REPEATED_LEAD_PROJECT, REPEATED_CLOSER, REPEATED_LINK, FACT_UNVERIFIED, FORBIDDEN_CLAIM,
-    UNIT_MISMATCH, LOGIN_WALLED_URL, MISSING_REPO_URL, ROLE_TITLE_MISMATCH, EM_DASH,
+    UNIT_MISMATCH, LOGIN_WALLED_URL, MISSING_REPO_URL, ROLE_TITLE_MISMATCH, ROLE_KEYWORD_MISMATCH,
+    AVAILABILITY_REMOTE_ONSITE_MISMATCH, EM_DASH,
     SEMICOLON_CHAIN, LENGTH_OVERFLOW, LENGTH_UNDERFLOW, MISSING_CONTRACTIONS.
 
 Hard rules:
@@ -1216,43 +1217,31 @@ def _any_advantage_surfaced(text: str, advantages: list[str], facts: Facts) -> b
     return False
 
 
-# ---------------------------------------------------------------- role-family guards (new)
-# Role-family FIRST-PERSON identity claims ("as a backend developer", "I'm a mobile engineer", "my frontend
-# development ...") only — never bare stack mentions (a fullstack pitch legitimately cites Kubernetes or a
-# backend lane). Used only for ROLE_KEYWORD_MISMATCH.
-_FAMILY_RX = {
-    "mobile": re.compile(r"(?:i\s*(?:am|'m)\s+an?\s+|as\s+an?\s+|my\s+)(?:mobile|android|ios|flutter|react\s*native)\s+(?:engineer|developer|intern(?:ship)?|engineering|development)\b", re.I),
-    "fullstack": re.compile(r"(?:i\s*(?:am|'m)\s+an?\s+|as\s+an?\s+|my\s+)(?:full[- ]?stack|fullstack|mern|mean[- ]?stack)\s+(?:engineer|developer|intern(?:ship)?|engineering|development)\b", re.I),
-    "backend": re.compile(r"(?:i\s*(?:am|'m)\s+an?\s+|as\s+an?\s+|my\s+)back[- ]?end\s+(?:engineer|developer|intern(?:ship)?|engineering|development)\b", re.I),
-    "frontend": re.compile(r"(?:i\s*(?:am|'m)\s+an?\s+|as\s+an?\s+|my\s+)front[- ]?end\s+(?:engineer|developer|intern(?:ship)?|engineering|development)\b", re.I),
-    "devops": re.compile(r"(?:i\s*(?:am|'m)\s+an?\s+|as\s+an?\s+|my\s+)(?:devops|site reliability)\s+(?:engineer|developer|intern(?:ship)?)\b", re.I),
-}
+# ---- remote-availability claim guardrails (pasted / zero-JD posts with an explicit user work-mode ask) ----
+_REMOTE_CLAIM_RXS: tuple[re.Pattern, ...] = (
+    re.compile(r"\b(?:your|the|this|that)\s+remote\s+(?:[A-Za-z0-9+#/.-]+\s+){0,3}"
+               r"(?:role|position|opening|job|internship)\b", re.I),
+    re.compile(r"\b(?:applying|applied|apply)\s+for\s+(?:your|the|this)\s+remote\b", re.I),
+    re.compile(r"\b(?:role|position|opening|job|internship)\s+is\s+(?:fully\s+|100%\s+|completely\s+)?remote\b", re.I),
+    re.compile(r"\bremote\s+(?:role|position|opening|internship)\s+(?:at|with)\s+", re.I),
+)
+_ASK_QUESTION_RX = re.compile(
+    r"\b(?:would\s+you\s+be\s+open|are\s+you\s+open|would\s+the\s+team\s+be\s+open|is\s+(?:the|this)\s+(?:role|position|opening)\s+remote|"
+    r"whether|any\s+chance|any\s+scope|could\s+(?:this|the)\s+(?:role|position)\s+be|do\s+you\s+(?:consider|accept|hire)|"
+    r"can\s+(?:this|the)\s+role\s+be|open\s+to\s+a\s+(?:remote|hybrid))\b", re.I)
 
 
-_ROLE_TITLE_FAMILY_RX = {
-    "mobile": re.compile(r"\b(?:mobile|android|ios|flutter|react\s*native)\b", re.I),
-    "fullstack": re.compile(r"\b(?:full[- ]?stack|fullstack|mern|mean[- ]?stack)\b", re.I),
-    "backend": re.compile(r"\bback[- ]?end\b", re.I),
-    "frontend": re.compile(r"\bfront[- ]?end\b", re.I),
-    "devops": re.compile(r"\b(?:devops|sre)\b", re.I),
-}
-
-
-def _role_family(title: str) -> str:
-    t = (title or "").lower()
-    for fam, rx in _ROLE_TITLE_FAMILY_RX.items():
-        if rx.search(t):
-            return fam
-    return ""
-
-
-def _first_other_role_family(text: str, target_family: str) -> str:
-    for fam, rx in _FAMILY_RX.items():
-        if fam == target_family:
-            continue
-        if rx.search(text or ""):
-            return fam
-    return ""
+def _sentence_around(text: str, pos: int) -> str:
+    """Return the sentence containing character offset ``pos`` (terminators: . ! ? newline)."""
+    start = 0
+    for mark in (".", "!", "?", "\n"):
+        idx = text.rfind(mark, 0, pos)
+        if idx + 1 > start:
+            start = idx + 1
+    ends = [text.find(mark, pos) for mark in (".", "!", "?", "\n")]
+    ends = [e for e in ends if e != -1]
+    end = min(ends) + 1 if ends else len(text)
+    return text[start:end]
 
 
 def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str, int, int],
@@ -1492,7 +1481,10 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 f"answer focuses on {referenced[0]} but omits its repo link — add 'Repo: {ref_github}'")
 
     # role title fidelity (never drop "Intern" / inflate the title)
-    if job_title:
+    meta = email_meta or {}
+    target_role = str(meta.get("target_role") or "").strip()
+    explicit_target = bool(meta.get("explicit_target_role")) and bool(target_role)
+    if job_title and not explicit_target:
         jt = job_title.strip()
         m_intern = re.search(r"\s+(intern|internship)$", jt, re.I)
         base = jt[:m_intern.start()].strip() if m_intern else ""
@@ -1502,6 +1494,43 @@ def lint_structured(text: str, *, facts: Facts, jd_excerpt: str, tier: tuple[str
                 add("ROLE_TITLE_MISMATCH", "hard", m.span(),
                     f"role title {m.group(0)!r} drops 'Intern' — the posting title is {jt!r}")
                 break
+
+    # explicit user target_role on pasted / zero-JD posts: the requested role must be named in subject AND body.
+    # This replaces ROLE_TITLE_MISMATCH for user-specified roles (the user's target_role wins over scraped titles).
+    if explicit_target:
+        core = re.sub(r"\s+(?:intern(?:ship)?|role|position|opening|job)$", "", target_role, flags=re.I).strip() or target_role
+        parts = [p for p in re.split(r"\s+", core) if p]
+        role_rx = re.compile(r"\b" + r"[\s/-]+".join(re.escape(p) for p in parts) + r"\b", re.I)
+        # the mandatory intro line ("looking for a remote <area> internship") does not count as naming the
+        # requested role: the body must name it explicitly (e.g. "Reaching out about the AI Intern role")
+        body_no_intro = INTRO_RX.sub(" ", t)
+        if not role_rx.search(body_no_intro):
+            add("ROLE_KEYWORD_MISMATCH", "hard", (0, len(t)),
+                f"draft does not name the requested role {target_role!r} in the body — use the exact role Bhavesh asked for")
+        elif subject and not role_rx.search(subject):
+            add("ROLE_KEYWORD_MISMATCH", "hard", (0, len(subject)),
+                f"subject {subject!r} does not name the requested role {target_role!r} — use the exact role Bhavesh asked for")
+
+    # false remote claims on strictly onsite posts: a remote work-mode ask must stay an availability QUESTION
+    # ("Would you be open to a remote arrangement?"), never an assertion like "your remote role".
+    if mode == "email":
+        jd_wm = str(meta.get("jd_work_mode") or "").strip().lower()
+        jd_src = jd_excerpt or ""
+        strict_onsite = jd_wm == "onsite" or (
+            bool(re.search(r"\b(?:on[- ]?site[- ]only|in[- ]person\s+only|fully\s+on[- ]?site|"
+                           r"work\s+from\s+(?:the\s+)?office\s+only|100%\s+on[- ]?site)\b", jd_src, re.I))
+            and not re.search(r"\bremote\b", jd_src, re.I))
+        if strict_onsite:
+            for rx in _REMOTE_CLAIM_RXS:
+                for m in rx.finditer(t):
+                    sent = _sentence_around(t, m.start())
+                    if "?" in sent or _ASK_QUESTION_RX.search(sent) or re.search(
+                            r"\blooking\s+for\b|\breaching\s+out\s+about\b", sent, re.I):
+                        continue
+                    add("AVAILABILITY_REMOTE_ONSITE_MISMATCH", "hard", m.span(),
+                        f"the posting is strictly onsite but the draft claims the role is remote ({m.group(0)!r}) — "
+                        "ask about remote availability as a question instead (e.g. 'Would you be open to a remote arrangement?')")
+                    break
 
     # ---- 8. punctuation, length, contractions ----
     m = _EMDASH_RX.search(t)

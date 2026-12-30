@@ -8,6 +8,7 @@ from .draft_rules import (
     classify_role_kind, cold_opening_line, intro_line, role_probabilities, recipient_kind,
     effective_intern_mode, is_india_company, normalize_intern_mode,
     pick_closer, is_role_inbox, greeting_first_name, opener_tier, technical_artifact, jd_only_text,
+    is_placeholder_role, normalize_work_mode_ask, availability_question,
 )
 from .jobpost import application_instructions
 
@@ -74,7 +75,7 @@ Project presentation:
 - OPENER METRIC BLEED BAN (HARD): sentence 1 must contain ZERO numbers or metrics from your own projects/proof bank (e.g. 153, 558, 62, 17, 451, 692, 14, 3, 0). Never attribute your own eval numbers to the company's paper, note, or research. Your metrics belong only in the project lines, next to the project name.
 - MANDATORY INTRO LINE: ALWAYS include the exact intro sentence from the HARD FORMAT RULES right after sentence 1, never dropped. Supported forms:
   remote only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship."
-  remote or onsite Summer 2027: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship (depends upon the company), or an onsite role for Summer 2027."
+  remote or onsite Summer 2027: "I'm a 3rd-year EE student at PEC Chandigarh looking for a remote {role} internship, or an onsite role for Summer 2027."
   summer only: "I'm a 3rd-year EE student at PEC Chandigarh looking for a {role} internship for Summer 2027."
   Replace {role} with the intern role this company is MOST LIKELY to hire for, based on the company's product/stack and the role: e.g. "AI" (AI/ML/LLM/RAG/agent startup or role), "frontend", "full-stack", "backend", "software engineering", "data", "mobile", "DevOps". NEVER default to "backend" when the company/role points to another area; the prompt's HARD FORMAT RULES give you the exact sentence to use for this lead.
 - Many-Companies Test: if the opener or subject could go to 500 startups by only swapping the company name, rewrite it.
@@ -409,6 +410,26 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
     explicit_mode = normalize_intern_mode(getattr(lead, "intern_mode", "") or "")
     intern_mode = effective_intern_mode(lead)
     intro_for_prompt = intro_line(role_kind, intern_mode)
+    # Explicit user instruction on copy-pasted / zero-JD posts (kept out of <target_data> as trusted instruction).
+    user_instruction = str(getattr(lead, "user_instruction", "") or "").strip()
+    work_mode_ask = normalize_work_mode_ask(getattr(lead, "work_mode_ask", "") or "")
+    availability_q = availability_question(work_mode_ask)
+    user_instruction_block = ""
+    if user_instruction or work_mode_ask:
+        ui_lines = ["=== USER INSTRUCTION FOR THIS EMAIL (HIGHEST PRIORITY — OBEY; NEVER OVERRIDES TRUTH RULES) ==="]
+        if user_instruction:
+            ui_lines.append(f'- Bhavesh\'s instruction for this post: "{user_instruction}"')
+        if req_role:
+            ui_lines.append(f'- Target role: name "{req_role}" exactly in the subject and in the body; never swap it for another role.')
+        if work_mode_ask in ("remote", "hybrid"):
+            ui_lines.append(
+                f'- Work-mode ask: {work_mode_ask}. Ask politely whether they would be open to a {work_mode_ask} '
+                f'arrangement, for example: "{availability_q}". Frame it strictly as a question about availability; '
+                f'NEVER state or imply that the posted role, job or company is {work_mode_ask}.')
+        ui_lines.append(
+            "- If this instruction conflicts with a style rule below, follow the instruction, but never invent facts, "
+            "never claim the post says something it does not, and keep the mandatory intro line and sign-off.")
+        user_instruction_block = "\n".join(ui_lines) + "\n\n"
     role_probs = role_probabilities(lead.role or "", lead.raw_text or "", getattr(lead, "site_text", "") or "")
     role_prob_top = ", ".join(f"{k}: {round(v * 100)}%" for k, v in sorted(role_probs.items(), key=lambda kv: -kv[1])[:3])
     if closer is None and not is_li:
@@ -596,7 +617,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
                              "for Tier 3.)")
     else:
         _site_context = site_excerpt or "(no site text fetched — if this is a funding-only lead, apply the stealth rule)"
-    post_text = jd_only_text(lead.raw_text or "")
+    post_text = jd_only_text(getattr(lead, "raw_post_text", "") or lead.raw_text or "")
 
     # Everything scraped or pasted from outside lives inside <target_data> as untrusted data.
     target_data_inner = (
@@ -605,7 +626,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         f"Source lane(s): {sources} | Source URL: {lead.source_url}\n"
         f"Work mode: {lead.work_mode or ('remote' if lead.remote else 'unclear')} | Pay status: {pay_line}\n"
         f"Funding context (untrusted metadata): {funding_line}\n"
-        f"Role in post/description: {req_role or lead.role}\n"
+        f"Role in post/description: {req_role or (lead.role if not is_placeholder_role(lead.role) else '(not stated — infer the intern role area from the post and site context)')}\n"
         f"Post/article/full-text content:\n{post_text[:(1800 if compact else 6500)]}\n\n"
         f"Company site context (technical page / homepage excerpt):\n{_site_context}\n"
         f"Stack signals spotted locally: {', '.join(lead.stack_hits or []) or 'unknown'}"
@@ -719,11 +740,16 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
         work_lines.append(
             f'- TARGET ROLE (explicitly requested by Bhavesh in Telegram): "{req_role}". '
             "Use this exact role in the subject and body; never swap it for another role from the post.")
+    if work_mode_ask in ("remote", "hybrid"):
+        work_lines.append(
+            f"- WORK-MODE ASK (explicit user instruction): ask politely whether they would be open to a {work_mode_ask} "
+            f'arrangement (for example: "{availability_q}"). This is an availability QUESTION, never an assertion that the '
+            f"posted role is {work_mode_ask}.")
     if intern_mode == "both":
         why = ("This company is Indian or has an India office" if (is_india_company(lead) and not explicit_mode)
                else "Bhavesh requested remote and summer")
         work_lines.append(
-            f"- WORK TYPE: {why}. Ask for a remote internship (depends upon the company) or an onsite role for "
+            f"- WORK TYPE: {why}. Ask for a remote internship or an onsite role for "
             "Summer 2027 (remote AND summer availability); the intro sentence below already says this. "
             "Mention that Bhavesh is open to a remote role or an onsite role for Summer 2027.")
     elif intern_mode == "summer_only":
@@ -813,7 +839,7 @@ def build_draft_prompt(lead, profile: dict, posting: dict | None = None, ranked_
                         "problem/failure mode, a specific public technical artifact/stack area, or the exact open role.")
     prompt = f"""{(DRAFT_SYSTEM_PROMPT_COMPACT + cold_rules if compact else DRAFT_SYSTEM_PROMPT)}
 
-=== VERIFIED CANDIDATE PROFILE & RULES ===
+{user_instruction_block}=== VERIFIED CANDIDATE PROFILE & RULES ===
 {facts}
 
 === LANE TEMPLATE GUIDANCE ===
@@ -873,7 +899,7 @@ ORIGINAL OUTREACH CONTEXT:
 - Company: {lead.company} ({lead.domain})
 - Contact first name: {first or 'unknown'}
 - Original matched project: {lead.matched_project or 'the matched project'}
-- Original role / why now: {lead.role or lead.funding_summary or 'remote internship'}
+- Original role / why now: {lead.role if not is_placeholder_role(lead.role) else ''}{'' if not is_placeholder_role(lead.role) else (lead.funding_summary or 'remote internship')}
 - Original subject: {lead.subject}
 - Original body:
 {lead.body}

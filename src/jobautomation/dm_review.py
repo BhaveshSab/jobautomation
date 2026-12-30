@@ -15,6 +15,11 @@ Nothing is ever typed into or sent from LinkedIn by this dashboard. Each ready r
   * **Copy** — one-click copy without opening LinkedIn.
   * **↻ Regenerate** — queue a different-angle AI version (older queued jobs are discarded).
   * **Undo / Move back** — put a row back into Sent Requests if Draft was clicked by mistake.
+  * **DM template version** picker — six ready LinkedIn DM versions (connection note, full cold DM with all
+    referral details, low-friction ask, alumni, hiring manager/recruiter, gentle follow-up) rendered by
+    dm_templates.py with this row's real details filled in (name, company, role, job id + link, email, phone,
+    resume/portfolio links, JD-matched fit). Picking one fills the box and saves it; Copy / Copy & Open LinkedIn
+    copy whatever is in the box.
 """
 from __future__ import annotations
 
@@ -121,8 +126,52 @@ def update_dm_text(db_path: str, dm_id: int, text: str) -> bool:
     return _with_db(db_path, lambda db: lo.update_row(db, dm_id, dm_text=text))
 
 
+def update_dm_note(db_path: str, dm_id: int, note: str) -> bool:
+    return _with_db(db_path, lambda db: lo.update_row(db, dm_id, note=note))
+
+
 def set_dm_status(db_path: str, dm_id: int, status: str) -> bool:
     return _with_db(db_path, lambda db: lo.update_row(db, dm_id, status=status))
+
+
+def template_versions() -> list[dict]:
+    """The six LinkedIn DM template versions shown in the dashboard picker (key/label/hint)."""
+    from . import dm_templates
+    return [dict(v) for v in dm_templates.VERSIONS]
+
+
+def template_for_row(db_path: str, dm_id: int, version: str) -> dict:
+    """Render one DM template version for a row with every detail filled (name, company, role, job id/link,
+    email, phone, resume/portfolio links, JD-matched fit summary). Read-only: the page decides to save it."""
+    from . import dm_templates
+
+    def _run(db):
+        row = lo.get_row(db, dm_id)
+        if not row:
+            return {"ok": False, "error": "row not found"}
+        job: dict = {}
+        job_url = str(row.get("job_url") or "").strip()
+        if job_url:
+            try:
+                job = lo.get_job_context(db, job_url) or {}   # cached only: never fetch the web on a click
+            except Exception as e:  # noqa: BLE001
+                log.info("job context lookup failed for %s (%s)", job_url, e)
+                job = {}
+        try:
+            from .profile import load_profile
+            profile = load_profile()
+        except Exception as e:  # noqa: BLE001
+            log.info("profile load failed for DM template (%s)", e)
+            profile = {}
+        try:
+            res = dm_templates.render_version(version, row, job=job, profile=profile)
+        except KeyError:
+            return {"ok": False, "error": "unknown template version", "versions": dm_templates.VERSION_KEYS}
+        res["ok"] = True
+        res["row_id"] = int(dm_id)
+        return res
+
+    return _with_db(db_path, _run)
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +389,9 @@ _PAGE = """<!DOCTYPE html>
   button.ghost { border-color:transparent; color:var(--muted); padding:6px 8px; }
   button:disabled { opacity:.5; cursor:default; }
   input[type=number] { width:52px; font:inherit; background:var(--card); color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:5px 6px; }
+  select { font:inherit; background:var(--card); color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:5px 8px; max-width:340px; }
+  .tplrow { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; align-items:center; }
+  .tplhint { font-size:12px; color:var(--muted); flex-basis:100%; }
   main { max-width:980px; margin:0 auto; padding:18px 16px 80px; display:flex; flex-direction:column; gap:22px; }
   section h2 .count { font-weight:400; }
   .list { display:flex; flex-direction:column; gap:12px; }
@@ -401,7 +453,9 @@ _PAGE = """<!DOCTYPE html>
 <div id="toast"></div>
 <script>
 const $ = (id) => document.getElementById(id);
+const TEMPLATE_VERSIONS = __TEMPLATE_VERSIONS__;
 let busy = false;
+let dirty = false;   // a textarea was edited / a template was filled and not saved yet -> refresh() must not clobber it
 
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({headers: {'Content-Type': 'application/json'}}, opts || {}));
@@ -466,7 +520,27 @@ function readyCard(d) {
   const c = cardHead(d, d.status || '', d.status || '');
   const ta = el('textarea');
   ta.value = d.dm_text || '';
+  ta.addEventListener('input', () => { dirty = true; });
   c.appendChild(ta);
+
+  // LinkedIn DM template versions: pick one -> filled with this row's real details (name, company, role,
+  // job id + link, email, phone, resume/portfolio links, JD-matched fit) -> saved -> Copy / Copy & Open LinkedIn.
+  const tplRow = el('div', 'tplrow');
+  tplRow.appendChild(el('label', 'msg', 'DM template version:'));
+  const sel = el('select');
+  sel.appendChild(el('option', '', '— choose a version (AI draft is in the box above) —')).value = '';
+  TEMPLATE_VERSIONS.forEach(v => {
+    const o = el('option', '', v.label);
+    o.value = v.key;
+    if ((d.note || '') === 'tpl:' + v.key) o.selected = true;
+    sel.appendChild(o);
+  });
+  const tplHint = el('span', 'tplhint', '');
+  const applied = TEMPLATE_VERSIONS.find(v => (d.note || '') === 'tpl:' + v.key);
+  if (applied) tplHint.textContent = applied.hint || '';
+  tplRow.append(sel, tplHint);
+  c.appendChild(tplRow);
+
   const act = el('div', 'actions');
   const bCopyOpen = el('button', 'primary', 'Copy & Open LinkedIn');
   const bCopy = el('button', '', 'Copy');
@@ -506,7 +580,20 @@ function readyCard(d) {
   };
   bSave.onclick = async () => {
     await api('/api/dm/' + d.id + '/update', {method: 'POST', body: JSON.stringify({dm_text: ta.value})});
+    dirty = false;
     msg.className = 'msg ok'; msg.textContent = 'Saved.';
+  };
+  sel.onchange = async () => {
+    const key = sel.value;
+    if (!key) return;
+    const r = await api('/api/dm/' + d.id + '/template?version=' + encodeURIComponent(key));
+    if (!r.ok) { tplHint.textContent = 'Could not fill that version (' + (r.error || 'error') + ').'; return; }
+    ta.value = r.text;
+    await api('/api/dm/' + d.id + '/update', {method: 'POST', body: JSON.stringify({dm_text: r.text, note: 'tpl:' + key})});
+    dirty = false;
+    tplHint.textContent = r.hint || '';
+    msg.className = 'msg ok'; msg.textContent = 'Template applied: ' + r.label + ' — edit if needed, then Copy or Copy & Open LinkedIn.';
+    toast('Template filled: ' + r.label);
   };
   bSent.onclick = async () => {
     await api('/api/dm/' + d.id + '/update', {method: 'POST', body: JSON.stringify({status: 'sent'})});
@@ -568,6 +655,7 @@ function renderList(listId, items, makeCard, emptyText) {
 async function refresh() {
   const active = document.activeElement;
   if (active && active.tagName === 'TEXTAREA') return;   // don't clobber what you are editing
+  if (dirty) return;                                      // keep filled template / unsaved edits on screen
   let data;
   try { data = await api('/api/dashboard'); } catch (e) { return; }
   const sum = data.summary || {};
@@ -634,7 +722,7 @@ def make_handler(db_path: str):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path in ("/", "/dm-review", "/dm-review/"):
-                body = _PAGE.encode("utf-8")
+                body = _PAGE.replace("__TEMPLATE_VERSIONS__", json.dumps(template_versions())).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -663,6 +751,24 @@ def make_handler(db_path: str):
                 return
             if path == "/api/summary":
                 _json_response(self, summary(db_path))
+                return
+            if path == "/api/dm-templates":
+                items = template_versions()
+                _json_response(self, {"versions": items, "count": len(items)})
+                return
+            parts = [p for p in path.split("/") if p]
+            # /api/dm/<id>/template?version=<key>  -> one DM template version filled with the row's details
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "dm" and parts[3] == "template":
+                try:
+                    dm_id = int(parts[2])
+                except ValueError:
+                    _json_response(self, {"ok": False, "error": "bad id"}, code=400)
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                version = (qs.get("version") or [""])[0].strip()
+                res = template_for_row(db_path, dm_id, version)
+                code = 200 if res.get("ok") else (404 if res.get("error") == "row not found" else 400)
+                _json_response(self, res, code=code)
                 return
             if path == "/health":
                 _json_response(self, {"ok": True})
@@ -703,6 +809,8 @@ def make_handler(db_path: str):
                         ok = update_dm_text(db_path, dm_id, str(data.get("dm_text") or "")) and ok
                     if data.get("status"):
                         ok = set_dm_status(db_path, dm_id, str(data["status"])) and ok
+                    if "note" in data:
+                        ok = update_dm_note(db_path, dm_id, str(data.get("note") or "")) and ok
                     _json_response(self, {"ok": bool(ok)})
                     return
                 _json_response(self, {"ok": False, "error": "unknown action"}, code=404)

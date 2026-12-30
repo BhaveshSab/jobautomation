@@ -179,6 +179,27 @@ def extract_company(text: str, domain: str = "") -> str:
     return company_from_domain(domain) if domain else ""
 
 
+_ROLE_NOUN_RX = re.compile(
+    r"\b(?:intern(?:ship)?|engineer(?:ing)?|developer|designer|analyst|scientist|architect|consultant|"
+    r"specialist|associate|manager|programmer|trainee|apprentice|fellow|researcher|writer|marketer)\b", re.I)
+# Trailing prose after the role noun in a pasted headline ("AI Intern to work directly with me & Dhruv")
+# is not part of the title and must never be quoted as the role.
+_ROLE_TAIL_CUT_RX = re.compile(
+    r"\s+(?:to|with|who|that|where|which|for|at|in|on|from|working|responsible|joining|available|willing)\b", re.I)
+
+
+def _trim_role_title(cand: str) -> str:
+    """Cut explanatory prose after the role noun: 'AI Intern to work directly with me & Dhruv' -> 'AI Intern'."""
+    s = (cand or "").strip(" -–—:|")
+    m = _ROLE_NOUN_RX.search(s)
+    if not m:
+        return s
+    cut = _ROLE_TAIL_CUT_RX.search(s, m.end())
+    if cut:
+        s = s[:cut.start()].strip(" -–—:|,;")
+    return s
+
+
 def extract_role_title(text: str) -> str:
     """Best-effort job title from the first lines of a pasted post."""
     t = text or ""
@@ -187,17 +208,17 @@ def extract_role_title(text: str) -> str:
         clean = _clean_line(ln)
         if clean and 3 <= len(clean) <= 90 and looks_like_role_title(clean):
             m = re.match(r"(.+?)\s+at\s+[A-Z][\w&.'\- ]{1,40}$", clean)
-            return (m.group(1) if m else clean).strip(" -–—:|")[:90]
+            return _trim_role_title(m.group(1) if m else clean).strip(" -–—:|")[:90]
     m = _ROLE_LINE_RE.search(t)
     if m:
         cand = _clean_line(m.group(1))
         if cand:
-            return _strip_leading_article(cand)[:90]
+            return _trim_role_title(_strip_leading_article(cand))[:90]
     m = _HIRING_TITLE_RE.search(t)
     if m:
         cand = _clean_line(m.group(1))
         if 2 < len(cand) <= 70:
-            return _strip_leading_article(cand)[:90]
+            return _trim_role_title(_strip_leading_article(cand))[:90]
     return ""
 
 

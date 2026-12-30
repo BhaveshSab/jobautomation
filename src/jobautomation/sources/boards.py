@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from .. import http
 from .base import fetch_json, fetch_text, fresh_lead, parse_iso_date, utc_now_iso, within_days
+from .. import eligibility
 from ..textutil import (
     canonical_company_domain, extract_emails, extract_outbound_domain,
     is_blocked_domain, is_freemail, is_summer_intern_text, normalize_domain, strip_html,
@@ -64,8 +65,13 @@ def _is_board_or_ats(url: str) -> bool:
 
 
 def _geo_allowed(loc_text: str) -> bool:
-    # Geo / timezone eligibility is categorized by Gemini downstream (AI first); never pre-drop by location label here.
-    return True
+    """Region eligibility comes from config only (job_search.eligible_regions / ELIGIBLE_REGIONS)."""
+    return eligibility.region_allowed(loc_text)
+
+
+def _remote_preferred() -> bool:
+    """True when config job_search.preferred_work_modes includes remote (all these boards are remote-only)."""
+    return eligibility.work_mode_allowed("remote")
 
 
 def _age_ok(j, title_var, pub: str, max_age_days: int) -> bool:
@@ -110,6 +116,8 @@ def fetch_remotive(params: dict, max_age_days: int = 21, *, db=None, url: str = 
 
     Attribution: source_url/application_link keep the Remotive listing URL and raw_text credits Remotive.
     """
+    if not _remote_preferred():
+        return []
     daily_key = f"remotive_calls_{datetime.now(timezone.utc).date().isoformat()}"
     if db is not None:
         try:
@@ -156,7 +164,7 @@ def fetch_remotive(params: dict, max_age_days: int = 21, *, db=None, url: str = 
             role=title,
             raw_text=text,
             pub_date=pub,
-            remote=True,  # remotive is a remote-only board; geo restriction checked above
+            remote=_remote_preferred(),  # remote-only board; geo restriction checked above via config regions
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
             intern=True if re.search(r"intern", title, re.I) else False,
@@ -170,6 +178,8 @@ def fetch_jobicy(params: dict, max_age_days: int = 14, *, db=None, url: str = "h
 
     tag=internship on Jobicy still returns full-time roles live — jobTypeSlugs/jobType or title must confirm intern.
     """
+    if not _remote_preferred():
+        return []
     if not _poll_allowed(db, "jobicy", float(min_interval_minutes or 60) * 60.0):
         log.info("jobicy 1-hour poll guard active — skipping HTTP request this run")
         return []
@@ -216,7 +226,7 @@ def fetch_jobicy(params: dict, max_age_days: int = 14, *, db=None, url: str = "h
             role=title,
             raw_text=text,
             pub_date=pub,
-            remote=True,
+            remote=_remote_preferred(),
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
             stipend_signal=bool(salary_txt),
@@ -227,6 +237,8 @@ def fetch_jobicy(params: dict, max_age_days: int = 14, *, db=None, url: str = "h
 
 def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21, *, url: str = "https://remoteok.com/api") -> list:
     """RemoteOK API: index 0 is a legal notice -> slice data[1:]; salary_min=0 is NOT paid evidence."""
+    if not _remote_preferred():
+        return []
     data = fetch_json(url or "https://remoteok.com/api", timeout=30)
     if not isinstance(data, list):
         return []
@@ -263,7 +275,7 @@ def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21, *, url: str = 
             role=title,
             raw_text=f"{title}. {desc} | Location: {loc} | Tags: {' '.join(sorted(job_tags))} | Source: RemoteOK listing ({listing_url})"[:4000],
             pub_date=pub,
-            remote=True,
+            remote=_remote_preferred(),
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
             stipend_signal=bool(salary_min > 0) or ("stipend" in haystack.lower()),
@@ -272,12 +284,14 @@ def fetch_remoteok(tag_filter: list[str], max_age_days: int = 21, *, url: str = 
 
 
 def fetch_arbeitnow(pages: int = 2, max_age_days: int = 21) -> list:
+    if not _remote_preferred() and not (eligibility.work_mode_allowed("hybrid") or eligibility.work_mode_allowed("onsite")):
+        return []
     out = []
     for page in range(1, max(1, min(int(pages or 1), 5)) + 1):
         data = fetch_json("https://www.arbeitnow.com/api/job-board-api", params={"page": page})
         jobs = (data or {}).get("data", []) if isinstance(data, dict) else []
         for j in jobs:
-            if not j.get("remote"):
+            if not j.get("remote") and not (eligibility.work_mode_allowed("hybrid") or eligibility.work_mode_allowed("onsite")):
                 continue
             title = j.get("title") or ""
             if excluded_board_title(title):
@@ -303,7 +317,7 @@ def fetch_arbeitnow(pages: int = 2, max_age_days: int = 21) -> list:
                 role=title,
                 raw_text=f"{title}. {desc} | Location: {loc}"[:4000],
                 pub_date=pub,
-                remote=True,
+                remote=_remote_preferred() or bool(j.get("remote")),
                 contact_email=emails[0] if emails else "",
                 candidate_emails=emails[:5],
             ))
@@ -334,39 +348,29 @@ def _tz_offset_hours(val) -> float | None:
 
 
 def himalayas_tz_allows_india(tz_list) -> bool:
-    """Empty/None timezoneRestrictions = unrestricted; otherwise must include UTC+05:30 (5.5)."""
-    if not tz_list or not isinstance(tz_list, list):
-        return True
-    for item in tz_list:
-        off = _tz_offset_hours(item)
-        if off is not None and abs(off - 5.5) < 0.01:
-            return True
-    return False
+    """Timezone restriction check driven by config job_search.eligible_timezones (legacy name kept for callers)."""
+    return eligibility.timezone_allowed(tz_list)
 
 
 def himalayas_location_allows_india(locs) -> bool:
-    """Empty/None locationRestrictions = unrestricted; otherwise must include India."""
-    if not locs or not isinstance(locs, list):
-        return True
-    for loc in locs:
-        l = str(loc or "").strip().lower()
-        if l in ("india", "in") or "india" in l or l in ("worldwide", "anywhere", "global"):
-            return True
-    return False
+    """Location restriction check driven by config job_search.eligible_regions (legacy name kept for callers)."""
+    return eligibility.location_list_allowed(locs)
 
 
 def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
     """Query Himalayas search API with safe pagination + cursor feed on /jobs/api.
 
-    - search: ai_training=hide, employment_type=Intern, timezone=UTC+05:30 (or config override), sort=recent
+    - search: ai_training=hide, employment_type=Intern, timezone=<config eligible timezone>, sort=recent
     - limit ALWAYS <= 20; paginate with page=1..N and cursor=nextCursor on /jobs/api (never offset).
-    - Inspects locationRestrictions & timezoneRestrictions on EVERY job.
+    - Inspects locationRestrictions & timezoneRestrictions on EVERY job (config-driven, see eligibility.py).
     - applicationLink preserved VERBATIM; pubDate recorded with pub_date_is_updated=True.
     """
+    if not _remote_preferred():
+        return []
     base_params = {
         "ai_training": "hide",
         "employment_type": "Intern",
-        "timezone": "UTC+05:30",
+        "timezone": eligibility.primary_timezone(),
         "sort": "recent",
         "limit": 20,
     }
@@ -434,7 +438,7 @@ def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
         title = str(j.get("title") or j.get("jobTitle") or "")
         if excluded_board_title(title):
             continue
-        # Explicit country/location exclusion filtered; timezoneRestrictions NEVER hard-dropped (AI classifies context).
+        # Explicit country/location exclusion filtered via config eligible_regions; timezoneRestrictions are not hard-dropped.
         if not himalayas_location_allows_india(j.get("locationRestrictions")):
             continue
         tz_restrict = j.get("timezoneRestrictions") or []
@@ -485,7 +489,7 @@ def fetch_himalayas(params: dict | None = None, max_age_days: int = 30) -> list:
             raw_text=text,
             pub_date=pub,
             pub_date_is_updated=True,  # pubDate is 'last updated' — use local first_seen_at for age
-            remote=True,
+            remote=_remote_preferred(),
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
             stipend_signal=bool(re.search(r"\d", salary)) or bool(salary.strip()),
@@ -514,6 +518,8 @@ def fetch_weworkremotely(cfg: dict | list | None = None, max_age_days: int = 21)
     """
     from .rss import _items  # reuse sanitized RSS/Atom parser
 
+    if not _remote_preferred():
+        return []
     if isinstance(cfg, list):
         urls, entry_only, max_items = cfg, True, 60
     else:
@@ -570,7 +576,7 @@ def fetch_weworkremotely(cfg: dict | list | None = None, max_age_days: int = 21)
                 role=role,
                 raw_text=f"{role}. {desc[:3000]} | Source: WeWorkRemotely listing ({link})"[:4000],
                 pub_date=pub,
-                remote=True,
+                remote=_remote_preferred(),
                 stipend_signal=bool(re.search(r"(?:\$|₹|EUR|USD)\s?\d[\d,]{2,}", desc[:2000], re.I)),
                 intern=bool(re.search(r"intern", role, re.I)),
             ))
@@ -609,6 +615,8 @@ def fetch_hiredoor(cfg: dict | None = None, max_age_days: int = 30) -> list:
     Never treats hiredoor.in / unstop.com / ATS hosts as company domains. Preserves applicationLink verbatim.
     """
     cfg = cfg or {}
+    if not _remote_preferred():
+        return []
     base = str(cfg.get("base_url") or "https://hiredoor.in").rstrip("/")
     pages = max(1, min(int(cfg.get("pages", 3) or 3), 5))
     internships_only = bool(cfg.get("internships_only", True))
@@ -641,10 +649,11 @@ def fetch_hiredoor(cfg: dict | None = None, max_age_days: int = 30) -> list:
         if internships_only and not is_intern:
             continue
         is_remote = bool(j.get("remote")) or str(j.get("workMode") or "").strip().lower() == "remote"
-        if not is_remote:
+        if not is_remote and not eligibility.work_mode_allowed(str(j.get("workMode") or "").strip().lower()):
             continue
         india_elig = j.get("indiaEligibility")
-        if india_elig is False or str(india_elig).strip().lower() in ("false", "ineligible", "no"):
+        # indiaEligibility is only a gate when config eligible_regions includes India
+        if eligibility.india_selected() and (india_elig is False or str(india_elig).strip().lower() in ("false", "ineligible", "no")):
             continue
         if tech_only:
             skills_str = " ".join(str(s) for s in (j.get("skills") or []) if s)
@@ -693,7 +702,7 @@ def fetch_hiredoor(cfg: dict | None = None, max_age_days: int = 30) -> list:
             role=title,
             raw_text=text,
             pub_date=pub,
-            remote=True,
+            remote=_remote_preferred(),
             contact_email=emails[0] if emails else "",
             candidate_emails=emails[:5],
             stipend_signal=bool(salary_text),

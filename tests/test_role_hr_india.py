@@ -53,8 +53,9 @@ def test_intro_line_variants_and_validation():
     assert dr.intro_line("backend").endswith("remote backend internship.")
     assert dr.intro_line("nonsense").endswith("remote software engineering internship.")
     both = dr.intro_line("backend", "both")
-    assert both == ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
-                    "(depends upon the company), or an onsite role for Summer 2027.")
+    assert both == ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship, "
+                    "or an onsite role for Summer 2027.")
+    assert "depends upon the company" not in both
     summer = dr.intro_line("ai", "summer_only")
     assert summer == "I'm a 3rd-year EE student at PEC Chandigarh looking for an AI internship for Summer 2027."
     for kind, mode in (("backend", "remote_only"), ("backend", "both"), ("ai", "summer_only")):
@@ -718,6 +719,7 @@ def test_daemon_auto_restarts_when_code_changes(settings, monkeypatch):
 
     class FakeBot:
         available = True
+        chat_id = "999"
 
         def get_updates(self, offset=None, timeout=0):
             return []
@@ -1049,8 +1051,8 @@ def test_india_company_defaults_to_remote_summer_and_explicit_mode_wins():
            "In VendorBridge, I built a double-entry ledger with row locks.\n\nThanks,\nBhavesh Sabnani")
     out, info = dr.postprocess_body(raw, lead=lead, attach_resume=True,
                                     role_title="Backend Intern", role_kind="backend")
-    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
-                "(depends upon the company), or an onsite role for Summer 2027.")
+    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship, "
+                "or an onsite role for Summer 2027.")
     assert info["intern_mode"] == "both" and info["intro_line"] == expected
     assert expected in out and dr.has_valid_intro(out)
     # explicit Remote Only from Telegram wins over the India default
@@ -1072,7 +1074,7 @@ def test_india_company_prompt_asks_remote_and_summer():
                 contact_name="Asha Rao", raw_text="Backend intern, Bengaluru, India.")
     prompt = build_draft_prompt(lead, load_profile())
     assert dr.intro_line("backend", "both") in prompt
-    assert "depends upon the company" in prompt and "onsite role for Summer 2027" in prompt
+    assert "depends upon the company" not in prompt and "onsite role for Summer 2027" in prompt
     assert "Indian or has an India office" in prompt
     assert "remote AND summer" in prompt
 
@@ -1086,8 +1088,8 @@ def test_linkedin_post_reply_gets_requested_role_and_mode_intro():
            "In VendorBridge, I built a ledger with row locks.\n\nThanks,\nBhavesh Sabnani")
     out, info = dr.postprocess_body(raw, lead=lead, attach_resume=True, is_linkedin=True,
                                     role_title="Backend Intern", role_kind="backend")
-    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship "
-                "(depends upon the company), or an onsite role for Summer 2027.")
+    expected = ("I'm a 3rd-year EE student at PEC Chandigarh looking for a remote backend internship, "
+                "or an onsite role for Summer 2027.")
     assert info["intro_line"] == expected and expected in out
     prompt = build_draft_prompt(lead, load_profile())
     assert 'TARGET ROLE (explicitly requested by Bhavesh in Telegram): "Backend Intern"' in prompt

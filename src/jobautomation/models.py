@@ -55,6 +55,11 @@ class Lead:
     role: str = ""
     requested_role: str = ""      # explicit role Bhavesh typed in Telegram (post link or /hr), not persisted to DB
     intern_mode: str = ""        # explicit work type from Telegram: remote_only | summer_only | both
+    # Copy-pasted / zero-JD posts: the post text is kept separate from Bhavesh's own instruction
+    # ("ask them for remote AI intern available"), so the instruction never leaks into the post data.
+    raw_post_text: str = ""      # the pasted post itself (raw_text may additionally carry the instruction line)
+    user_instruction: str = ""   # Bhavesh's explicit note for this draft, not persisted to DB
+    work_mode_ask: str = ""      # explicit work-mode ask from the note: remote | hybrid | onsite (asked as a question)
     remote: bool = False
     stipend_signal: bool = False    # paid/stipend signal present (local)
     unpaid_signal: bool = False

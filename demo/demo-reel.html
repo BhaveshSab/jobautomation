@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>jobauto — demo</title>
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#111823; --line:#1e2a38; --txt:#e6edf3; --dim:#8b9cb0;
+    --green:#3fb950; --blue:#58a6ff; --amber:#d29922; --violet:#a371f7; --red:#f85149;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1600px;height:900px;overflow:hidden;background:var(--bg);color:var(--txt);
+    font-family:"Segoe UI",Inter,system-ui,sans-serif}
+  .mono{font-family:"Cascadia Mono",Consolas,"Courier New",monospace}
+
+  #stage{position:absolute;inset:0}
+  .scene{position:absolute;inset:0;padding:64px 84px;opacity:0;transform:translateY(14px);
+    transition:opacity .55s ease, transform .55s ease;pointer-events:none}
+  .scene.on{opacity:1;transform:none}
+
+  /* ---------- shared chrome ---------- */
+  .win{background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden;
+    box-shadow:0 30px 80px rgba(0,0,0,.55)}
+  .bar{height:44px;background:#0d141d;border-bottom:1px solid var(--line);display:flex;align-items:center;
+    gap:10px;padding:0 18px;font-size:14px;color:var(--dim)}
+  .dot{width:11px;height:11px;border-radius:50%;background:#2a3543}
+  .title{margin-left:12px;letter-spacing:.02em}
+  .bar .tag{margin-left:auto;font-size:12px;padding:4px 10px;border:1px solid var(--line);border-radius:999px;color:var(--blue)}
+
+  /* ---------- scene 1: title ---------- */
+  #s1{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:22px}
+  #s1 .kicker{font-size:15px;letter-spacing:.34em;text-transform:uppercase;color:var(--blue)}
+  #s1 h1{font-size:104px;line-height:.95;letter-spacing:-.03em;font-weight:800}
+  #s1 h1 span{color:var(--green)}
+  #s1 .sub{font-size:30px;color:#c9d6e4;max-width:1150px;line-height:1.35}
+  #s1 .meta{display:flex;gap:14px;margin-top:6px}
+  #s1 .pill{font-size:16px;padding:9px 16px;border:1px solid var(--line);border-radius:999px;color:var(--dim);background:#0f1620}
+  #s1 .pill b{color:var(--txt);font-weight:600}
+
+  /* ---------- scene 2: terminal ---------- */
+  #s2 .win{height:660px;display:flex;flex-direction:column}
+  #s2 .body{padding:26px 30px;font-size:17px;line-height:1.62;overflow:hidden}
+  .ln{opacity:0;transition:opacity .18s linear}
+  .ln.on{opacity:1}
+  .c-dim{color:var(--dim)} .c-g{color:var(--green)} .c-b{color:var(--blue)} .c-a{color:var(--amber)}
+  .c-v{color:var(--violet)} .c-w{color:#f0f6fc}
+  .bar-inline{display:inline-block;height:11px;border-radius:3px;background:#1f6feb;vertical-align:middle;margin-left:10px;
+    width:0;transition:width .5s ease}
+  .src{display:flex;justify-content:space-between;max-width:900px}
+  .cursor{display:inline-block;width:9px;height:19px;background:var(--green);vertical-align:-3px;animation:blink 1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .tot{margin-top:14px;font-size:20px}
+
+  /* ---------- scene 3: pipeline ---------- */
+  #s3 h2,#s4 h2,#s5 h2{font-size:34px;letter-spacing:-.02em;margin-bottom:6px}
+  #s3 .hint,#s4 .hint,#s5 .hint{font-size:17px;color:var(--dim);margin-bottom:26px}
+  .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .step{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:15px 17px;
+    opacity:.28;transform:translateY(8px);transition:all .4s ease}
+  .step.on{opacity:1;transform:none;border-color:#2b3f57;box-shadow:0 0 0 1px rgba(88,166,255,.14),0 14px 34px rgba(0,0,0,.35)}
+  .step .n{font-size:12px;color:var(--blue);letter-spacing:.16em}
+  .step .h{font-size:17px;font-weight:650;margin:4px 0 5px}
+  .step .d{font-size:13.5px;color:var(--dim);line-height:1.42}
+  .score{margin-top:20px;display:grid;grid-template-columns:1.05fr 1fr;gap:16px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .card .t{font-size:13px;color:var(--dim);letter-spacing:.12em;text-transform:uppercase;margin-bottom:10px}
+  .row{display:flex;justify-content:space-between;font-size:15px;padding:5px 0;border-bottom:1px dashed #1b2634}
+  .row:last-child{border:0}
+  .row b{font-family:"Cascadia Mono",Consolas,monospace}
+  .plus{color:var(--green)} .minus{color:var(--red)}
+  .gauge{display:flex;align-items:baseline;gap:12px}
+  .gauge .val{font-size:56px;font-weight:800;letter-spacing:-.03em;color:var(--green)}
+
+  /* ---------- scene 4: telegram approval ---------- */
+  #s4 .wrap{display:grid;grid-template-columns:1fr 1fr;gap:26px;align-items:start}
+  .tg{background:#17212b;border:1px solid #26333f;border-radius:16px;padding:18px 20px}
+  .tg .head{font-size:13px;color:#6ab3f3;letter-spacing:.08em;margin-bottom:12px}
+  .tg .co{font-size:22px;font-weight:700}
+  .tg .co small{display:block;font-size:13.5px;color:var(--dim);font-weight:400;margin-top:4px}
+  .kv{font-size:14.5px;color:#c7d4e2;margin-top:9px;display:flex;gap:9px;align-items:center}
+  .badge{font-size:11.5px;padding:3px 8px;border-radius:999px;border:1px solid #2c3c4b;color:var(--green)}
+  .preview{margin-top:14px;background:#0e1620;border:1px solid #223040;border-radius:10px;padding:13px 15px;
+    font-size:13.5px;color:#b8c7d6;line-height:1.6;white-space:pre-wrap}
+  .btns{display:grid;grid-template-columns:1fr 1fr 1fr;gap:9px;margin-top:14px}
+  .btn{background:#243444;border:1px solid #33475b;border-radius:9px;padding:11px 0;text-align:center;font-size:14px;color:#dbe7f3}
+  .btn.press{background:#1f6feb;border-color:#1f6feb;color:#fff;transform:scale(.97)}
+  .result{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;opacity:0;transform:translateY(10px);
+    transition:opacity .4s ease, transform .4s ease}
+  .result.on{opacity:1;transform:none}
+  .result h3{font-size:21px;margin-bottom:12px}
+  .result li{list-style:none;font-size:15px;color:#c2d0de;padding:7px 0 7px 26px;position:relative;border-bottom:1px dashed #1b2634}
+  .result li:last-child{border:0}
+  .result li:before{content:"✓";position:absolute;left:0;color:var(--green);font-weight:700}
+  .result .no:before{content:"✕";color:var(--red)}
+
+  /* ---------- scene 5: autofill ---------- */
+  #s5 .form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px 24px}
+  .fld{display:flex;align-items:center;gap:14px;padding:12px 14px;border:1px solid #1d2836;border-radius:10px;margin-bottom:10px;
+    background:#0d141d;font-size:15px;opacity:.4;transition:all .3s ease}
+  .fld.on{opacity:1;border-color:#2b3f57}
+  .fld .lab{width:210px;color:var(--dim);font-size:13.5px}
+  .fld .val{flex:1;color:#dce8f4}
+  .fld .ok{color:var(--green);font-size:13px}
+  .guard{margin-top:16px;display:flex;gap:14px;align-items:center;background:#141d12;border:1px solid #1f3320;
+    border-radius:12px;padding:14px 18px;font-size:15.5px;color:#a6d8a8}
+  .guard .ic{font-size:20px}
+  .submitbtn{margin-left:auto;padding:10px 18px;border-radius:9px;background:#2b3441;border:1px solid #3b4756;color:#9fb0c1;font-size:14px}
+
+  /* ---------- scene 6: outro ---------- */
+  #s6{display:flex;flex-direction:column;justify-content:center;gap:24px}
+  #s6 h2{font-size:76px;letter-spacing:-.03em;line-height:1.05;font-weight:800}
+  #s6 h2 span{color:var(--green)}
+  #s6 .notes{display:flex;gap:16px;flex-wrap:wrap}
+  #s6 .note{font-size:18px;color:#c2d0de;border:1px solid var(--line);border-radius:12px;padding:14px 20px;background:#0f1620}
+  #s6 .foot{font-size:15px;color:var(--dim);letter-spacing:.06em}
+
+  #fade{position:absolute;inset:0;background:#000;opacity:0;transition:opacity .5s ease;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <!-- 1 -->
+  <section class="scene" id="s1">
+    <div class="kicker mono">jobauto · demo</div>
+    <h1>Outreach that<br><span>never sends</span> without you.</h1>
+    <div class="sub">Finds recently funded startups, YC roles and remote internships — then verifies
+      the right person, drafts a personalised email, and waits for your tap.</div>
+    <div class="meta">
+      <div class="pill"><b>₹0/month</b> stack</div>
+      <div class="pill"><b>Local-first</b> · runs on your machine</div>
+      <div class="pill"><b>Human-approved</b> every send</div>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="scene" id="s2">
+    <div class="win">
+      <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+        <span class="title mono">jobauto run --dry-run</span><span class="tag mono">writes nothing · 0 credits</span></div>
+      <div class="body mono" id="term"></div>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="scene" id="s3">
+    <h2>Credit-first pipeline</h2>
+    <div class="hint">Cheap filters first, paid lookups last — so no credit is spent on a lead that fails an earlier gate.</div>
+    <div class="steps" id="steps">
+      <div class="step"><div class="n">01</div><div class="h">Merge by domain</div><div class="d">Same company from YC, HN and RSS collapses into one lead.</div></div>
+      <div class="step"><div class="n">02</div><div class="h">Deterministic filters</div><div class="d">Age limits, 90-day cooldown, unpaid/volunteer, scam guard.</div></div>
+      <div class="step"><div class="n">03</div><div class="h">Fetch site text</div><div class="d">Careers page and post text read before any score drop.</div></div>
+      <div class="step"><div class="n">04</div><div class="h">One JSON prompt</div><div class="d">Work mode · India-remote eligible · pay evidence · funding stage.</div></div>
+      <div class="step"><div class="n">05</div><div class="h">Balanced score 0–100</div><div class="d">Funding and hiring signal both counted, intent and stack hits added.</div></div>
+      <div class="step"><div class="n">06</div><div class="h">Global sort</div><div class="d">Reserved slots per lane, then highest score wins before any paid call.</div></div>
+      <div class="step"><div class="n">07</div><div class="h">Verify the human</div><div class="d">Waterfall: inline → ZeroBounce → Hunter → Datagma. Catch-all held.</div></div>
+      <div class="step"><div class="n">08</div><div class="h">Draft &amp; validate</div><div class="d">Personalised email from verified facts only; links checked.</div></div>
+      <div class="step"><div class="n">09</div><div class="h">Your approval</div><div class="d">Approve · regenerate · skip. Nothing leaves without it.</div></div>
+    </div>
+    <div class="score">
+      <div class="card">
+        <div class="t">Score breakdown · one lead</div>
+        <div class="row"><span>Funding ≤ 14 days</span><b class="plus">+25</b></div>
+        <div class="row"><span>Role posted ≤ 7 days</span><b class="plus">+30</b></div>
+        <div class="row"><span>Remote · intern intent</span><b class="plus">+15</b></div>
+        <div class="row"><span>Stack matches</span><b class="plus">+20</b></div>
+        <div class="row"><span>Onsite penalty</span><b class="minus">−15</b></div>
+      </div>
+      <div class="card">
+        <div class="t">Result</div>
+        <div class="gauge"><span class="val mono" id="scoreVal">0</span><span class="mono" style="color:#8b9cb0">/ 100</span></div>
+        <div style="font-size:14.5px;color:#8b9cb0;margin-top:6px">Above threshold → enrichment starts from the top of the queue down,
+          and stops at the daily cap.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 -->
+  <section class="scene" id="s4">
+    <h2>The approval gate</h2>
+    <div class="hint">Every draft lands as a card. Send mode defaults to a Gmail draft, so even approval stays reversible.</div>
+    <div class="wrap">
+      <div class="tg">
+        <div class="head mono">jobauto · draft ready</div>
+        <div class="co">Northwind Labs<small>Seed · 6 days ago · remote (India eligible)</small></div>
+        <div class="kv"><span class="badge">email valid</span><span class="badge">2 verifiers</span><span class="badge">personalised</span></div>
+        <div class="preview mono">Hi — saw the seed round and the backend role you posted this week.
+I've shipped two small Python services end to end: one queues work
+reliably, one trims a slow query path. Repo links below if useful.</div>
+        <div class="btns">
+          <div class="btn" id="bApprove">✓ Approve</div>
+          <div class="btn" id="bRegen">↻ Regenerate</div>
+          <div class="btn" id="bSkip">✕ Skip</div>
+        </div>
+      </div>
+      <div class="result" id="s4result">
+        <h3 id="s4title">Waiting for your tap…</h3>
+        <ul id="s4list">
+          <li>Approved ⇒ Gmail draft created</li>
+          <li>Follow-ups day 4 &amp; day 10, only if the thread is quiet</li>
+          <li>Reply or bounce detected ⇒ follow-ups cancelled</li>
+          <li class="no">No auto-send · no bulk blasts</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 -->
+  <section class="scene" id="s5">
+    <h2>Applications, filled — never submitted</h2>
+    <div class="hint">jobauto fill opens the real form in a visible browser, fills only verified facts, then hands it back to you.</div>
+    <div class="form">
+      <div class="fld" data-f><span class="lab">Full name</span><span class="val">— from profile —</span><span class="ok">filled</span></div>
+      <div class="fld" data-f><span class="lab">Email</span><span class="val">— from profile —</span><span class="ok">filled</span></div>
+      <div class="fld" data-f><span class="lab">Resume</span><span class="val">resume.pdf attached</span><span class="ok">filled</span></div>
+      <div class="fld" data-f><span class="lab">Year of study</span><span class="val">from education facts</span><span class="ok">filled</span></div>
+      <div class="fld" data-f><span class="lab">Why this role?</span><span class="val">written from verified projects</span><span class="ok">filled</span></div>
+      <div class="guard">
+        <span class="ic">⏸</span>
+        <span>Submit guard armed — the final button is never clicked for you.</span>
+        <span class="submitbtn">Submit</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6 -->
+  <section class="scene" id="s6">
+    <h2>Automation for the boring part.<br><span>Your judgement</span> for the rest.</h2>
+    <div class="notes">
+      <div class="note">Nothing sends without approval</div>
+      <div class="note">No scraping behind logins</div>
+      <div class="note">No cloud bills</div>
+      <div class="note">Local SQLite history</div>
+    </div>
+    <div class="foot mono">jobauto · demo</div>
+  </section>
+
+  <div id="fade"></div>
+</div>
+
+<script>
+const $ = (s,r=document)=>r.querySelector(s);
+const $$ = (s,r=document)=>[...r.querySelectorAll(s)];
+let start = performance.now();
+const wait = ms => new Promise(r=>setTimeout(r,ms));
+// Scene holds. The recorder injects window.__TIMING so the cuts follow the voice-over.
+const T = Object.assign({s1:4200,s2:2600,s3:2200,s4pre:2400,s4hold:3200,s5:2000,s6:3800}, window.__TIMING || {});
+
+/* ---------- scene 2 terminal content ---------- */
+const termHTML = `
+<div class="ln c-dim">$ jobauto run --dry-run</div>
+<div class="ln">&nbsp;</div>
+<div class="ln c-a">collecting public sources…</div>
+<div class="ln"><div class="src"><span class="c-w">yc_directory</span><span class="c-dim">active + hiring</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">hn_whoishiring</span><span class="c-dim">top-level comments</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">show_hn</span><span class="c-dim">launches</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">funding_rss</span><span class="c-dim">tech + india press</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">producthunt_atom</span><span class="c-dim">base + 3 categories</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">ats_watchlist</span><span class="c-dim">greenhouse · lever · ashby · recruitee · smartrecruiters · workable</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">remote_boards</span><span class="c-dim">remotive · jobicy · remoteok · arbeitnow · himalayas · wwr</span></div></div>
+<div class="ln"><div class="src"><span class="c-w">hiredoor · bluesky · gullyhire</span><span class="c-dim">india startup roles</span></div></div>
+<div class="ln">&nbsp;</div>
+<div class="ln c-b">dedupe by company domain → age + cooldown + scam filters → fetch site text</div>
+<div class="ln c-b">classify: work_mode · india_remote · pay_evidence · funding_stage</div>
+<div class="ln c-b">score 0–100 → two-lane global sort → top of queue only</div>
+<div class="ln">&nbsp;</div>
+<div class="ln tot"><span class="c-g">→ 1,204 leads · 38 survivors · 0 credits spent</span><span class="cursor"></span></div>`;
+
+async function play(){
+  const S = id => $('#'+id);
+
+  // ---- scene 1
+  S('s1').classList.add('on');
+  await wait(T.s1);
+  S('s1').classList.remove('on');
+  await wait(320);
+
+  // ---- scene 2
+  S('s2').classList.add('on');
+  const term = $('#term');
+  term.innerHTML = termHTML;
+  const lines = $$('.ln', term);
+  for(const ln of lines){
+    ln.classList.add('on');
+    await wait(ln.classList.contains('tot') ? 60 : 320);
+  }
+  await wait(T.s2);
+  S('s2').classList.remove('on');
+  await wait(320);
+
+  // ---- scene 3
+  S('s3').classList.add('on');
+  for(const st of $$('#steps .step')){ st.classList.add('on'); await wait(430); }
+  const sv = $('#scoreVal');
+  let v = 0;
+  const iv = setInterval(()=>{ v = Math.min(75, v+3); sv.textContent = v; if(v>=75) clearInterval(iv); }, 34);
+  await wait(T.s3);
+  S('s3').classList.remove('on');
+  await wait(320);
+
+  // ---- scene 4
+  S('s4').classList.add('on');
+  await wait(T.s4pre);
+  const ap = $('#bApprove');
+  ap.classList.add('press');
+  $('#s4title').textContent = 'Approved';
+  $('#s4result').classList.add('on');
+  await wait(300);
+  ap.classList.remove('press');
+  $('#s4result').querySelector('h3').textContent = 'Approved — Gmail draft created';
+  await wait(T.s4hold);
+  S('s4').classList.remove('on');
+  await wait(320);
+
+  // ---- scene 5
+  S('s5').classList.add('on');
+  for(const f of $$('#s5 .fld')){ f.classList.add('on'); await wait(620); }
+  await wait(T.s5);
+  S('s5').classList.remove('on');
+  await wait(320);
+
+  // ---- scene 6
+  S('s6').classList.add('on');
+  await wait(T.s6);
+  $('#fade').style.opacity = 1;
+  window.__DONE = true;
+}
+
+play();
+</script>
+</body>
+</html>

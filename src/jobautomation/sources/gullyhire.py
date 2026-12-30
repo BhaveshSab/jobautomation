@@ -135,11 +135,17 @@ def _job_to_lead(job: dict, city: str):
 
 
 def fetch_gullyhire(settings, cfg: dict | None = None) -> list:
-    """Collect Indian startup intern/fresher roles from GullyHire MCP (city='remote' by default)."""
+    """Collect Indian startup intern/fresher roles from GullyHire MCP (city from config: default 'remote' when
+    remote is a preferred work mode, else 'india')."""
     cfg = cfg or {}
     if not cfg.get("enabled", True):
         return []
-    city = str(cfg.get("city") or "remote")
+    from .. import eligibility
+    if not eligibility.india_selected():
+        return []
+    # Config-driven work mode: 'remote' when remote is a preferred work mode, else 'india' (all locations)
+    default_city = "remote" if eligibility.work_mode_allowed("remote") else "india"
+    city = str(cfg.get("city") or default_city)
     levels = cfg.get("levels") or ["Intern", "Fresher"]
     category = cfg.get("category") or "Engineering"
     company_type = cfg.get("company_type") or "startup"
