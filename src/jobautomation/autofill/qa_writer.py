@@ -1217,6 +1217,54 @@ def _any_advantage_surfaced(text: str, advantages: list[str], facts: Facts) -> b
     return False
 
 
+# ---- role-family identity claim guardrails (first-person "As a <other> developer/engineer") ----
+_FAMILY_RX: dict[str, re.Pattern] = {
+    "backend": re.compile(
+        r"\b(?:as\s+(?:a|an)|i(?:'m| am)\s+(?:a|an))\s+(?:back[- ]?end)\s+"
+        r"(?:engineer|developer|intern|specialist)\b", re.I),
+    "frontend": re.compile(
+        r"\b(?:as\s+(?:a|an)|i(?:'m| am)\s+(?:a|an))\s+(?:front[- ]?end)\s+"
+        r"(?:engineer|developer|intern|specialist)\b", re.I),
+    "fullstack": re.compile(
+        r"\b(?:as\s+(?:a|an)|i(?:'m| am)\s+(?:a|an))\s+full[- ]?stack\s+"
+        r"(?:engineer|developer|intern|specialist)\b", re.I),
+    "devops": re.compile(
+        r"\b(?:as\s+(?:a|an)|i(?:'m| am)\s+(?:a|an))\s+(?:devops|sre|infrastructure)\s+"
+        r"(?:engineer|developer|intern|specialist)\b", re.I),
+    "ai": re.compile(
+        r"\b(?:as\s+(?:a|an)|i(?:'m| am)\s+(?:a|an))\s+(?:ai|ml|machine\s+learning)\s+"
+        r"(?:engineer|developer|researcher|intern|specialist)\b", re.I),
+}
+
+
+def _role_family(title: str) -> str:
+    """Coarse role family of a target job title (backend | frontend | fullstack | devops | ai | '')."""
+    s = str(title or "").lower()
+    if re.search(r"full[- ]?stack", s):
+        return "fullstack"
+    if re.search(r"back[- ]?end", s):
+        return "backend"
+    if re.search(r"front[- ]?end", s):
+        return "frontend"
+    if re.search(r"\b(?:devops|sre|infrastructure)\b", s):
+        return "devops"
+    if re.search(r"\b(?:ai|ml|machine\s+learning|data\s+scientist)\b", s):
+        return "ai"
+    return ""
+
+
+def _first_other_role_family(text: str, family: str) -> str:
+    """First first-person identity claim in ``text`` belonging to a different role family than ``family``."""
+    best, best_pos = "", len(text or "")
+    for name, rx in _FAMILY_RX.items():
+        if name == family:
+            continue
+        m = rx.search(text or "")
+        if m and m.start() < best_pos:
+            best, best_pos = name, m.start()
+    return best
+
+
 # ---- remote-availability claim guardrails (pasted / zero-JD posts with an explicit user work-mode ask) ----
 _REMOTE_CLAIM_RXS: tuple[re.Pattern, ...] = (
     re.compile(r"\b(?:your|the|this|that)\s+remote\s+(?:[A-Za-z0-9+#/.-]+\s+){0,3}"
